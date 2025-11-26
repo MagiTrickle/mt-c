@@ -1,4 +1,4 @@
-//go:build !entware
+//go:build !entware && !openwrt
 
 package constant
 
