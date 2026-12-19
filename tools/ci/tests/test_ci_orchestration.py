@@ -246,18 +246,17 @@ class TestCIOrchestration(unittest.TestCase):
         self.assertEqual(assets.count("submodules: true"), 1)
         self.assertIn("variant: generic\n            target: mt-c\n", assets)
         self.assertIn("variant: keenetic\n            target: mt-c-keenetic\n", assets)
-        self.assertIn("make build_frontend WEBUI_TARGET=${{ matrix.target }}", assets)
+        self.assertIn("target: ${{ matrix.target }}", assets)
+        self.assertIn("reuse: true", assets)
+        self.assertIn("sh src/frontend/tools/set-version.sh", assets)
         self.assertNotIn("--remote", assets)
 
-    def test_frontend_setup_has_one_runtime_without_package_download_fallback(self):
-        setup = (ROOT / ".github/actions/setup-frontend/action.yml").read_text()
-        self.assertIn("make download_frontend", setup)
-        self.assertIn("bun install --frozen-lockfile", (ROOT / "Makefile").read_text())
-        self.assertIn("oven-sh/setup-bun", setup)
+    def test_bundles_and_emulator_use_the_action_from_the_gitlink(self):
         for name in ("build.yml", "build-frontend.yml"):
             content = workflow(name)
-            for old_runtime in ("setup-node", "setup-deno", "npm ci", "npm run", "npx "):
-                self.assertNotIn(old_runtime, content)
+            self.assertIn("uses: ./src/frontend\n", content)
+            for duplicate in ("setup-bun", "bun install", "bun run build", "setup-node", "setup-deno", "npm ci", "npx "):
+                self.assertNotIn(duplicate, content)
         self.assertIn("bun x --bun --no-install playwright", workflow("build.yml"))
 
 

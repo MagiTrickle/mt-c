@@ -35,6 +35,7 @@ jobs:
       release_tag: ${{ inputs.release_tag || '' }}
     permissions:
       contents: read
+      actions: read
 
   backend:
     name: C backend

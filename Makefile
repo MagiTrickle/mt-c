@@ -10,7 +10,7 @@ PKG_NAME := mt-c
 PKG_CONFLICTS := magitrickle
 PKG_DESCRIPTION := DNS-based routing application
 PKG_LICENSE := GPL-3.0-or-later
-PKG_URL := https://github.com/MagiTrickle/mt-c
+PKG_URL := https://github.com/dan0102dan/mt-c
 PKG_MAINTAINER := Vladimir Avtsenov <vladimir.lsk.cool@gmail.com>
 
 ifeq ($(strip $(PKG_VERSION)),)
@@ -247,11 +247,8 @@ build_frontend rebuild_frontend: download_frontend
 		exit 0; \
 	fi; \
 	(cd src/frontend && WEBUI_TARGET="$(WEBUI_TARGET)" bun run build --outDir "$(abspath $(FRONTEND_OUT_DIR))"); \
-	cd "$(FRONTEND_OUT_DIR)"; \
-	sed -e 's|__PACKAGE_VERSION__|$(PKG_VERSION_DISPLAY)|g' \
-		-e 's|__PACKAGE_IS_DEV__|$(WEBUI_IS_DEV)|g' index.html > index.tmp; \
-	mv index.tmp index.html; \
-	printf '%s\n' "$$key" > .mt-c-build-properties
+	sh src/frontend/tools/set-version.sh "$(FRONTEND_OUT_DIR)"; \
+	printf '%s\n' "$$key" > "$$stamp"
 
 # Packaging
 

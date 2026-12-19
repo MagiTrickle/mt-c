@@ -138,7 +138,7 @@ Runtime config is YAML; filesystem paths (share dir, state dir, socket, passwd/s
 
 ## CI
 
-- `.github/workflows/build-frontend.yml` builds the two mt-c bundles for the package matrix. WebUI unit and browser tests run in `MagiTrickle/webui`.
+- `.github/workflows/build-frontend.yml` calls the action in the pinned WebUI submodule for each mt-c variant. WebUI unit and browser tests run in `MagiTrickle/webui`.
 - `.github/workflows/check-c.yml` — C backend build (warnings-as-errors), unit tests, sanitizers, static analysis, fuzz smoke, differential/regression suites, mipsel cross-build skeleton
 - `.github/workflows/build.yml` — builds a matrix of all configs under `config/*/`. Entware targets build in a prebuilt Entware SDK; each OpenWrt arch builds twice, against the 24.10 SDK (`.ipk`) and the 25.12 SDK (`.apk`). An arch with no known target/subtarget mapping, or one the release publishes no SDK for, is skipped with a notice instead of failing the run (`decisions.md` D-51/D-53/D-56). To add a new target, add a `.config` file in the appropriate `config/<platform>/` directory.
 

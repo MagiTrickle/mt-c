@@ -617,7 +617,7 @@ jobs:
 
       - name: Set up browser for real WebUI upgrade
         if: env.RUN_EMULATOR == 'true' && steps.package_outputs.outputs.package_1_path != ''
-        uses: ./.github/actions/setup-frontend
+        uses: ./src/frontend
 
       - name: Resolve and download latest stable Router Emulator
         id: emulator_release

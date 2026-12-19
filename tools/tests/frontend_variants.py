@@ -15,6 +15,7 @@ with tempfile.TemporaryDirectory(prefix='mt-frontend-variants-') as tmp:
     (front / 'static/mt-c').mkdir(parents=True)
     logo = front / 'static/mt-c/favicon.svg'
     (front / 'tools').mkdir()
+    shutil.copy(REPO / 'src/frontend/tools/set-version.sh', front / 'tools')
     selector = front / 'tools/target.ts'
     selector.write_text('')
     logo.write_text('<svg/>')
