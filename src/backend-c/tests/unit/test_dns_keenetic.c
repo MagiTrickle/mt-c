@@ -2,6 +2,7 @@
 #ifdef MT_ENTWARE_KN
 #include <curl/curl.h>
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include "magitrickle/dns_clients.h"
@@ -14,6 +15,21 @@
 /* Keep the production URLs and actual libcurl transfer, redirecting only the
  * connection to an ephemeral loopback fixture. No router or privileged port. */
 static struct curl_slist *fixture_route;
+static char fixture_token_file[] = "/tmp/mt-dns-rci-XXXXXX";
+static unsigned fixture_token_number;
+
+/* Each independent case gets a new synthetic credential. A completed 401
+ * intentionally suppresses later polls with that credential in production. */
+static bool rotate_fixture_token(void)
+{
+    int fd = open(fixture_token_file, O_WRONLY | O_TRUNC);
+    if (fd < 0) { return false; }
+    char value[64];
+    int n = snprintf(value, sizeof(value), "dns-fixture-credential-%u", ++fixture_token_number);
+    bool ok = n > 0 && (size_t)n < sizeof(value) && write(fd, value, (size_t)n) == n;
+    if (close(fd) != 0) { ok = false; }
+    return ok;
+}
 CURL *__real_curl_easy_init(void);
 CURL *__wrap_curl_easy_init(void);
 CURL *__wrap_curl_easy_init(void)
@@ -110,6 +126,7 @@ TEST transport_refreshes_both_documents_and_never_reuses_stale_joins(void)
     ASSERT_EQ(0, setenv("http_proxy", "http://127.0.0.1:1", 1));
     ASSERT_EQ(0, setenv("no_proxy", "", 1));
     for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        ASSERT(rotate_fixture_token());
         server_t server = {.replies = cases[i], .count = 2};
         pthread_t thread; ASSERT(start_server(&server, &thread));
         mt_dns_client_t *clients = NULL; size_t count = 0;
@@ -118,6 +135,8 @@ TEST transport_refreshes_both_documents_and_never_reuses_stale_joins(void)
         ASSERT_EQ(2u, (unsigned)server.handled);
         ASSERT(strstr(server.request[0], "GET /rci/show/ip/hotspot HTTP/"));
         ASSERT(strstr(server.request[1], "GET /rci/show/ip/neighbour HTTP/"));
+        ASSERT(strstr(server.request[0], "\r\nX-NDMA-TKN: "));
+        ASSERT(strstr(server.request[1], "\r\nX-NDMA-TKN: "));
         ASSERT_EQ(i == 5 ? MT_ERR_UPSTREAM : MT_OK, err);
         ASSERT_EQ(i == 5 ? 0u : i < 2 ? 2u : 1u, (unsigned)count);
         for (size_t n = 0; n < count; n++) { ASSERT_STR_EQ(i ? "Renamed" : "Lenovo", clients[n].name); }
@@ -131,6 +150,7 @@ TEST hotspot_http_errors_and_cancellation_publish_no_partial_result(void)
     ASSERT_EQ(CURLE_OK, curl_global_init(CURL_GLOBAL_DEFAULT));
     const reply_t replies[] = {{401, ""}, {302, ""}, {200, "{\"host\":[{\"ip\":\"192.168.1.2\",\"name\":\"Phone\"}]}"}};
     for (size_t i = 0; i < sizeof(replies) / sizeof(*replies); i++) {
+        ASSERT(rotate_fixture_token());
         atomic_bool cancel = ATOMIC_VAR_INIT(false);
         server_t server = {.replies = &replies[i], .count = 1, .cancel = i == 2 ? &cancel : NULL};
         pthread_t thread; ASSERT(start_server(&server, &thread));
@@ -152,6 +172,7 @@ TEST response_size_remains_bounded(void)
     ASSERT_EQ(CURLE_OK, curl_global_init(CURL_GLOBAL_DEFAULT));
     const reply_t replies[] = {{200, "abc"}, {200, "ab"}, {200, ""}};
     for (size_t i = 0; i < 3; i++) {
+        ASSERT(rotate_fixture_token());
         server_t server = {.replies = &replies[i], .count = 1};
         pthread_t thread; ASSERT(start_server(&server, &thread));
         char *body = NULL; size_t length = 0;
@@ -171,9 +192,17 @@ int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
 #ifdef MT_ENTWARE_KN
+    int token_fd = mkstemp(fixture_token_file);
+    if (token_fd < 0) { return EXIT_FAILURE; }
+    close(token_fd);
+    if (setenv("MT_KN_RCI_TOKEN_FILE", fixture_token_file, 1) != 0) {
+        unlink(fixture_token_file); return EXIT_FAILURE;
+    }
     RUN_TEST(transport_refreshes_both_documents_and_never_reuses_stale_joins);
     RUN_TEST(hotspot_http_errors_and_cancellation_publish_no_partial_result);
     RUN_TEST(response_size_remains_bounded);
+    unsetenv("MT_KN_RCI_TOKEN_FILE");
+    unlink(fixture_token_file);
 #endif
     GREATEST_MAIN_END();
 }
