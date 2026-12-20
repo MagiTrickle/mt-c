@@ -15,9 +15,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
+import shlex
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -25,6 +27,7 @@ import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from router_emulator_updates import GitHubFixture, TEST_VERSION, UpdateTestError
+from sign_apk import sign_apk
 
 
 BOOT_TIMEOUT = 720
@@ -271,12 +274,29 @@ def download_package(serial, package, guest_path, http_port, name):
     serial.run(f"printf '%s  %s\\n' '{package_sha256}' '{guest_path}' | sha256sum -c -")
 
 
+def sign_test_apks(tool, directory, package, baseline, hook_failure):
+    """Sign copies after checking the published baseline's original SHA-256."""
+    key = subprocess.check_output(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout"])
+    public = subprocess.check_output(["openssl", "pkey", "-pubout"], input=key)
+
+    def signed(source, name):
+        if source is None:
+            return None
+        destination = directory / name
+        sign_apk(tool, source, destination, key, public)
+        return destination
+
+    return (signed(package, "candidate.apk"), signed(baseline, "baseline.apk"),
+            signed(hook_failure, "hook-failure.apk"), public)
+
+
 def install_package(serial, manager, guest_package):
     if manager == "opkg":
         run_package_command(serial, f"opkg install {guest_package}", timeout=240)
         serial.run("opkg list-installed mt-c | grep -q '^mt-c - '")
     else:
-        run_package_command(serial, f"apk add --allow-untrusted {guest_package}", timeout=240)
+        serial.run(f"apk verify {guest_package}", show_output=True)
+        run_package_command(serial, f"apk add {guest_package}", timeout=240)
         serial.run("apk info -e mt-c")
 
 
@@ -461,7 +481,7 @@ def run_webui_upgrade(serial, package, baseline_release, log_dir, browser_script
 
 
 def run_test(emulator, package, preset, log_dir, openwrt_version, baseline_package=None,
-             baseline_release=None, browser_script=None, hook_failure_package=None):
+             baseline_release=None, browser_script=None, hook_failure_package=None, apk_key=None):
     manager = "opkg" if package.suffix == ".ipk" else "apk"
     guest_package = f"/tmp/mt-c-ci{package.suffix}"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -501,6 +521,9 @@ def run_test(emulator, package, preset, log_dir, openwrt_version, baseline_packa
             if baseline_release is None:
                 download_package(serial, package, guest_package, http_port, f"mt-c{package.suffix}")
             run_package_command(serial, f"{manager} update", timeout=180)
+            if apk_key:
+                lines = shlex.join(apk_key.decode("ascii").splitlines())
+                serial.run(f"printf '%s\\n' {lines} > /etc/apk/keys/mt-c-ci.pem")
             if baseline_package is not None:
                 if baseline_release is not None:
                     serial.run("! command -v iptables-save && ! command -v iptables-restore")
@@ -598,6 +621,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--emulator-dir", type=Path, required=True)
     parser.add_argument("--package", type=Path, required=True)
+    parser.add_argument("--apk-tool", default="apk", help="SDK host apk for disposable test signatures")
     parser.add_argument("--baseline-package", type=Path,
                         help="previous package to install before upgrading to --package")
     parser.add_argument("--baseline-release", type=Path,
@@ -634,8 +658,13 @@ def main():
     if not (emulator / "emulator.sh").is_file():
         parser.error("--emulator-dir does not contain emulator.sh")
     try:
-        run_test(emulator, package, args.preset, emulator / "work" / "logs", args.openwrt_version,
-                 baseline, release, browser_script, hook_failure)
+        with tempfile.TemporaryDirectory() as work:
+            apk_key = None
+            if package.suffix == ".apk":
+                package, baseline, hook_failure, apk_key = sign_test_apks(
+                    args.apk_tool, Path(work), package, baseline, hook_failure)
+            run_test(emulator, package, args.preset, emulator / "work" / "logs", args.openwrt_version,
+                     baseline, release, browser_script, hook_failure, apk_key)
     except (SmokeFailure, UpdateTestError, OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"FAIL: {error}", file=sys.stderr, flush=True)
         return 1

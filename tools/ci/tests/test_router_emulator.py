@@ -57,7 +57,7 @@ class RouterEmulatorTest(unittest.TestCase):
             if fail_install and command.startswith("opkg install /tmp/"):
                 return 1
             if fail_upgrade and command in ("opkg install /tmp/mt-c-ci.ipk",
-                                             "apk add --allow-untrusted /tmp/mt-c-ci.apk"):
+                                             "apk add /tmp/mt-c-ci.apk"):
                 return 1
             if fail_replacement and command.startswith("old_pid="):
                 raise smoke.SmokeFailure("running executable was not replaced")
@@ -79,7 +79,8 @@ class RouterEmulatorTest(unittest.TestCase):
             try:
                 smoke.run_test(self.emulator, self.package, "cudy-wr3000p-v1",
                                self.directory / "logs", version, baseline_package,
-                               baseline_release, self.directory / "router-update.ts")
+                               baseline_release, self.directory / "router-update.ts",
+                               apk_key=b"test public key" if self.package.suffix == ".apk" else None)
             finally:
                 self.assertTrue(stop.called)
                 serial.close.assert_called_once()
@@ -90,7 +91,7 @@ class RouterEmulatorTest(unittest.TestCase):
 
     def test_webui_upgrade_installs_only_real_baseline_from_harness(self):
         for version, suffix, install in (("24.10.8", ".ipk", "opkg install"),
-                                         ("25.12.6", ".apk", "apk add --allow-untrusted")):
+                                         ("25.12.6", ".apk", "apk add")):
             with self.subTest(version=version):
                 self.package = self.package.rename(self.package.with_suffix(suffix))
                 self.run_guest(version, baseline=True, webui=True)
@@ -104,6 +105,12 @@ class RouterEmulatorTest(unittest.TestCase):
                 installed = self.commands.index(f"{install} /tmp/mt-c-baseline{suffix}")
                 present = next(i for i, command in enumerate(self.commands) if "command -v \"$tool\"" in command)
                 tools = next(i for i, command in enumerate(self.commands) if "ip-full kmod-veth" in command)
+                if suffix == ".apk":
+                    key = next(i for i, cmd in enumerate(self.commands) if "/etc/apk/keys/mt-c-ci.pem" in cmd)
+                    verify = self.commands.index("apk verify /tmp/mt-c-baseline.apk")
+                    self.assertLess(key, verify)
+                    self.assertLess(verify, installed)
+                    self.assertFalse(any("--allow-untrusted" in cmd for cmd in self.commands))
                 self.assertLess(missing, installed)
                 self.assertLess(installed, present)
                 self.assertLess(present, tools)
@@ -180,7 +187,8 @@ class RouterEmulatorTest(unittest.TestCase):
     def test_apk_still_installs_with_apk(self):
         self.package = self.package.rename(self.package.with_suffix(".apk"))
         self.run_guest("25.12.5")
-        self.assertIn("apk add --allow-untrusted /tmp/mt-c-ci.apk", self.commands)
+        self.assertLess(self.commands.index("apk verify /tmp/mt-c-ci.apk"),
+                        self.commands.index("apk add /tmp/mt-c-ci.apk"))
         self.assertIn("apk info -e mt-c", self.commands)
         self.assertFalse(any(command.startswith("opkg ") for command in self.commands))
         self.assertTrue(self.api_called)
@@ -189,7 +197,7 @@ class RouterEmulatorTest(unittest.TestCase):
     def test_both_managers_upgrade_without_removing_or_restarting_service(self):
         for version, suffix, install in (
             ("24.10.4", ".ipk", "opkg install"),
-            ("25.12.5", ".apk", "apk add --allow-untrusted"),
+            ("25.12.5", ".apk", "apk add"),
         ):
             with self.subTest(version=version):
                 self.package = self.package.rename(self.package.with_suffix(suffix))
