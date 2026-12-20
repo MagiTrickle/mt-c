@@ -200,6 +200,50 @@ class TestCIOrchestration(unittest.TestCase):
         self.assertIn("test_ghcr_login.py", workflow("check-packaging.yml"))
         self.assertIn("Authenticate Entware builder registry", workflow("build.yml"))
 
+    def test_only_release_apks_receive_the_signing_key_before_upload(self):
+        ci, build = workflow("ci.yml"), workflow("build.yml")
+        release = "(github.event_name == 'release' || github.event_name == 'workflow_dispatch')"
+        self.assertIn(f"{release} && secrets.BUILD_KEY_APK_SEC || ''", ci)
+        self.assertEqual(build.count("secrets.BUILD_KEY_APK_SEC"), 1)
+        signing = build.split("      - name: Sign and verify release APK\n")[1].split("\n      - name:", 1)[0]
+        self.assertIn(f"if: matrix.package_ext == 'apk' && {release}", signing)
+        self.assertIn("BUILD_KEY_APK_SEC: ${{ secrets.BUILD_KEY_APK_SEC }}", signing)
+        self.assertIn("PACKAGE: ${{ steps.package_outputs.outputs.package_1_path }}", signing)
+        self.assertNotIn("continue-on-error", signing)
+        self.assertLess(build.index("tools/ci/check-openwrt-apk.py"), build.index(signing))
+        for upload in ("Upload package artifact 1", "Upload package to release"):
+            self.assertLess(build.index(signing), build.index(upload))
+
+    def test_release_apk_signing_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory) / "mt-c.apk"
+            package.write_bytes(b"original SDK package")
+            tool = Path(directory) / "apk"
+            tool.write_text("""#!/bin/sh
+set -eu
+test -z "${BUILD_KEY_APK_SEC+x}"
+case "$1" in
+  adbsign) echo signed >> "$6" ;;
+  --keys-dir) test -s "$2/magitrickle.pem" && test "$3" = verify && echo rejected && exit 1 ;;
+esac
+""")
+            tool.chmod(0o700)
+            for secret in ("", "test-only-private-key"):
+                with self.subTest(key_present=bool(secret)):
+                    result = subprocess.run(
+                        [sys.executable, ROOT / "tools/ci/sign_apk.py", tool, package],
+                        env={**os.environ, "BUILD_KEY_APK_SEC": secret},
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    if secret:
+                        self.assertIn("rejected", result.stdout)
+                        self.assertNotIn(secret, result.stdout + result.stderr)
+                    else:
+                        self.assertIn("BUILD_KEY_APK_SEC is required", result.stderr)
+                    self.assertEqual(package.read_bytes(), b"original SDK package")
+                    self.assertEqual(set(Path(directory).iterdir()), {tool, package})
+
     def test_release_upload_follows_each_packages_own_checks(self):
         ci = workflow("ci.yml")
         self.assertIn("Existing release tag to rebuild and populate", ci)

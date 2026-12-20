@@ -8,6 +8,10 @@ on:
         required: false
         type: string
         default: ''
+    secrets:
+      BUILD_KEY_APK_SEC:
+        description: MagiTrickle APK signing key for release builds
+        required: false
 
 permissions:
   contents: read
@@ -567,6 +571,14 @@ jobs:
             exit 1
           fi
 
+      - name: Sign and verify release APK
+        if: matrix.package_ext == 'apk' && (github.event_name == 'release' || github.event_name == 'workflow_dispatch')
+        env:
+          BUILD_KEY_APK_SEC: ${{ secrets.BUILD_KEY_APK_SEC }}
+          APK_TOOL: ${{ steps.openwrt_sdk.outputs.sdk_dir }}/staging_dir/host/bin/apk
+          PACKAGE: ${{ steps.package_outputs.outputs.package_1_path }}
+        run: python3 tools/ci/sign_apk.py "$APK_TOOL" "$PACKAGE"
+
       - name: Upload package artifact 1
         if: steps.package_outputs.outputs.package_1_path != ''
         uses: actions/upload-artifact@v6
@@ -681,6 +693,7 @@ jobs:
 
           python3 tools/ci/router-emulator-smoke.py \
             --emulator-dir "$test_root/Router-Emulator" \
+            --apk-tool "$SDK_DIR/staging_dir/host/bin/apk" \
             --package "$test_root/webui-candidate.${{ matrix.package_ext }}" \
             --baseline-package "$test_root/baseline.${{ matrix.package_ext }}" \
             --baseline-release "$test_root/baseline-release.json" \

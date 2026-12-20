@@ -61,6 +61,8 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       release_tag: ${{ github.event.release.tag_name || inputs.release_tag || '' }}
+    secrets:
+      BUILD_KEY_APK_SEC: ${{ (github.event_name == 'release' || github.event_name == 'workflow_dispatch') && secrets.BUILD_KEY_APK_SEC || '' }}
     permissions:
       contents: write
       packages: read
