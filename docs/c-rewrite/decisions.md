@@ -5485,3 +5485,43 @@ The domain table and exact matcher share the original hash calculation.
 Their power-of-two bucket counts consume only the low bits. Unsigned
 arithmetic at the width of `size_t` preserves every used bit on 32-bit
 and 64-bit targets, including the order of domain enumeration.
+
+
+## Keenetic RCI token authentication (2026-12-20)
+
+Status: proposed compatibility patch requested for issue #89.
+
+Keenetic documents access tokens in `X-NDMA-TKN`; protected local RCI can
+refuse the former unauthenticated requests. Put credential handling in the
+existing shared `mt_kn_rci_request`, covering interface/system-name, policy,
+hotspot and neighbour reads together, without changing their JSON contracts.
+
+Provision an administrator-created token in the private owner-only regular
+file `MT_APP_STATE_DIR/keenetic-rci.token`; `MT_KN_RCI_TOKEN_FILE` optionally
+selects a required path. Reopen for rotation, reject malformed/unsafe files
+before I/O, and never downgrade after observing a token. An absent implicit
+default preserves legacy firmware behavior at process startup. This is an
+intentional new local credential path, not a change to YAML/API schemas or an
+instruction to weaken firmware protection. No automatic token generation,
+password exchange, CLI execution or probing is added.
+
+Send the header only to the exact literal loopback RCI origin, on both GET
+and POST. Keep proxy/redirect suppression, HTTP deadlines, cancellation and
+response caps. No token, fingerprint, request headers or refused body is
+logged. Existing HTTP refusal errors remain upstream errors, preserving D-79,
+D-81 and D-94's last-valid-state behavior rather than inventing empty data.
+
+Workers already poll independently, so not retrying inside a single HTTP call
+alone would repeatedly submit rejected credentials. A mutex-protected ring of
+eight distinct SHA-256 refusal keys suppresses 401 across that credential and
+403 only for that credential/URL/method. I/O is outside the mutex; old in-flight
+requests cannot poison a replacement token. Duplicate failures are deduplicated.
+Rotation/restart recovers; already-running requests and bounded-cache eviction
+are explicitly documented. Capture HTTP status even when the refused response
+exceeds its body cap, retaining existing cancellation/limit error precedence.
+
+Real HTTP fixture tests cover token use, local closed failures, legacy access,
+rotation, shared suppression, confidentiality, timeouts and transport limits.
+Generic builds retain no Keenetic objects. Native test results and any runtime
+restrictions must be reported separately from physical-router/cross-ABI
+validation. See [protocol evidence and operating guide](../keenetic-rci-auth.md).

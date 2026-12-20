@@ -7,7 +7,14 @@
 #include <stdatomic.h>
 #include "magitrickle/keenetic_ifstate.h"
 #define MT_KN_RCI_BASE_URL "http://127.0.0.1:79"
-/* No proxy inheritance or redirects. 500ms connect/2s total timeout per call;
+/* Optional default credential: MT_APP_STATE_DIR/keenetic-rci.token. The
+ * MT_KN_RCI_TOKEN_FILE environment variable selects a required private file,
+ * never an inline token. Read per request, owner-only regular file, no symlink.
+ * A configured/observed credential never falls back to anonymous requests.
+ * Credentials are sent only to the exact MT_KN_RCI_BASE_URL origin. Repeated
+ * 401 credentials / 403 endpoints are suppressed by a bounded shared cache;
+ * replacement credentials work without a restart. See docs/keenetic-rci-auth.md.
+ * No proxy inheritance or redirects. 500ms connect/2s total HTTP timeout per call;
  * caller supplies a body limit and frees the successful response. Outputs are
  * empty on any error. Only worker threads call this synchronous primitive. */
 mt_err_t mt_kn_rci_request(const char *url, const char *post, size_t limit,

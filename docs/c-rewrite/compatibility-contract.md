@@ -356,6 +356,14 @@ Source: `internal/interfaces/*`, `constant/*`, `netlink.go`.
   On entware_kn names are decorated via Keenetic RCI
   (`http://localhost:79/rci/`, batch `show/rc/interface` POST) — best
   effort. Test: keenetic test (tag-gated). C-verify: UT + MAN on device.
+- Keenetic RCI access tokens: the shared transport reads an optional private
+  `MT_APP_STATE_DIR/keenetic-rci.token` file, or a required file selected by
+  `MT_KN_RCI_TOKEN_FILE`. Authenticated GET/POST keep the existing wire bodies;
+  credential errors never downgrade to anonymous access. An absent implicit
+  default remains compatible with old firmware before credentials are observed.
+  Refusals are bounded/suppressed without inventing a successful inventory;
+  policy and interface error-state contracts remain intact. See
+  [configuration and refusal recovery](../keenetic-rci-auth.md).
 - netlink watcher contract: on link-up or new-address of a group's route
   interface, re-program ip rule/route for that group. Link removal: no
   action. C-verify: IT in netns (veth up/down/addr).
