@@ -1,4 +1,4 @@
-name: Build frontend bundles
+name: Prepare frontend bundles
 
 on:
   workflow_call:
@@ -49,7 +49,10 @@ jobs:
           retention-days: 7
 
   bundle:
-    name: Build ${{ matrix.variant }} bundle
+    permissions:
+      actions: read
+      contents: read
+    name: Prepare ${{ matrix.variant }} bundle
     needs: version
     runs-on: ubuntu-24.04
     strategy:
@@ -57,38 +60,34 @@ jobs:
       matrix:
         include:
           - variant: generic
-            entware_kn: '0'
+            target: mt-c
           - variant: keenetic
-            entware_kn: '1'
+            target: mt-c-keenetic
     env:
-      VITE_ENTWARE_KN: ${{ matrix.entware_kn }}
+      FRONTEND: src/frontend/dist/${{ matrix.target }}
     steps:
       - uses: actions/checkout@v5
-      - uses: ./.github/actions/setup-frontend
+        with:
+          submodules: true
+      - uses: ./src/frontend
+        with:
+          target: ${{ matrix.target }}
+          reuse: true
       - uses: actions/download-artifact@v5
         with:
           name: frontend-version
           path: .build
-      - name: Build production bundle
-        working-directory: src/frontend
+      - name: Set package version
         run: |
           set -a
-          . ../../.build/package.env
-          set +a
-          export VITE_PKG_VERSION="$PKG_VERSION_DISPLAY"
-          export VITE_PKG_VERSION_IS_DEV=false
-          if [ -n "$PKG_VERSION_PRERELEASE" ]; then
-            export VITE_PKG_VERSION_IS_DEV=true
-          fi
-          bun run build --outDir "../../.build/frontend-${{ matrix.variant }}"
+          . .build/package.env
+          sh src/frontend/tools/set-version.sh "$FRONTEND"
       - name: Verify platform isolation
-        run: |
-          python3 tools/tests/keenetic_policy_isolation.py \
-            --${{ matrix.variant }}-frontend .build/frontend-${{ matrix.variant }}
+        run: python3 tools/tests/keenetic_policy_isolation.py --${{ matrix.variant }}-frontend "$FRONTEND"
       - uses: actions/upload-artifact@v6
         with:
           name: frontend-${{ matrix.variant }}
-          path: .build/frontend-${{ matrix.variant }}
+          path: ${{ env.FRONTEND }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
