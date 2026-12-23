@@ -50,6 +50,7 @@ static struct {
     mt_err_t result;
     uint16_t event;
     bool malformed, fail_timer, stopped;
+    bool wireless; uint32_t link_change; /* RTM_NEWLINK fixture only */
 } fx;
 static struct daemon d;
 
@@ -136,8 +137,14 @@ ssize_t __wrap_mnl_socket_recvfrom(const struct mnl_socket *nl, void *data, size
         struct ifinfomsg *ifi = mnl_nlmsg_put_extra_header(h, sizeof(*ifi));
         ifi->ifi_index = 7;
         ifi->ifi_flags = IFF_UP;
+        ifi->ifi_change = fx.link_change;
         mnl_attr_put_strz(h, IFLA_IFNAME, "tun0");
-        mnl_attr_put_u8(h, IFLA_CARRIER, 1); /* optional on legacy kernels */
+        if (fx.wireless) {
+            static const uint8_t event[] = {8, 0, 0x02, 0x8c, 0, 0, 0, 0};
+            mnl_attr_put(h, IFLA_WIRELESS, sizeof(event), event);
+        } else {
+            mnl_attr_put_u8(h, IFLA_CARRIER, 1); /* optional on legacy kernels */
+        }
     }
     fx.event = 0; fx.malformed = false;
     return (ssize_t)h->nlmsg_len;
@@ -196,6 +203,45 @@ TEST optional_carrier_attribute_does_not_change_route_notifications(void)
     ASSERT(fire_next());
     ASSERT_EQ(1u, fx.reconciles);
     ASSERT_EQ(0u, timer_count());
+    daemon_teardown(&d);
+    ASSERT_EQ(fx.registrations, fx.removals);
+    PASS();
+}
+
+TEST wireless_extension_events_are_not_link_changes(void)
+{
+    ASSERT(setup());
+#ifdef MT_ENTWARE_KN
+    mt_config_t cfg = {0};
+    cfg.app.keenetic_policy.enabled = true;
+    d.cfg = &cfg;
+    d.app = (mt_app_t *)&cfg; /* Observed only by the wrapped commit. */
+#endif
+    /* Wi-Fi drivers multicast these continuously (e.g. band steering). */
+    for (unsigned i = 0; i < 100; i++) {
+        fx.wireless = true;
+        notify(RTM_NEWLINK, 0, EPOLLIN);
+    }
+    ASSERT_EQ(0u, timer_count());
+    ASSERT_EQ(0u, fx.policy_refreshes);
+
+    /* A reported flag change is honoured even with a wireless payload. */
+    fx.link_change = IFF_UP;
+    notify(RTM_NEWLINK, 0, EPOLLIN);
+    ASSERT_EQ(1u, timer_count());
+    ASSERT(fire_next());
+    ASSERT_EQ(1u, fx.reconciles);
+
+    /* Ordinary notifications keep working without a change mask. */
+    fx.wireless = false; fx.link_change = 0;
+    notify(RTM_NEWLINK, 0, EPOLLIN);
+    ASSERT_EQ(1u, timer_count());
+    ASSERT(fire_next());
+    ASSERT_EQ(2u, fx.reconciles);
+#ifdef MT_ENTWARE_KN
+    ASSERT_EQ(2u, fx.policy_refreshes);
+    d.app = NULL; d.cfg = NULL;
+#endif
     daemon_teardown(&d);
     ASSERT_EQ(fx.registrations, fx.removals);
     PASS();
@@ -373,6 +419,7 @@ int main(int argc, char **argv)
     RUN_TEST(ndm_pending_overflow_falls_back_to_all_profiles_not_all_direct_routes);
 #endif
     RUN_TEST(optional_carrier_attribute_does_not_change_route_notifications);
+    RUN_TEST(wireless_extension_events_are_not_link_changes);
     RUN_TEST(lost_and_malformed_events_coalesce_without_periodic_polling);
     RUN_TEST(contention_and_apply_error_retry_then_stop_on_success);
     RUN_TEST(reconnect_backoff_is_bounded_and_success_resynchronizes);
