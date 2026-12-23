@@ -340,7 +340,7 @@ definitions:
             type: string
             enum: [proxy, nfqueue]
             description: >-
-              DNS proxy or experimental passive UDP/53 response observation.
+              DNS proxy or experimental passive UDP/TCP DNS response observation.
               New configurations default to proxy. Changing this value requires
               acknowledgement of a DNS restart. NFQUEUE requires Linux 3.10 or
               newer and compatible kernel/firewall support.

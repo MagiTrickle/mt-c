@@ -931,7 +931,8 @@ TEST nfqueue_switch_preserves_proxy_settings_and_live_changes_do_not_restart(voi
     ASSERT_EQ(200, request(web, "GET", "/test/state", NULL, &state));
     ASSERT(cJSON_IsFalse(item(state, "proxy"))); ASSERT(cJSON_IsFalse(item(state, "remap")));
     ASSERT(cJSON_IsTrue(item(state, "nfqueue"))); ASSERT_EQ(0, item(state, "queue_number")->valueint);
-    ASSERT_EQ(2, item(state, "queue_rules")->valueint); cJSON_Delete(state);
+    /* Four UDP/TCP selectors and the terminal POSTROUTING jump. */
+    ASSERT_EQ(5, item(state, "queue_rules")->valueint); cJSON_Delete(state);
     mt_config_t saved; ASSERT_EQ(MT_OK, mt_config_init_defaults(&saved));
     ASSERT_EQ(MT_OK, mt_config_load_file(&saved, h->path));
     ASSERT_EQ(MT_DNS_MODE_NFQUEUE, saved.app.dns_proxy.mode);

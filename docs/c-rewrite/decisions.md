@@ -5525,3 +5525,44 @@ rotation, shared suppression, confidentiality, timeouts and transport limits.
 Generic builds retain no Keenetic objects. Native test results and any runtime
 restrictions must be reported separately from physical-router/cross-ABI
 validation. See [protocol evidence and operating guide](../keenetic-rci-auth.md).
+
+## NFQUEUE redirected replies and bounded TCP observation (2026-12-23)
+
+Issue #98 extends the explicit NFQUEUE mode introduced on 2026-12-03. Select
+both UDP and TCP replies with source port 53, plus conntrack REPLY packets
+whose original destination port was 53. This observes replies before reverse
+NAT restores the DNS port, including Keenetic redirects to 41100, without a
+firmware-specific port list. Keep the loopback exclusion, terminal POSTROUTING
+jump, ACCEPT-policy validation and existing routing/policy scope.
+
+Only an explicit diagnostic for an unavailable conntrack match or unsupported
+original-port/direction option permits a per-family retry with source-port
+rules. Preserve that choice during reconciliation and report its reduced
+coverage. Generic restore errors and policy, permission or unrelated extension
+failures remain errors. This is firewall compatibility within NFQUEUE mode,
+not an automatic switch between NFQUEUE and proxy.
+
+The configured queue belongs exclusively to these DNS selectors. The parser
+trusts that selection rather than rechecking a source port that NAT may have
+changed; IP bounds, DNS response flags and DNS decoding still apply. Each
+identifiable queued packet receives the original unchanged ACCEPT verdict.
+No new config/API key, dependency, proxy redirect or default-mode change is
+introduced. The optional proxy-wide interception proposal remains separate.
+
+TCP streams are synchronized only by an observed server SYN+ACK. Track at most
+64 flows and allocate at most 256 KiB for incomplete DNS messages, each limited
+to the protocol's 65,535 bytes. Length prefixes can span packets, a connection
+can carry multiple messages, and already-seen bytes are not learned again.
+Preserve synchronized idle connections at message boundaries while slots are
+available; expire incomplete frames lazily after 30 seconds on the next TCP
+packet. Gaps, conflicting buffered overlaps, malformed framing, known capture
+loss and resource limits invalidate that
+stream's observation until a new handshake. LRU eviction, missed handshakes
+and unsupported IP fragments may miss learning; they never change verdicts.
+Callbacks run before the verdict for the packet completing a response.
+
+Regression coverage extends the existing transport, firewall and real-kernel
+fixtures, including redirected queries, TCP framing, ipset learning, fallback
+and unrelated restore failures. See [scope and verification](experimental-nfqueue.md)
+for limits. Firmware-specific hardware validation remains distinct from the
+Linux namespace tests; no performance improvement is claimed.

@@ -171,9 +171,14 @@ Source: `api/auth/*`.
 
 **Experimental additive mode (2026-12-03).** The behavior below remains the
 `app.dnsProxy.mode: proxy` default. Explicit `nfqueue` enables passive IPv4/IPv6
-UDP/53 response observation via libmnl; `app.dnsProxy.nfqueue.queueNum` defaults
+UDP/TCP DNS response observation via libmnl; `app.dnsProxy.nfqueue.queueNum` defaults
 to 3553 and accepts 0..65535. It does not redirect queries, bind a DNS port,
-resolve the proxy upstream, fake PTR, strip AAAA or observe TCP. Old YAML and
+resolve the proxy upstream, fake PTR or strip AAAA. Since 2026-12-23 it also
+observes replies to redirected port-53 queries using conntrack's original
+destination port, with an explicitly diagnosed per-family source-port fallback.
+TCP observation uses bounded stream state from an observed SYN+ACK; missed
+handshakes, gaps and resource limits can prevent learning while packets pass
+unchanged. Old YAML and
 canonical default saves retain their shape. The General settings API adds the
 two fields; omitted new PUT fields retain the current values. Both changes use
 the existing runtime-restart/rollback operation. See
