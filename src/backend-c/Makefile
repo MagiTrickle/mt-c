@@ -300,6 +300,12 @@ $(BUILDDIR)/tests/%: tests/unit/%.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
 
+$(BUILDDIR)/tests/test_port_remap: tests/unit/test_port_remap.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) \
+	    -Wl,--wrap=getifaddrs -Wl,--wrap=freeifaddrs \
+	    -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
+
 # Exercise production dispatch/lifetime code without exposing test-only APIs.
 $(BUILDDIR)/tests/test_dns_pipeline: tests/unit/test_dns_pipeline.c $(MAIN_SRC) $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
 	@mkdir -p $(dir $@)
@@ -534,6 +540,10 @@ $(BUILDDIR)/fuzz/fuzz_dnsqueue: tests/fuzz/fuzz_dnsqueue.c src/platform/dnsqueue
 	$(FUZZ_CC) $(FUZZ_CFLAGS) -MF $@.d -fsanitize=fuzzer,address,undefined \
 	    $(LDFLAGS) -Wl,--wrap=mnl_socket_sendto -o $@ $< \
 	    $(filter-out $(BUILDDIR)/fuzz/src/platform/dnsqueue.o,$(FUZZ_LIB_OBJS)) $(LDLIBS) $(DEP_LIBS)
+
+$(BUILDDIR)/dnsproxy-peer: tests/kernel/dnsproxy_peer.c $(LIB_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIB_OBJS) $(LDLIBS) $(DEP_LIBS)
 
 $(BUILDDIR)/dnsqueue-peer: tests/kernel/dnsqueue_peer.c $(LIB_OBJS)
 	@mkdir -p $(dir $@)

@@ -130,6 +130,120 @@ TEST invalid_dns_transport_is_rejected_before_app_overlay(void)
     PASS();
 }
 
+TEST dns_interception_roundtrip_canonicalization_and_legacy_overlay(void)
+{
+    mt_config_t cfg, loaded;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_FALSE(cfg.app.dns_proxy.intercept_all);
+    ASSERT_EQ(0u, cfg.app.dns_proxy.n_intercept_exclude);
+    const char *doc = "configVersion: 0.7.0\napp:\n  dnsProxy:\n"
+        "    interceptAll: true\n"
+        "    interceptExclude: [2001:0DB8::abcd/64, 192.0.2.129/24, 192.0.2.2/32, '2001:db8::/64', 192.0.2.2]\n";
+    ASSERT_EQ(MT_OK, load_str(&cfg, doc));
+    ASSERT(cfg.app.dns_proxy.intercept_all);
+    ASSERT_EQ(3u, cfg.app.dns_proxy.n_intercept_exclude);
+    ASSERT_STR_EQ("192.0.2.0/24", cfg.app.dns_proxy.intercept_exclude[0]);
+    ASSERT_STR_EQ("192.0.2.2", cfg.app.dns_proxy.intercept_exclude[1]);
+    ASSERT_STR_EQ("2001:db8::/64", cfg.app.dns_proxy.intercept_exclude[2]);
+    mt_app_config_t copy;
+    ASSERT_EQ(MT_OK, mt_app_config_clone(&copy, &cfg.app));
+    ASSERT(copy.dns_proxy.intercept_exclude != cfg.app.dns_proxy.intercept_exclude);
+    ASSERT(copy.dns_proxy.intercept_exclude[0] != cfg.app.dns_proxy.intercept_exclude[0]);
+    mt_app_config_clear(&cfg.app);
+    cfg.app = copy;
+    ASSERT_EQ(MT_OK, load_str(&cfg, "configVersion: 0.7.0\napp: {dnsProxy: {timeout: 2s}}\n"));
+    ASSERT(cfg.app.dns_proxy.intercept_all);
+    ASSERT_EQ(3u, cfg.app.dns_proxy.n_intercept_exclude);
+    char *saved = NULL; size_t length = 0;
+    ASSERT_EQ(MT_OK, mt_config_save_buffer(&cfg, "0.99.0", &saved, &length));
+    ASSERT(strstr(saved, "interceptAll: true\n"));
+    ASSERT(strstr(saved, "interceptExclude:\n"));
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&loaded));
+    ASSERT_EQ(MT_OK, mt_config_load_buffer(&loaded, saved, length));
+    ASSERT(loaded.app.dns_proxy.intercept_all);
+    ASSERT_EQ(3u, loaded.app.dns_proxy.n_intercept_exclude);
+    ASSERT_STR_EQ("192.0.2.0/24", loaded.app.dns_proxy.intercept_exclude[0]);
+    free(saved); mt_config_clear(&loaded);
+    ASSERT_EQ(MT_OK, load_str(&cfg, "configVersion: 0.7.0\napp: {dnsProxy: {interceptAll: false, interceptExclude: []}}\n"));
+    ASSERT_FALSE(cfg.app.dns_proxy.intercept_all);
+    ASSERT_EQ(0u, cfg.app.dns_proxy.n_intercept_exclude);
+    ASSERT_EQ(MT_OK, mt_config_save_buffer(&cfg, "0.99.0", &saved, &length));
+    ASSERT(!strstr(saved, "interceptAll:")); ASSERT(!strstr(saved, "interceptExclude:"));
+    free(saved); mt_config_clear(&cfg); PASS();
+}
+
+TEST invalid_dns_interception_preserves_app_before_overlay(void)
+{
+    const char *invalid[] = {
+        "interceptAll: null", "interceptAll: 1", "interceptAll: 'true'",
+        "interceptAll: []", "interceptAll: true, interceptAll: false",
+        "interceptExclude: null", "interceptExclude: 192.0.2.2", "interceptExclude: {}",
+        "interceptExclude: [true]", "interceptExclude: [123]", "interceptExclude: ['']",
+        "interceptExclude: [example.org]", "interceptExclude: [192.0.2.1/33]",
+        "interceptExclude: ['2001:db8::/129']", "interceptExclude: ['fe80::1%br0']",
+        "interceptExclude: ['[::1]']", "interceptExclude: [' 192.0.2.2']",
+        "interceptExclude: [192.0.2.0/024]", "interceptExclude: ['192.0.2.1/+24']",
+        "interceptExclude: ['192.0.2.1/24/1']", "interceptExclude: ['192.0.2.1/999999999999999999999999999999999999']",
+        "interceptExclude: [\"192.0.2.1\\0garbage\"]",
+        "interceptExclude: [], interceptExclude: []",
+        "interceptAll: true, host: {address: 127.0.0.1}",
+        "interceptAll: true, host: {address: 0.0.0.0}",
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        mt_config_t cfg; ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+        char doc[1024];
+        snprintf(doc, sizeof(doc), "configVersion: 0.7.0\napp: {logLevel: debug, dnsProxy: {%s}}\n", invalid[i]);
+        ASSERT_EQ(MT_ERR_INVAL, load_str(&cfg, doc));
+        ASSERT_STR_EQ("info", cfg.app.log_level);
+        ASSERT_FALSE(cfg.app.dns_proxy.intercept_all);
+        ASSERT_EQ(0u, cfg.app.dns_proxy.n_intercept_exclude);
+        ASSERT_STR_EQ("[::]", cfg.app.dns_proxy.host.address);
+        mt_config_clear(&cfg);
+    }
+    mt_config_t cfg; ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    char doc[4096]; size_t used = (size_t)snprintf(doc, sizeof(doc), "configVersion: 0.7.0\napp: {dnsProxy: {interceptExclude: [");
+    for (size_t i = 0; i < MT_DNS_INTERCEPT_EXCLUDE_MAX + 1u; i++) {
+        used += (size_t)snprintf(doc + used, sizeof(doc) - used, "%s192.0.2.1", i ? "," : "");
+    }
+    (void)snprintf(doc + used, sizeof(doc) - used, "]}}\n");
+    ASSERT_EQ(MT_ERR_INVAL, load_str(&cfg, doc));
+    ASSERT_EQ(0u, cfg.app.dns_proxy.n_intercept_exclude);
+    mt_config_clear(&cfg); PASS();
+}
+
+TEST dns_interception_dormant_settings_and_listener_compatibility(void)
+{
+    mt_config_t cfg; ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, load_str(&cfg, "configVersion: 0.7.0\napp: {dnsProxy: {mode: nfqueue, interceptAll: true, host: {address: 127.0.0.1}}}\n"));
+    ASSERT(cfg.app.dns_proxy.intercept_all);
+    ASSERT_EQ(MT_ERR_INVAL, load_str(&cfg, "configVersion: 0.7.0\napp: {dnsProxy: {mode: proxy}}\n"));
+    ASSERT_EQ(MT_DNS_MODE_NFQUEUE, cfg.app.dns_proxy.mode);
+    ASSERT_EQ(MT_OK, load_str(&cfg, "configVersion: 0.7.0\napp: {dnsProxy: {mode: proxy, disableRemap53: true}}\n"));
+    ASSERT(cfg.app.dns_proxy.intercept_all); ASSERT(cfg.app.dns_proxy.disable_remap53);
+    ASSERT_EQ(MT_OK, load_str(&cfg, "configVersion: 0.7.0\napp: {dnsProxy: {disableRemap53: false, host: {address: 0.0.0.0}}, netfilter: {disableIPv6: true}}\n"));
+    ASSERT_EQ(MT_ERR_INVAL, load_str(&cfg, "configVersion: 0.7.0\napp: {netfilter: {disableIPv6: false}}\n"));
+    ASSERT(cfg.app.netfilter.disable_ipv6);
+    ASSERT_EQ(MT_OK, load_str(&cfg, "configVersion: 0.7.0\napp: {dnsProxy: {host: {address: '::'}}, netfilter: {disableIPv6: false}}\n"));
+    ASSERT_EQ(MT_ERR_INVAL, load_str(&cfg, "configVersion: 0.7.0\napp: {link: []}\n"));
+    ASSERT_EQ(MT_ERR_INVAL, load_str(&cfg, "configVersion: 0.7.0\napp: {link: ['br+']}\n"));
+    ASSERT_STR_EQ("br0", cfg.app.link[0]);
+    ASSERT_EQ(MT_OK, load_str(&cfg, "configVersion: 0.7.0\napp: {link: ['vlan0.10', 'br-guest'], dnsProxy: {interceptAll: true}}\n"));
+    mt_config_clear(&cfg);
+    char normalized[MT_DNS_INTERCEPT_SOURCE_MAX + 1u];
+    const struct { const char *source, *expected; } sources[] = {
+        {"192.0.2.129/0", "0.0.0.0/0"}, {"2001:DB8::AB/128", "2001:db8::ab"},
+        {"2001:db8::1/0", "::/0"}, {"::FFFF:192.0.2.1/128", "::ffff:192.0.2.1"},
+        {"192.0.2.129/25", "192.0.2.128/25"}, {"2001:db8:ffff::1/33", "2001:db8:8000::/33"},
+        {"::192.0.2.1", "::c000:201"}, {"::c000:201", "::c000:201"},
+        {"::192.0.2.129/121", "::c000:280/121"}, {"::0.0.0.2", "::2"},
+    };
+    for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
+        ASSERT_EQ(MT_OK, mt_dns_intercept_source_normalize(sources[i].source, normalized));
+        ASSERT_STR_EQ(sources[i].expected, normalized);
+    }
+    PASS();
+}
+
 TEST legacy_duration_normalization(void)
 {
     mt_config_t cfg;
@@ -564,6 +678,9 @@ int main(int argc, char **argv)
     RUN_TEST(version_gate);
     RUN_TEST(overlay_and_defaults);
     RUN_TEST(dns_transport_roundtrip_and_legacy_overlay);
+    RUN_TEST(dns_interception_roundtrip_canonicalization_and_legacy_overlay);
+    RUN_TEST(invalid_dns_interception_preserves_app_before_overlay);
+    RUN_TEST(dns_interception_dormant_settings_and_listener_compatibility);
     RUN_TEST(invalid_dns_transport_is_rejected_before_app_overlay);
     RUN_TEST(legacy_duration_normalization);
     RUN_TEST(absent_enable_is_false_and_color_normalized);

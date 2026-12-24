@@ -333,8 +333,9 @@ definitions:
         description: >-
           DNS transport settings. Proxy-specific fields are retained while
           nfqueue mode is active but do not control the passive observer.
-          Responses always include mode and nfqueue; older PUT clients may
-          omit either added field to preserve its current value.
+          Responses always include mode, nfqueue, interceptAll and
+          interceptExclude; older PUT clients may omit any added field to
+          preserve its current value.
         properties:
           mode:
             type: string
@@ -361,6 +362,33 @@ definitions:
           host: {$ref: '#/definitions/types.SettingsEndpoint'}
           upstream: {$ref: '#/definitions/types.SettingsEndpoint'}
           disableRemap53: {type: boolean}
+          interceptAll:
+            type: boolean
+            default: false
+            description: >-
+              In proxy mode with port-53 remapping enabled, redirect plain
+              UDP/TCP DNS requests arriving on configured link interfaces
+              regardless of destination. Dormant in nfqueue mode or while
+              disableRemap53 is true. Active interception requires a wildcard
+              listener [::] or ::; 0.0.0.0 requires disableIPv6. Changes use
+              the existing DNS restart, persistence and rollback operation.
+          interceptExclude:
+            type: array
+            maxItems: 128
+            default: []
+            items:
+              type: string
+              minLength: 1
+              maxLength: 49
+            description: >-
+              Source IPv4/IPv6 addresses or CIDRs excluded from DNS
+              redirects to router or external destinations while interceptAll is active. Numeric addresses only,
+              without brackets, zones or whitespace. Networks are masked,
+              host-length prefixes collapse to addresses, and entries are
+              sorted and deduplicated. The configured upstream's resolved
+              address is excluded automatically; add local DNS servers used
+              indirectly by the router to prevent forwarding loops. These
+              exclusions do not disable ordinary routing for the sources.
           disableFakePTR: {type: boolean}
           disableDropAAAA: {type: boolean}
           maxIdleConns: {type: integer, minimum: 0, maximum: 4294967295}

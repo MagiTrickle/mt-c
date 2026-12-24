@@ -5566,3 +5566,45 @@ fixtures, including redirected queries, TCP framing, ipset learning, fallback
 and unrelated restore failures. See [scope and verification](experimental-nfqueue.md)
 for limits. Firmware-specific hardware validation remains distinct from the
 Linux namespace tests; no performance improvement is claimed.
+
+
+## Opt-in proxy interception of external DNS (2026-12-24)
+
+The remaining proxy path from issue #98 is an explicit opt-in extension.
+`dnsProxy.interceptAll: false` retains the historical destination-address
+remapping. True in active proxy/remap mode redirects UDP/TCP destination port
+53 on the configured input interfaces, including external resolver addresses.
+NFQUEUE remains independent and the default mode remains proxy.
+
+`dnsProxy.interceptExclude` is a bounded list of source IPv4/IPv6 addresses or
+CIDRs. It is validated even while dormant, limited to 128 inputs of up to 49
+characters, normalized to network addresses, sorted and deduplicated. A host
+prefix is stored as an address. IPv4-mapped IPv6 remains IPv6 with a dotted
+suffix; IPv4-compatible IPv6 uses hexadecimal, matching Go and the WebUI.
+Hostnames, zones, bracketed addresses, whitespace
+and malformed masks are rejected. Runtime exclusion of the resolved configured
+upstream is automatic; additional local resolvers used indirectly by the router
+must be listed explicitly. Active rules use input-interface REDIRECT instead of the legacy address DNAT.
+Exclusions bypass interception for router and external destinations alike,
+while leaving ordinary routing available to those clients.
+
+Active interception requires a wildcard DNS listener; an IPv4-only wildcard is
+accepted only with IPv6 netfilter disabled. The configured link list must be
+nonempty and contain exact interface names; `+` wildcards are rejected and
+loopback is always excluded. YAML app overlays now stage an owned
+copy before applying cross-field interception validation; a rejected candidate
+cannot partially replace the old DNS settings. All new strings participate in
+model cloning and cleanup.
+
+General-settings GET always emits both fields, making presence a frontend
+capability signal. PUT permits omission by older clients and retains their
+current values. Canonical raw YAML/JSON omits false/empty defaults to preserve
+historical differential snapshots; packaged YAML documents the opt-in defaults.
+Both settings participate in the existing revision and DNS restart classifier,
+with the same acknowledgement, rollback and persistence requirements as other
+DNS-runtime changes. User-authored exclusions remain stored across DNS mode
+switches and while remapping is disabled.
+
+Tests cover strict types, duplicate keys, CIDR masking, IPv4/IPv6 host prefixes,
+source-list limits, cross-field listener validation, dormant settings, owned
+copies, YAML/JSON roundtrips, omitted older-client fields and restart previews.

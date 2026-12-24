@@ -123,6 +123,8 @@ typedef enum mt_dns_mode {
 } mt_dns_mode_t;
 
 #define MT_DNS_NFQUEUE_DEFAULT_QUEUE UINT16_C(3553)
+#define MT_DNS_INTERCEPT_EXCLUDE_MAX 128u
+#define MT_DNS_INTERCEPT_SOURCE_MAX 49u
 
 /* AppConfig with the exact defaults from Go constant.DefaultAppConfig. */
 typedef struct mt_app_config {
@@ -150,6 +152,9 @@ typedef struct mt_app_config {
             uint16_t port;
         } host, upstream;
         bool disable_remap53;
+        bool intercept_all;
+        char **intercept_exclude; /* canonical source IP/CIDRs; owned */
+        size_t n_intercept_exclude;
         bool disable_fake_ptr;
         bool disable_drop_aaaa;
         uint64_t max_idle_conns;
@@ -228,6 +233,15 @@ mt_err_t mt_app_config_init_defaults(mt_app_config_t *c);
 void mt_app_config_clear(mt_app_config_t *c);
 /* Deep copy into an uninitialized destination. Cleans up on failure. */
 mt_err_t mt_app_config_clone(mt_app_config_t *dst, const mt_app_config_t *src);
+
+/* Strict numeric source IP/CIDR normalization; no zones or hostnames.
+ * CIDRs are masked; /32 and /128 are emitted as plain host addresses. */
+mt_err_t mt_dns_intercept_source_normalize(const char *source,
+                                           char out[MT_DNS_INTERCEPT_SOURCE_MAX + 1u]);
+/* Validate opt-in listener compatibility and atomically canonicalize, sort,
+ * and deduplicate the exclusion list. field, when non-NULL, receives a static
+ * settings field name on failure. Dormant options remain valid and retained. */
+mt_err_t mt_dns_intercept_config_normalize(mt_app_config_t *app, const char **field);
 
 mt_err_t mt_config_init_defaults(mt_config_t *c);
 void mt_config_clear(mt_config_t *c);
