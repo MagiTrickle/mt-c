@@ -84,9 +84,10 @@ def query(command):
             else:
                 sock.send(payload)
                 data = sock.recv(65535)
-            return {"data": data.hex(), "peer": sock.getpeername()[:2]}
+            return {"data": data.hex(), "peer": sock.getpeername()[:2],
+                    "source": sock.getsockname()[0]}
         except (OSError, AssertionError) as exc:
-            return {"error": type(exc).__name__}
+            return {"error": type(exc).__name__, "source": sock.getsockname()[0]}
 
 
 def counter(tool, comment):
@@ -120,10 +121,37 @@ def assert_interception_removed():
                 assert chain not in dump, f"leftover {chain}: {dump}"
 
 
+def dump_failure_state(namespaces):
+    """Preserve the live topology and routing decisions before teardown."""
+    commands = [("router", [], ["iptables-save", "-c"]),
+                ("router", [], ["ip6tables-save", "-c"]),
+                ("router", [], ["ipset", "save"])]
+    for name, prefix in [("router", [])] + [
+            (name, ["nsenter", "-t", str(peer.proc.pid), "-n"])
+            for name, peer in namespaces if peer.proc.poll() is None]:
+        commands.append((name, prefix, ["ip", "-br", "address"]))
+        for family in ("-4", "-6"):
+            commands.append((name, prefix, ["ip", family, "rule", "show"]))
+            commands.append((name, prefix, ["ip", family, "route", "show", "table", "all"]))
+        if name == "client":
+            commands.append((name, prefix, ["ip", "-4", "route", "get", "198.51.100.53"]))
+            commands.append((name, prefix, ["ip", "-6", "route", "get", "fd42:2::53"]))
+    for name, prefix, command in commands:
+        print(json.dumps({"diagnostic_namespace": name, "command": command}),
+              file=sys.stderr, flush=True)
+        try:
+            result = subprocess.run(prefix + command, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, timeout=5, check=False)
+            print(result.stdout, file=sys.stderr, flush=True)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(f"diagnostic failed: {exc}", file=sys.stderr, flush=True)
+
+
 def integration(binary):
     if os.stat("/proc/self/ns/net").st_ino == os.stat("/proc/1/ns/net").st_ino:
         raise SystemExit("Refusing host network namespace; run under unshare --net")
     peers = []
+    namespaces = []
     script = os.path.abspath(__file__)
     ident = 0
     try:
@@ -137,6 +165,7 @@ def integration(binary):
         guest = Peer(["unshare", "--net", sys.executable, script, "--server", "7", "5353"], True)
         external = Peer(["unshare", "--net", sys.executable, script, "--server", "7", "53"], True)
         peers.extend((client, guest, external))
+        namespaces.extend((("client", client), ("guest", guest), ("external", external)))
         configure_endpoint(client, "mt-p-lan", "mt-p-client", "192.0.2.1", "192.0.2.2", "fd42:1::1", "fd42:1::2")
         configure_endpoint(guest, "mt-p-guest", "mt-p-gclient", "192.0.3.1", "192.0.3.2", "fd42:3::1", "fd42:3::2")
         configure_endpoint(external, "mt-p-wan", "mt-p-server", "198.51.100.1", "198.51.100.53", "fd42:2::1", "fd42:2::53")
@@ -157,10 +186,19 @@ def integration(binary):
             run(tool, "-t", "mangle", "-A", "PREROUTING", "-s", second, "-j", "MARK", "--set-mark", "0x43")
 
         helper = None
+        primary_sources = {
+            client: {4: "192.0.2.2", 6: "fd42:1::2"},
+            guest: {4: "192.0.3.2", 6: "fd42:3::2"},
+        }
 
         def check(peer, family, protocol, destination, tag, observed, source=None, port=53, routed=False):
             nonlocal ident
             ident += 1
+            # IPv6 source selection can prefer a later-added alias, including
+            # the deliberately excluded ::180. Every case must exercise the
+            # stated client identity, independently of address insertion order.
+            if source is None and peer is not None:
+                source = primary_sources[peer][family]
             tool = "iptables" if family == 4 else "ip6tables"
             foreign_counter = f"foreign-after-{protocol}-{port}"
             before_foreign = counter(tool, foreign_counter) if peer else 0
@@ -172,12 +210,15 @@ def integration(binary):
                                         script, "--query", json.dumps(command)))
             else:
                 result = query(command)
+            observed_line = helper.command(f"seen {ident}")
+            if source is not None:
+                assert result["source"] == source, (command, result, observed_line)
             if tag is None:
-                assert "error" in result, f"normal blackhole route was bypassed: {result}"
+                assert "error" in result, f"normal blackhole route was bypassed: {command}, {result}, {observed_line}"
             else:
-                assert result.get("data") == answer(ident, tag).hex(), (command, result, tag)
+                assert result.get("data") == answer(ident, tag).hex(), (command, result, tag, observed_line)
                 assert result["peer"][1] == port, f"client-visible DNS port changed: {result}"
-            assert helper.command(f"seen {ident}") == f"seen {ident} {observed}"
+            assert observed_line == f"seen {ident} {observed}", (command, observed_line)
             if peer:
                 assert counter(tool, foreign_counter) > before_foreign, "own gate bypassed subsequent foreign mangle rule"
             if routed:
@@ -257,6 +298,9 @@ def integration(binary):
               "manual source/CIDR and real-upstream exemptions, normal routing for exempt sources, "
               "policy include/exclude/unknown with matching routing IPSet, foreign mangle traversal, "
               "non53 and loopback/OUTPUT, rule reconstruction, disable and failed IPv6 install cleanup")
+    except Exception:
+        dump_failure_state(namespaces)
+        raise
     finally:
         for peer in reversed(peers):
             peer.terminate()
