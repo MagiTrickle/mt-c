@@ -19,12 +19,13 @@ static void group_snapshot_free(mt_group_snapshot_t *g)
 /* The snapshot owns the entry immediately so that all partial builds use
  * the same cleanup path. Take ownership of name even on failure. */
 static mt_matcher_t *append_snapshot_entry(mt_ruleset_snapshot_t *snap, mt_id_t id,
-                                            char *name)
+                                            uint16_t routing_order, char *name)
 {
     if (!name) { return NULL; }
     mt_group_snapshot_t *gs = calloc(1, sizeof(*gs));
     if (!gs) { free(name); return NULL; }
     gs->id = id;
+    gs->routing_order = routing_order;
     gs->name = name;
     gs->matcher = mt_matcher_new();
     snap->groups[snap->n_groups++] = gs;
@@ -53,7 +54,8 @@ mt_ruleset_snapshot_t *mt_ruleset_snapshot_build(const mt_config_t *cfg)
         if (!g->enable) {
             continue; /* disabled groups can never emit an action */
         }
-        mt_matcher_t *m = append_snapshot_entry(snap, g->id, strdup(g->name ? g->name : ""));
+        mt_matcher_t *m = append_snapshot_entry(snap, g->id, mt_group_routing_order(g),
+                                                 strdup(g->name ? g->name : ""));
         if (!m) { goto fail; }
         for (size_t j = 0; j < g->n_rules; j++) {
             const mt_rule_t *r = g->rules[j];
@@ -67,7 +69,8 @@ mt_ruleset_snapshot_t *mt_ruleset_snapshot_build(const mt_config_t *cfg)
     for (size_t i = 0; i < cfg->n_subscriptions; i++) {
         const mt_subscription_t *sub = cfg->subscriptions[i];
         if (!mt_sub_runtime_enabled(sub)) { continue; }
-        mt_matcher_t *m = append_snapshot_entry(snap, sub->id, mt_sub_runtime_name(sub));
+        mt_matcher_t *m = append_snapshot_entry(snap, sub->id, mt_routing_order(sub->priority, true),
+                                                 mt_sub_runtime_name(sub));
         if (!m) { goto fail; }
         for (size_t j = 0; j < sub->n_rules; j++) {
             const mt_sub_rule_t *r = sub->rules[j];

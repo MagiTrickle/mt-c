@@ -1282,6 +1282,7 @@ static mt_err_t daemon_start(struct daemon *d, mt_config_t *cfg, const char *con
         .app = d->app,
         .settings = settings,
         .query_log = d->query_log,
+        .dns_pipeline = d->pipeline,
         .dns_clients = d->dns_clients,
         .config_path = config_path,
         .config_version = MT_CONFIG_VERSION,

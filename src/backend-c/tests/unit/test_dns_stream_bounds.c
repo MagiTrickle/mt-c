@@ -121,11 +121,59 @@ cleanup:
     PASS();
 #undef CHECK
 }
+TEST journal_matches_current_rules_on_replay_and_live_queries(void) {
+    mt_rule_t exact = {.enable = true, .type = "domain", .rule = "api.example.org"};
+    mt_rule_t suffix = {.enable = true, .type = "namespace", .rule = "example.org"};
+    mt_rule_t *rules[] = {&exact, &suffix};
+    mt_group_t a = {.id = {{1}}, .enable = true, .priority = 300, .rules = rules, .n_rules = 1};
+    mt_group_t b = {.id = {{2}}, .enable = true, .priority = 300, .rules = rules + 1, .n_rules = 1};
+    mt_group_t *groups[] = {&a, &b};
+    mt_sub_rule_t subrule = {.enable = true, .type = "domain", .rule = "api.example.org"};
+    mt_sub_rule_t *subrules[] = {&subrule};
+    mt_subscription_t sub = {.id = {{3}}, .enable = true, .iface = "eth0", .priority = 300,
+                             .rules = subrules, .n_rules = 1};
+    mt_subscription_t *subs[] = {&sub};
+    mt_config_t cfg = {.groups = groups, .n_groups = 2, .subscriptions = subs, .n_subscriptions = 1};
+    mt_dns_pipeline_t *p = mt_dns_pipeline_create(NULL, 0, NULL, NULL);
+    ASSERT(p);
+    mt_dns_pipeline_set_snapshot(p, mt_ruleset_snapshot_build(&cfg));
+    mt_dns_query_log_t *log = mt_dns_query_log_create_budget(32768);
+    ASSERT(log && mt_dns_query_log_set_enabled(log, true));
+    dns_stream_t stream = {.log = log, .pipeline = p};
+    mt_dns_query_log_append(log, "192.0.2.1", "api.example.org", 1, false, 0);
+    ASSERT(advance_to_begin(&stream));
+    size_t len;
+    char *text = dns_stream_next(&stream, &len);
+    ASSERT(text && strstr(text, "snapshot_chunk") && strstr(text, "\"match_id\":\"02000000\""));
+    free(text);
+    text = dns_stream_next(&stream, &len);
+    ASSERT(text && strstr(text, "snapshot_end"));
+    free(text);
+
+    sub.priority++;
+    mt_dns_pipeline_set_snapshot(p, mt_ruleset_snapshot_build(&cfg));
+    mt_dns_query_log_append(log, "192.0.2.2", "api.example.org", 28, false, 1);
+    text = dns_stream_next(&stream, &len);
+    ASSERT(text && strstr(text, "event: query") && strstr(text, "\"match_id\":\"03000000\""));
+    free(text);
+
+    b.enable = false;
+    subrule.enable = false;
+    mt_dns_pipeline_set_snapshot(p, mt_ruleset_snapshot_build(&cfg));
+    mt_dns_query_log_append(log, "192.0.2.2", "other.example.org", 65, false, 2);
+    text = dns_stream_next(&stream, &len);
+    ASSERT(text && strstr(text, "other.example.org") && !strstr(text, "match_id"));
+    free(text);
+    mt_dns_query_log_destroy(log);
+    mt_dns_pipeline_destroy(p);
+    PASS();
+}
 GREATEST_MAIN_DEFS();
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(continuous_eviction_cannot_restart_one_snapshot_forever);
     RUN_TEST(snapshot_deadline_is_not_extended_by_write_progress);
     RUN_TEST(unavailable_metadata_timer_preserves_dns_stream_and_can_retry);
+    RUN_TEST(journal_matches_current_rules_on_replay_and_live_queries);
     GREATEST_MAIN_END();
 }

@@ -118,6 +118,24 @@ void mt_dns_pipeline_set_snapshot(mt_dns_pipeline_t *p,
     mt_ruleset_snapshot_free(old);
 }
 
+bool mt_dns_pipeline_match_name(const mt_dns_pipeline_t *p, const char *domain, mt_id_t *id)
+{
+    if (!p || !p->snapshot) { return false; }
+    const mt_group_snapshot_t *best = NULL;
+    for (size_t i = 0; i < p->snapshot->n_groups; i++) {
+        const mt_group_snapshot_t *g = p->snapshot->groups[i];
+        if (best && (best->routing_order > g->routing_order ||
+                     (best->routing_order == g->routing_order &&
+                      memcmp(best->id.b, g->id.b, sizeof(g->id.b)) >= 0))) {
+            continue;
+        }
+        if (mt_matcher_match(g->matcher, domain)) { best = g; }
+    }
+    if (!best) { return false; }
+    *id = best->id;
+    return true;
+}
+
 void mt_dns_pipeline_set_additional_ttl(mt_dns_pipeline_t *p,
                                         uint32_t additional_ttl_seconds)
 {

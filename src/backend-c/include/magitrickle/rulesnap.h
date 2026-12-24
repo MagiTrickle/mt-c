@@ -40,6 +40,7 @@
 
 typedef struct mt_group_snapshot {
     mt_id_t id;
+    uint16_t routing_order;
     char *name; /* owned copy, for logging only */
     mt_matcher_t *matcher;
 } mt_group_snapshot_t;
