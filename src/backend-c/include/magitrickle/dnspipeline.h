@@ -55,7 +55,8 @@ void mt_dns_pipeline_set_snapshot(mt_dns_pipeline_t *p,
 
 /* Read-only journal lookup on the loop thread. Match the question name
  * against the current rules without looking up IPs or emitting actions. */
-bool mt_dns_pipeline_match_name(const mt_dns_pipeline_t *p, const char *domain, mt_id_t *id);
+bool mt_dns_pipeline_match_name(const mt_dns_pipeline_t *p, const char *domain,
+                                mt_id_t *id, mt_id_t *rule_id);
 
 void mt_dns_pipeline_handle_message(mt_dns_pipeline_t *p,
                                     const mt_dns_msg_t *msg, int64_t now);

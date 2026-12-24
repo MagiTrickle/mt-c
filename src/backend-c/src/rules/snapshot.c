@@ -59,7 +59,7 @@ mt_ruleset_snapshot_t *mt_ruleset_snapshot_build(const mt_config_t *cfg)
         if (!m) { goto fail; }
         for (size_t j = 0; j < g->n_rules; j++) {
             const mt_rule_t *r = g->rules[j];
-            if (r->enable && mt_matcher_add(m, r->type, r->rule) != MT_OK) { goto fail; }
+            if (r->enable && mt_matcher_add_rule(m, r->type, r->rule, r->id) != MT_OK) { goto fail; }
         }
     }
 
@@ -84,7 +84,7 @@ mt_ruleset_snapshot_t *mt_ruleset_snapshot_build(const mt_config_t *cfg)
                 pattern = mt_sub_rule_pattern(r->rule);
             }
             if (!pattern) { goto fail; }
-            mt_err_t err = mt_matcher_add(m, r->type, pattern);
+            mt_err_t err = mt_matcher_add_rule(m, r->type, pattern, r->id);
             free(converted);
             if (err != MT_OK) { goto fail; }
         }

@@ -110,11 +110,13 @@ static char *dns_snapshot_retry(dns_stream_t *s, size_t *len) {
  * metadata out of the history budget and off the DNS capture path. */
 static cJSON *dns_stream_row(const dns_stream_t *s, const mt_dns_query_entry_t *entry) {
     cJSON *row = dns_query_json(entry, NULL);
-    mt_id_t id;
-    if (row && mt_dns_pipeline_match_name(s->pipeline, entry->domain, &id)) {
-        char text[MT_ID_STR_LEN];
+    mt_id_t id, rule_id;
+    if (row && mt_dns_pipeline_match_name(s->pipeline, entry->domain, &id, &rule_id)) {
+        char text[MT_ID_STR_LEN], rule[MT_ID_STR_LEN];
         mt_id_format(id, text);
-        if (!cJSON_AddStringToObject(row, "match_id", text)) {
+        mt_id_format(rule_id, rule);
+        if (!cJSON_AddStringToObject(row, "match_id", text) ||
+            !cJSON_AddStringToObject(row, "match_rule_id", rule)) {
             cJSON_Delete(row);
             return NULL;
         }

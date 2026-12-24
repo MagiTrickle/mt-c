@@ -122,13 +122,13 @@ cleanup:
 #undef CHECK
 }
 TEST journal_matches_current_rules_on_replay_and_live_queries(void) {
-    mt_rule_t exact = {.enable = true, .type = "domain", .rule = "api.example.org"};
-    mt_rule_t suffix = {.enable = true, .type = "namespace", .rule = "example.org"};
+    mt_rule_t exact = {.id = {{10}}, .enable = true, .type = "domain", .rule = "api.example.org"};
+    mt_rule_t suffix = {.id = {{11}}, .enable = true, .type = "namespace", .rule = "example.org"};
     mt_rule_t *rules[] = {&exact, &suffix};
     mt_group_t a = {.id = {{1}}, .enable = true, .priority = 300, .rules = rules, .n_rules = 1};
     mt_group_t b = {.id = {{2}}, .enable = true, .priority = 300, .rules = rules + 1, .n_rules = 1};
     mt_group_t *groups[] = {&a, &b};
-    mt_sub_rule_t subrule = {.enable = true, .type = "domain", .rule = "api.example.org"};
+    mt_sub_rule_t subrule = {.id = {{12}}, .enable = true, .type = "domain", .rule = "api.example.org"};
     mt_sub_rule_t *subrules[] = {&subrule};
     mt_subscription_t sub = {.id = {{3}}, .enable = true, .iface = "eth0", .priority = 300,
                              .rules = subrules, .n_rules = 1};
@@ -145,6 +145,7 @@ TEST journal_matches_current_rules_on_replay_and_live_queries(void) {
     size_t len;
     char *text = dns_stream_next(&stream, &len);
     ASSERT(text && strstr(text, "snapshot_chunk") && strstr(text, "\"match_id\":\"02000000\""));
+    ASSERT(strstr(text, "\"match_rule_id\":\"0b000000\""));
     free(text);
     text = dns_stream_next(&stream, &len);
     ASSERT(text && strstr(text, "snapshot_end"));
@@ -155,6 +156,7 @@ TEST journal_matches_current_rules_on_replay_and_live_queries(void) {
     mt_dns_query_log_append(log, "192.0.2.2", "api.example.org", 28, false, 1);
     text = dns_stream_next(&stream, &len);
     ASSERT(text && strstr(text, "event: query") && strstr(text, "\"match_id\":\"03000000\""));
+    ASSERT(strstr(text, "\"match_rule_id\":\"0c000000\""));
     free(text);
 
     b.enable = false;
@@ -162,7 +164,8 @@ TEST journal_matches_current_rules_on_replay_and_live_queries(void) {
     mt_dns_pipeline_set_snapshot(p, mt_ruleset_snapshot_build(&cfg));
     mt_dns_query_log_append(log, "192.0.2.2", "other.example.org", 65, false, 2);
     text = dns_stream_next(&stream, &len);
-    ASSERT(text && strstr(text, "other.example.org") && !strstr(text, "match_id"));
+    ASSERT(text && strstr(text, "other.example.org") && !strstr(text, "match_id") &&
+           !strstr(text, "match_rule_id"));
     free(text);
     mt_dns_query_log_destroy(log);
     mt_dns_pipeline_destroy(p);

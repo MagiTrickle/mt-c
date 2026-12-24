@@ -68,14 +68,17 @@ are documented in `dns-byte-budget.md`. The earlier review measurements remain i
 
 The timeline combines A (IPv4), AAAA (IPv6) and HTTPS questions received
 within one second of the first question when the client, case-insensitive
-domain, transport and matching rule set agree. A repeated type starts a new
-row. Each question remains a separate record in RAM.
+domain, transport, matching rule set and matched rule agree. A repeated type
+starts a new row. Each question remains a separate record in RAM.
 
-The row appears immediately. Its type list grows as related questions arrive.
-Select the list to see each raw type, millisecond timestamp and transport.
+Expand the row to see its DNS types, individual millisecond timestamps and
+transport. Related questions appear in the same detail view as they arrive.
 Types use the same colors as in the application log. The Group column shows
-the matching group or subscription when available. For unmatched questions,
-the plus button opens the rule editor.
+the matching group or subscription. Select its name to open the corresponding
+routing tab and highlight the rule. For unmatched questions, the plus button
+opens the rule editor. After adding a rule, the journal links matching
+unassigned rows to the new rule in the group draft. Save changes on the
+Groups tab to apply them. A match reported by the server takes precedence.
 
 The pinned date above the time column follows the first visible question.
 Select it to switch between newest first (default) and oldest first. In
@@ -106,12 +109,13 @@ immediately. Enable/disable changes are broadcast with `capture`; clearing uses
 `clear`. Live rows carry `retained_from` so the WebUI drops byte-budget evictions
 independently of the byte-derived admission bound, and `memory_used` updates the usage display.
 
-Snapshot and live SSE rows optionally include `match_id`, the eight-digit hex ID
-of the highest-priority enabled routing group or subscription matching the
-question name when the row is streamed. The WebUI resolves the ID against its
-loaded lists. A replay uses the current rules. The badge describes a name
-match only. A CNAME target, the resolved addresses and the actual packet route
-can give different results.
+For a match, snapshot and live SSE rows include the eight-digit hexadecimal
+ID of the highest-priority enabled group or subscription in `match_id` and
+the ID of its matching rule in `match_rule_id`. The WebUI accepts older
+rows containing only `match_id` and displays the name without a link.
+A replay uses the current rules.
+The badge describes a name match only. A CNAME target, the resolved addresses
+and the actual packet route can give different results.
 
 Snapshots may exceed 2 MiB in total, but each event is bounded to 64 KiB. The
 browser stages chunks and atomically replaces history after complete validation.
