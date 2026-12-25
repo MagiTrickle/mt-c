@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "magitrickle/dns_cache.h"
+#include "magitrickle/domain_hash.h"
 #include "magitrickle/dnspipeline.h"
 
 void *__real_malloc(size_t size);
@@ -411,7 +412,10 @@ TEST bounded_domain_count_drops(void)
     mt_cache_add_address(r, "a.com", IP1234, 4, 60, 1000);
     mt_cache_add_address(r, "b.com", IP1234, 4, 60, 1000);
     ASSERT_EQ(2u, (unsigned)mt_cache_domain_count(r));
-    mt_cache_add_address(r, "c.com", IP1234, 4, 60, 1000); /* over cap */
+    /* A dropped domain must still match its own rules and leave the previous
+     * address hint intact. */
+    ASSERT_EQ(mt_domain_hash("c.com"), mt_cache_add_address(r, "c.com", IP1234, 4, 60, 1000));
+    ASSERT_EQ(mt_domain_hash("b.com"), mt_cache_add_address(r, "b.com", IP1234, 4, 60, 1000));
     ASSERT_EQ(2u, (unsigned)mt_cache_domain_count(r));
     ASSERT_EQ(1u, (unsigned)mt_cache_dropped(r));
 

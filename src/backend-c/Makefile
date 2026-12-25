@@ -310,7 +310,7 @@ $(BUILDDIR)/tests/test_port_remap: tests/unit/test_port_remap.c $(LIB_OBJS) $(TE
 $(BUILDDIR)/tests/test_dns_pipeline: tests/unit/test_dns_pipeline.c $(MAIN_SRC) $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) \
-	    -Wl,--wrap=mt_matcher_match \
+	    -Wl,--wrap=mt_matcher_match -Wl,--wrap=mt_matcher_find_query \
 	    -Wl,--wrap=mt_app_find_group_by_id -Wl,--wrap=mt_app_find_subscription_ruleset_by_id \
 	    -Wl,--wrap=mt_ruleset_add_ipv4 -Wl,--wrap=mt_ruleset_add_ipv6 \
 	    -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)

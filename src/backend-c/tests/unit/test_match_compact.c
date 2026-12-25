@@ -76,6 +76,7 @@ static void *moving_realloc(void *ptr, size_t size)
 #define mt_matcher_match compact_matcher_match
 #define mt_matcher_add_rule compact_matcher_add_rule
 #define mt_matcher_find_rule compact_matcher_find_rule
+#define mt_matcher_find_query compact_matcher_find_query
 #define malloc moving_malloc
 #define calloc moving_calloc
 #define realloc moving_realloc
@@ -95,6 +96,7 @@ static void *moving_realloc(void *ptr, size_t size)
 #undef mt_matcher_match
 #undef mt_matcher_add_rule
 #undef mt_matcher_find_rule
+#undef mt_matcher_find_query
 
 #define trie_node legacy_trie_node
 #define trie_node_t legacy_trie_node_t
@@ -123,11 +125,16 @@ static void clear_pair(ns_trie_t *current, legacy_ns_trie_t *old)
     CHECK(live_blocks == 0 && live_bytes == 0);
 }
 
+static bool contains_namespace(const ns_trie_t *t, const char *name)
+{
+    return ns_trie_find(t, name, strlen(name)) != NULL;
+}
+
 static void same_match(const ns_trie_t *current, const legacy_ns_trie_t *old,
                          const char *name)
 {
     bool want = legacy_ns_match(old, name);
-    bool got = ns_trie_find(current, name);
+    bool got = contains_namespace(current, name);
     if (got != want) { fprintf(stderr, "namespace mismatch for '%s'\n", name); }
     CHECK(got == want);
 }
@@ -216,13 +223,13 @@ static void every_large_rule_survives_growth(void)
     size_t calls = allocation_calls;
     for (size_t i = 0; i < 20000; i++) {
         snprintf(pattern, sizeof(pattern), "host%zu.site%zu.tld%zu", i, i / 8, i % 31);
-        CHECK(ns_trie_find(&current, pattern));
+        CHECK(contains_namespace(&current, pattern));
         same_match(&current, &old, pattern);
         snprintf(query, sizeof(query), "child.%s", pattern);
-        CHECK(ns_trie_find(&current, query));
+        CHECK(contains_namespace(&current, query));
         same_match(&current, &old, query);
         snprintf(query, sizeof(query), "host%zu.site%zu.tld%zu", i, i / 8, (i + 1) % 31);
-        CHECK(!ns_trie_find(&current, query));
+        CHECK(!contains_namespace(&current, query));
         same_match(&current, &old, query);
     }
     CHECK(allocation_calls == calls); /* no query-path allocation */
@@ -241,14 +248,14 @@ static void hash_collisions_are_not_matches(void)
     }
     CHECK(current.child_count == 9); /* exercise hashing, not the small fanout path */
     CHECK(ns_trie_insert(&current, one, (mt_id_t){0}) == MT_OK);
-    CHECK(ns_trie_find(&current, one));
-    CHECK(!ns_trie_find(&current, two));
+    CHECK(contains_namespace(&current, one));
+    CHECK(!contains_namespace(&current, two));
     CHECK(ns_trie_insert(&current, two, (mt_id_t){0}) == MT_OK);
-    CHECK(ns_trie_find(&current, one) && ns_trie_find(&current, two));
+    CHECK(contains_namespace(&current, one) && contains_namespace(&current, two));
     CHECK(ns_trie_insert(&current, "shared.first", (mt_id_t){0}) == MT_OK);
     CHECK(ns_trie_insert(&current, "other.second", (mt_id_t){0}) == MT_OK);
-    CHECK(!ns_trie_find(&current, "shared.second"));
-    CHECK(!ns_trie_find(&current, "other.first"));
+    CHECK(!contains_namespace(&current, "shared.second"));
+    CHECK(!contains_namespace(&current, "other.first"));
     ns_trie_clear(&current);
     CHECK(live_blocks == 0);
 }
@@ -261,16 +268,16 @@ static void long_labels_and_deep_names(void)
     memset(long_name, 'x', 70000); long_name[70000] = '\0';
     CHECK(ns_trie_insert(&current, long_name, (mt_id_t){0}) == MT_OK);
     CHECK(legacy_ns_insert(&old, long_name) == MT_OK);
-    CHECK(ns_trie_find(&current, long_name));
+    CHECK(contains_namespace(&current, long_name));
     same_match(&current, &old, long_name);
     long_name[69999] = 'y';
-    CHECK(!ns_trie_find(&current, long_name));
+    CHECK(!contains_namespace(&current, long_name));
     same_match(&current, &old, long_name);
     clear_pair(&current, &old);
     /* Destruction is iterative in the compact representation. */
     for (size_t i = 0; i < 70000; i++) { long_name[i] = i % 2 ? '.' : 'a'; }
     CHECK(ns_trie_insert(&current, long_name, (mt_id_t){0}) == MT_OK);
-    CHECK(ns_trie_find(&current, long_name));
+    CHECK(contains_namespace(&current, long_name));
     ns_trie_clear(&current);
     free(long_name);
     CHECK(live_blocks == 0 && live_bytes == 0);

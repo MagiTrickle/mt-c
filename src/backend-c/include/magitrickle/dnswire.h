@@ -110,4 +110,9 @@ mt_err_t mt_dns_make_fake_ptr_response(const uint8_t *req, size_t len,
 mt_err_t mt_dns_name_to_string(const uint8_t *name, size_t name_len,
                                char *buf, size_t buf_len);
 
+/* Routing and Hosts use the same escaping without the final dot. The root
+ * becomes an empty string. length is optional and excludes the NUL. */
+mt_err_t mt_dns_name_to_domain(const uint8_t *name, size_t name_len,
+                               char *buf, size_t buf_len, size_t *length);
+
 #endif /* MAGITRICKLE_DNSWIRE_H */

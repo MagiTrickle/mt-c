@@ -633,11 +633,9 @@ static void log_routing_response(struct daemon *d, const mt_dns_msg_t *msg, int6
             if ((len != 0 && rr->rdata_len != len) ||
                 (len == 0 && rr->rtype != MT_DNS_TYPE_CNAME)) { continue; }
             char domain[1100];
-            if (mt_dns_name_to_string(rr->name, rr->name_len, domain, sizeof(domain)) != MT_OK) {
+            if (mt_dns_name_to_domain(rr->name, rr->name_len, domain, sizeof(domain), NULL) != MT_OK) {
                 continue;
             }
-            size_t n = strlen(domain);
-            if (n != 0 && domain[n - 1] == '.') { domain[n - 1] = '\0'; }
             if (len != 0) {
                 log_routing_address(&ctx, rr->rdata, len, domain,
                                     len == 4 ? "A" : "AAAA");

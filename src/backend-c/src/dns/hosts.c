@@ -610,14 +610,13 @@ mt_err_t mt_hosts_answer(const mt_hosts_snapshot_t *snapshot,
     if (question->qclass != 1 || (question->qtype != MT_DNS_TYPE_A &&
         question->qtype != MT_DNS_TYPE_AAAA)) { return MT_ERR_NOENT; }
     char presented[4 * MT_DNS_MAX_NAME + 2], folded[sizeof(presented)];
-    if (mt_dns_name_to_string(question->name, question->name_len, presented,
-                             sizeof(presented)) != MT_OK) { return MT_ERR_NOENT; }
+    size_t length;
+    if (mt_dns_name_to_domain(question->name, question->name_len, presented,
+                             sizeof(presented), &length) != MT_OK) { return MT_ERR_NOENT; }
     /* Use the same presentation subject as routing, without the terminal DNS
      * root dot. Do not reject underscore/escaped labels before pattern lookup.
      * Hosts names/globs are case folded; regex keeps original case, including
      * support for PCRE inline flags such as (?-i). No query-time allocations. */
-    size_t length = strlen(presented);
-    if (length && presented[length - 1] == '.') { presented[--length] = '\0'; }
     for (size_t i = 0; i < length; i++) {
         unsigned char ch = (unsigned char)presented[i];
         folded[i] = ch >= 'A' && ch <= 'Z' ? (char)(ch - 'A' + 'a') : (char)ch;

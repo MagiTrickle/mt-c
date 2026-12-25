@@ -296,9 +296,8 @@ static bool rule_matches(const compiled_rule_t *m, regex_workspace_t *w,
 }
 
 static const mt_id_t *scan_rules(const compiled_rule_t *rules, size_t count, regex_workspace_t *w,
-                                 const char *domain)
+                                 const char *domain, size_t len)
 {
-    size_t len = strlen(domain);
     char folded[KEYWORD_BUFFER];
     folded[0] = '\0';
     for (size_t i = 0; i < count; i++) {
@@ -309,7 +308,7 @@ static const mt_id_t *scan_rules(const compiled_rule_t *rules, size_t count, reg
 
 bool mt_rule_matcher_match(mt_rule_matcher_t *m, const char *domain)
 {
-    return scan_rules(&m->compiled, 1, &m->regex, domain) != NULL;
+    return scan_rules(&m->compiled, 1, &m->regex, domain, strlen(domain)) != NULL;
 }
 
 /* ---------------- per-group index ---------------- */
@@ -386,13 +385,6 @@ static mt_err_t exact_set_insert(exact_set_t *set, const char *s, mt_id_t id)
     set->slots[idx] = entry;
     set->len++;
     return MT_OK;
-}
-
-static const mt_id_t *exact_set_find(const exact_set_t *set, const char *s)
-{
-    if (!set->cap) { return NULL; }
-    const exact_rule_t *entry = set->slots[exact_slot(set, s, mt_domain_hash(s))];
-    return entry ? &entry->id : NULL;
 }
 
 static void exact_set_clear(exact_set_t *set)
@@ -601,9 +593,8 @@ static mt_err_t ns_trie_insert(ns_trie_t *t, const char *rule, mt_id_t id)
     return MT_OK;
 }
 
-static const mt_id_t *ns_trie_find(const ns_trie_t *t, const char *domain)
+static const mt_id_t *ns_trie_find(const ns_trie_t *t, const char *domain, size_t len)
 {
-    size_t len = strlen(domain);
     if (t->has_empty_rule && (len == 0 || domain[len - 1] == '.')) { return &t->empty_rule_id; }
     if (t->cap_slots == 0) { return NULL; }
     uint32_t node = 0;
@@ -673,15 +664,28 @@ mt_err_t mt_matcher_add_rule(mt_matcher_t *m, const char *type, const char *rule
     return err;
 }
 
-const mt_id_t *mt_matcher_find_rule(mt_matcher_t *m, const char *domain)
+const mt_id_t *mt_matcher_find_query(mt_matcher_t *m, mt_match_query_t *query)
 {
-    const mt_id_t *id = exact_set_find(&m->exact, domain);
-    if (id) { return id; }
-    if (m->ns.cap_slots || m->ns.has_empty_rule) {
-        id = ns_trie_find(&m->ns, domain);
+    const char *domain = query->domain;
+    if (m->exact.cap) {
+        if (!query->hash) { query->hash = mt_domain_hash(domain); }
+        size_t i = exact_slot(&m->exact, domain, query->hash);
+        if (m->exact.slots[i]) { return &m->exact.slots[i]->id; }
+    }
+    bool suffixes = m->ns.cap_slots || m->ns.has_empty_rule;
+    if (!suffixes && !m->n_scan) { return NULL; }
+    if (!query->length) { query->length = strlen(domain); }
+    if (suffixes) {
+        const mt_id_t *id = ns_trie_find(&m->ns, domain, query->length);
         if (id) { return id; }
     }
-    return m->n_scan ? scan_rules(m->scan, m->n_scan, &m->regex, domain) : NULL;
+    return m->n_scan ? scan_rules(m->scan, m->n_scan, &m->regex, domain, query->length) : NULL;
+}
+
+const mt_id_t *mt_matcher_find_rule(mt_matcher_t *m, const char *domain)
+{
+    mt_match_query_t query = {.domain = domain};
+    return mt_matcher_find_query(m, &query);
 }
 
 bool mt_matcher_match(mt_matcher_t *m, const char *domain)
