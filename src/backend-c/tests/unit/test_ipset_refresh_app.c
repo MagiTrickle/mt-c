@@ -132,6 +132,35 @@ TEST bulk_group_contents_keep_live_ruleset_and_route(void) {
     fixture_clear(&f); PASS();
 }
 
+TEST shared_group_rows_survive_failure_and_replacement(void) {
+    fixture_t f; ASSERT(fixture_init(&f));
+    mt_group_t *live = f.cfg.groups[0], previous = {0};
+    mt_ruleset_t *rs = mt_app_user_group_at(f.app, 0);
+    ASSERT_EQ(MT_OK, mt_group_share_rules(&previous, live));
+    ASSERT(previous.rules != live->rules && previous.rules[1] == live->rules[1]);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        mt_group_t candidate = {0};
+        ASSERT_EQ(MT_OK, mt_group_share_rules(&candidate, live));
+        mt_rule_free(candidate.rules[0]);
+        candidate.rules[0] = mt_rule_new(); ASSERT(candidate.rules[0]);
+        candidate.rules[0]->id = live->rules[0]->id;
+        candidate.rules[0]->enable = true;
+        ASSERT_EQ(MT_OK, mt_strset(&candidate.rules[0]->type, MT_RULE_SUBNET));
+        ASSERT_EQ(MT_OK, mt_strset(&candidate.rules[0]->rule, "192.0.2.2/32"));
+        if (!attempt) { mt_fake_ipset_nl_fail_next(f.group, FAKE_IPSET_CALL_ADD, MT_ERR_IO); }
+        ASSERT_EQ(attempt ? MT_OK : MT_ERR_IO,
+                  mt_app_replace_group_rules(f.app, rs, candidate.rules, candidate.n_rules));
+        ASSERT_STR_EQ(attempt ? "192.0.2.2/32" : "192.0.2.1/32", live->rules[0]->rule);
+        ASSERT_STR_EQ("192.0.2.1/32", previous.rules[0]->rule);
+        ASSERT(previous.rules[1] == live->rules[1]);
+        if (!attempt) { CHECK_CALL(expect_address(rs, 1)); }
+    }
+    fixture_clear(&f);
+    ASSERT_STR_EQ("2001:db8::1/128", previous.rules[1]->rule);
+    mt_group_clear_rules(&previous);
+    PASS();
+}
+
 TEST failed_group_fill_keeps_old_model_and_sets(void) {
     fixture_t f; ASSERT(fixture_init(&f));
     mt_group_t *old = f.cfg.groups[0]; mt_ruleset_t *rs = mt_app_user_group_at(f.app, 0);
@@ -359,6 +388,7 @@ int main(int argc, char **argv) {
     RUN_TEST(subscription_snapshot_failure_happens_before_kernel_or_model_apply);
     RUN_TEST(failed_removal_restores_the_original_subscription_order);
     RUN_TEST(content_apply_holds_app_mutex_and_publishes_only_after_success);
+    RUN_TEST(shared_group_rows_survive_failure_and_replacement);
     RUN_TEST(bulk_group_contents_keep_live_ruleset_and_route);
     RUN_TEST(failed_group_fill_keeps_old_model_and_sets);
     RUN_TEST(reordered_subscription_only_advances_last_check);

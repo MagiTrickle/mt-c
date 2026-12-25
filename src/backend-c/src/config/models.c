@@ -48,6 +48,7 @@ void mt_rule_free(mt_rule_t *r)
     if (r == NULL) {
         return;
     }
+    if (r->extra_refs) { r->extra_refs--; return; }
     free(r->name);
     free(r->type);
     free(r->rule);
@@ -65,15 +66,18 @@ mt_group_t *mt_group_new(void)
     return g;
 }
 
+void mt_group_clear_rules(mt_group_t *g)
+{
+    for (size_t i = 0; i < g->n_rules; i++) { mt_rule_free(g->rules[i]); }
+    free(g->rules);
+    g->rules = NULL;
+    g->n_rules = 0;
+}
+
 void mt_group_free(mt_group_t *g)
 {
-    if (g == NULL) {
-        return;
-    }
-    for (size_t i = 0; i < g->n_rules; i++) {
-        mt_rule_free(g->rules[i]);
-    }
-    free(g->rules);
+    if (!g) { return; }
+    mt_group_clear_rules(g);
     free(g->name);
     free(g->color);
     free(g->iface);
@@ -81,18 +85,19 @@ void mt_group_free(mt_group_t *g)
     free(g);
 }
 
+#define INITIAL_ARRAY_CAP 8u
+
 static mt_err_t grow_array(void ***arr, size_t n)
 {
-    /* grow by doubling starting at 8 */
-    if ((n & (n - 1)) == 0 && n >= 8) {
+    if ((n & (n - 1)) == 0 && n >= INITIAL_ARRAY_CAP) {
         void **na = realloc(*arr, n * 2 * sizeof(void *));
         if (na == NULL) {
             return MT_ERR_NOMEM;
         }
         *arr = na;
-    } else if (n < 8) {
+    } else if (n < INITIAL_ARRAY_CAP) {
         if (*arr == NULL) {
-            void **na = calloc(8, sizeof(void *));
+            void **na = calloc(INITIAL_ARRAY_CAP, sizeof(void *));
             if (na == NULL) {
                 return MT_ERR_NOMEM;
             }
@@ -109,6 +114,27 @@ mt_err_t mt_group_add_rule(mt_group_t *g, mt_rule_t *r)
         return err;
     }
     g->rules[g->n_rules++] = r;
+    return MT_OK;
+}
+
+mt_err_t mt_group_share_rules(mt_group_t *dst, const mt_group_t *source)
+{
+    if (dst->rules || dst->n_rules) { return MT_ERR_STATE; }
+    if (!source->n_rules) { return MT_OK; }
+    /* Match grow_array's capacity so a later append can reuse this vector. */
+    size_t cap = INITIAL_ARRAY_CAP;
+    while (cap < source->n_rules) {
+        if (cap > SIZE_MAX / 2 / sizeof(*dst->rules)) { return MT_ERR_NOMEM; }
+        cap *= 2;
+    }
+    dst->rules = malloc(cap * sizeof(*dst->rules));
+    if (!dst->rules) { return MT_ERR_NOMEM; }
+    for (size_t i = 0; i < source->n_rules; i++) {
+        mt_rule_t *r = source->rules[i];
+        if (r->extra_refs == UINT16_MAX) { mt_group_clear_rules(dst); return MT_ERR_LIMIT; }
+        r->extra_refs++;
+        dst->rules[dst->n_rules++] = r;
+    }
     return MT_OK;
 }
 

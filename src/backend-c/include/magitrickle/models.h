@@ -1,9 +1,8 @@
 /* Data models mirroring src/backend/models (Go).
  *
  * Ownership: every char* inside a model is owned by that model (strdup'd on
- * set, freed by the *_free function). Arrays own their elements. Models are
- * plain single-threaded data — concurrent access is the caller's problem
- * (the future core will publish immutable snapshots, decisions.md D-12).
+ * set, freed by the *_free function). Staged groups may share immutable
+ * rules until publication or rollback. Only the loop owner changes references.
  *
  * Contract notes (compatibility-contract.md §1):
  * - absent `enable` in YAML unmarshals to false (plain Go bool);
@@ -47,6 +46,7 @@ typedef struct mt_rule {
     char *type;
     char *rule;
     bool enable;
+    uint16_t extra_refs; /* loop-owned, never serialized */
 } mt_rule_t;
 
 typedef struct mt_group {
@@ -202,6 +202,10 @@ void mt_rule_free(mt_rule_t *r);
 
 mt_group_t *mt_group_new(void);
 void mt_group_free(mt_group_t *g);
+void mt_group_clear_rules(mt_group_t *g);
+/* A staged group has its own pointer array. Shared rows are read-only:
+ * replace a changed row before releasing the previous reference. */
+mt_err_t mt_group_share_rules(mt_group_t *dst, const mt_group_t *source);
 mt_err_t mt_group_add_rule(mt_group_t *g, mt_rule_t *r); /* takes ownership */
 
 mt_sub_rule_t *mt_sub_rule_new(void);

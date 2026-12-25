@@ -609,6 +609,40 @@ TEST fifty_thousand_group_rules_full_compact_strict_and_persist(void) {
     cJSON_Delete(out); harness_stop(h); PASS();
 }
 
+TEST partial_edits_do_not_mutate_live_rows_on_late_conflict(void) {
+    harness_t *h = harness_start(); ASSERT(h);
+    const char *path = "/api/v1/groups/aabbccdd";
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+        "{\"id\":\"aabbccdd\",\"interface\":\"blackhole\",\"rules\":["
+        "{\"name\":\"old\",\"type\":\"domain\",\"rule\":\"one\"},"
+        "{\"name\":\"old\",\"type\":\"domain\",\"rule\":\"two\"}]}", &out));
+    cJSON *rules = cJSON_GetObjectItemCaseSensitive(out, "rules");
+    ASSERT_EQ(2, cJSON_GetArraySize(rules));
+    char first[9], second[9];
+    snprintf(first, sizeof(first), "%s", jstr(cJSON_GetArrayItem(rules, 0), "id"));
+    snprintf(second, sizeof(second), "%s", jstr(cJSON_GetArrayItem(rules, 1), "id"));
+    cJSON_Delete(out);
+    for (int mode = 0; mode < 3; mode++) {
+        char body[1024];
+        snprintf(body, sizeof(body),
+            "{\"interface\":\"blackhole\",\"ruleChanges\":["
+            "{\"id\":\"%s\",\"name\":\"a\",\"type\":\"domain\",\"rule\":\"x\",\"enable\":true,"
+            "\"previous\":{\"name\":\"old\",\"type\":\"domain\",\"rule\":\"one\",\"enable\":false}},"
+            "{\"id\":\"%s\",\"name\":\"b\",\"type\":\"domain\",\"rule\":\"y\",\"enable\":true,"
+            "\"previous\":{\"name\":\"old\",\"type\":\"domain\",\"rule\":\"%s\",\"enable\":false}}]}",
+            first, mode == 1 ? first : second, mode == 0 ? "stale" : "two");
+        ASSERT_EQ(mode == 2 ? 200 : 409, do_request("PUT", path, body, NULL));
+        ASSERT_EQ(200, do_request("GET", "/api/v1/groups/aabbccdd?with_rules=true", NULL, &out));
+        rules = cJSON_GetObjectItemCaseSensitive(out, "rules");
+        ASSERT_EQ(2, cJSON_GetArraySize(rules));
+        ASSERT_STR_EQ(mode == 2 ? "x" : "one", jstr(cJSON_GetArrayItem(rules, 0), "rule"));
+        ASSERT_STR_EQ(mode == 2 ? "y" : "two", jstr(cJSON_GetArrayItem(rules, 1), "rule"));
+        cJSON_Delete(out);
+    }
+    harness_stop(h); PASS();
+}
+
 TEST failed_group_save_returns_error_and_keeps_dirty_retry_possible(void) {
     harness_t *h = harness_start_saved(true); ASSERT(h);
     cJSON *out = NULL;
@@ -761,6 +795,7 @@ GREATEST_MAIN_DEFS();
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(fifty_thousand_group_rules_full_compact_strict_and_persist);
+    RUN_TEST(partial_edits_do_not_mutate_live_rows_on_late_conflict);
     RUN_TEST(failed_group_save_returns_error_and_keeps_dirty_retry_possible);
     RUN_TEST(group_create_and_bulk_reject_subscription_id_collision);
     RUN_TEST(invalid_batch_preserves_existing_groups);

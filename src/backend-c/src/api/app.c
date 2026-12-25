@@ -181,6 +181,7 @@ static bool same_group(const mt_group_t *a, const mt_group_t *b) {
         !same_text(a->name, b->name) || !same_text(a->iface, b->iface) || !same_text(a->color, b->color)) { return false; }
     for (size_t i = 0; i < a->n_rules; i++) {
         const mt_rule_t *x = a->rules[i], *y = b->rules[i];
+        if (x == y) { continue; }
         if (!mt_id_equal(x->id, y->id) || x->enable != y->enable || !same_text(x->name, y->name) ||
             !same_text(x->type, y->type) || !same_text(x->rule, y->rule)) { return false; }
     }
@@ -709,8 +710,7 @@ mt_err_t mt_app_replace_group_rules(mt_app_t *app, mt_ruleset_t *rs, mt_rule_t *
     mt_group_t candidate = *mt_ruleset_group(rs);
     candidate.rules = rules; candidate.n_rules = n;
     mt_err_t err = apply_group_contents(app, rs, &candidate);
-    for (size_t i = 0; i < candidate.n_rules; i++) { mt_rule_free(candidate.rules[i]); }
-    free(candidate.rules);
+    mt_group_clear_rules(&candidate);
     app_nf_leave(app);
     return err;
 }
@@ -1318,17 +1318,7 @@ static mt_err_t clone_reload_group(mt_config_t *dst, const mt_group_t *source)
     if (err == MT_OK) { err = mt_strset(&g->color, source->color); }
     if (err == MT_OK) { err = mt_strset(&g->iface, source->iface); }
     if (err == MT_OK) { err = mt_strset(&g->profile, source->profile); }
-    for (size_t i = 0; err == MT_OK && i < source->n_rules; i++) {
-        const mt_rule_t *r = source->rules[i];
-        mt_rule_t *copy = mt_rule_new();
-        if (!copy) { err = MT_ERR_NOMEM; break; }
-        copy->id = r->id; copy->enable = r->enable;
-        err = mt_strset(&copy->name, r->name);
-        if (err == MT_OK) { err = mt_strset(&copy->type, r->type); }
-        if (err == MT_OK) { err = mt_strset(&copy->rule, r->rule); }
-        if (err == MT_OK) { err = mt_group_add_rule(g, copy); }
-        if (err != MT_OK) { mt_rule_free(copy); }
-    }
+    if (err == MT_OK) { err = mt_group_share_rules(g, source); }
     if (err == MT_OK) { err = mt_config_add_group(dst, g); }
     if (err != MT_OK) { mt_group_free(g); }
     return err;
