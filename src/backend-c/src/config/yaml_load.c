@@ -110,6 +110,56 @@ static mt_err_t load_dns_transport(yaml_document_t *doc, node_t *dns,
     return MT_OK;
 }
 
+/* New interception fields are strictly typed and bounded even while dormant. */
+static mt_err_t load_dns_interception(yaml_document_t *doc, node_t *dns,
+                                      mt_app_config_t *app)
+{
+    if (!dns || node_is_null(dns)) { return MT_OK; }
+    if (dns->type != YAML_MAPPING_NODE) { return MT_ERR_INVAL; }
+    node_t *enabled, *excluded;
+    if (!map_get_unique(doc, dns, "interceptAll", &enabled) ||
+        !map_get_unique(doc, dns, "interceptExclude", &excluded)) { return MT_ERR_INVAL; }
+    if (enabled) {
+        if (enabled->type != YAML_SCALAR_NODE || !scalar_is_plain(enabled) ||
+            strlen(scalar_text(enabled)) != enabled->data.scalar.length) { return MT_ERR_INVAL; }
+        mt_scalar_value_t value = mt_yaml_resolve_plain(scalar_text(enabled));
+        if (value.kind != MT_SCALAR_BOOL) { return MT_ERR_INVAL; }
+        app->dns_proxy.intercept_all = value.b;
+    }
+    if (!excluded) { return MT_OK; }
+    if (excluded->type != YAML_SEQUENCE_NODE) { return MT_ERR_INVAL; }
+    size_t count = (size_t)(excluded->data.sequence.items.top - excluded->data.sequence.items.start);
+    if (count > MT_DNS_INTERCEPT_EXCLUDE_MAX) { return MT_ERR_INVAL; }
+    char **sources = count ? calloc(count, sizeof(*sources)) : NULL;
+    if (count && !sources) { return MT_ERR_NOMEM; }
+    mt_err_t err = MT_OK;
+    for (size_t i = 0; i < count; i++) {
+        node_t *source = node_of(doc, excluded->data.sequence.items.start[i]);
+        if (!source || source->type != YAML_SCALAR_NODE ||
+            source->data.scalar.length > MT_DNS_INTERCEPT_SOURCE_MAX ||
+            strlen(scalar_text(source)) != source->data.scalar.length ||
+            (scalar_is_plain(source) && mt_yaml_resolve_plain(scalar_text(source)).kind != MT_SCALAR_STR)) {
+            err = MT_ERR_INVAL; break;
+        }
+        char normalized[MT_DNS_INTERCEPT_SOURCE_MAX + 1u];
+        err = mt_dns_intercept_source_normalize(scalar_text(source), normalized);
+        if (err != MT_OK) { break; }
+        sources[i] = strdup(normalized);
+        if (!sources[i]) { err = MT_ERR_NOMEM; break; }
+    }
+    if (err != MT_OK) {
+        for (size_t i = 0; i < count; i++) { free(sources[i]); }
+        free(sources); return err;
+    }
+    for (size_t i = 0; i < app->dns_proxy.n_intercept_exclude; i++) {
+        free(app->dns_proxy.intercept_exclude[i]);
+    }
+    free(app->dns_proxy.intercept_exclude);
+    app->dns_proxy.intercept_exclude = sources;
+    app->dns_proxy.n_intercept_exclude = count;
+    return MT_OK;
+}
+
 /* Priority is a new strictly typed field, without legacy null/coercion
  * semantics. Missing alone retains the allocator's group/subscription default. */
 static mt_err_t load_priority(yaml_document_t *doc, node_t *map, uint16_t *dst)
@@ -394,7 +444,7 @@ static mt_err_t load_addr_port(yaml_document_t *doc, node_t *n, char **addr,
     return MT_OK;
 }
 
-static mt_err_t load_app(yaml_document_t *doc, node_t *app,
+static mt_err_t load_app_fields(yaml_document_t *doc, node_t *app,
                          mt_app_config_t *c)
 {
     mt_err_t err = MT_OK;
@@ -404,6 +454,7 @@ static mt_err_t load_app(yaml_document_t *doc, node_t *app,
     node_t *dp = map_get(doc, app, "dnsProxy");
     /* Reject invalid new fields before mutating any existing app setting. */
     err = load_dns_transport(doc, dp, &c->dns_proxy.mode, &c->dns_proxy.nfqueue.queue_num);
+    if (err == MT_OK) { err = load_dns_interception(doc, dp, c); }
     if (err != MT_OK) { return err; }
 
 #ifdef MT_ENTWARE_KN
@@ -551,6 +602,25 @@ static mt_err_t load_app(yaml_document_t *doc, node_t *app,
                          &c->show_all_interfaces, &err));
     GET_OR_FAIL(get_string(map_get(doc, app, "logLevel"), &c->log_level,
                            &err));
+    return MT_OK;
+}
+
+/* Cross-field interception validation must see the complete overlay before
+ * replacing any app setting, including a previously working DNS configuration. */
+static mt_err_t load_app(yaml_document_t *doc, node_t *app, mt_app_config_t *config)
+{
+    mt_app_config_t candidate;
+    mt_err_t err = mt_app_config_clone(&candidate, config);
+    if (err != MT_OK) { return err; }
+    err = load_app_fields(doc, app, &candidate);
+    if (err == MT_OK) {
+        const char *field = NULL;
+        err = mt_dns_intercept_config_normalize(&candidate, &field);
+        if (err != MT_OK) { MT_ERROR("invalid DNS interception setting: %s", field ? field : "dnsProxy"); }
+    }
+    if (err != MT_OK) { mt_app_config_clear(&candidate); return err; }
+    mt_app_config_clear(config);
+    *config = candidate;
     return MT_OK;
 }
 

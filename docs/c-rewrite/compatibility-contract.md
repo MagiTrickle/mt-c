@@ -169,11 +169,38 @@ Source: `api/auth/*`.
 
 ## 4. DNS proxy
 
+**Opt-in external DNS interception (2026-12-24):**
+`app.dnsProxy.interceptAll` defaults to false. While `mode: proxy` and
+`disableRemap53: false`, true extends interception to UDP/TCP destination port
+53 on interfaces listed in `app.link`, including external DNS destinations.
+`app.dnsProxy.interceptExclude` defaults to `[]` and accepts at most 128 numeric
+source IPs/CIDRs (IPv4 or IPv6, maximum 49 characters each). CIDRs are masked,
+full-length prefixes become host addresses, and the list is sorted and
+deduplicated. Both fields remain stored when dormant in NFQUEUE mode or when
+remapping is disabled. Active interception requires wildcard `[::]`/`::`, or
+`0.0.0.0` with IPv6 netfilter disabled; incompatible listeners are rejected
+before applying settings. The input-interface list must be nonempty and
+contain exact names (no `+` wildcard); loopback is always excluded. A YAML app overlay is staged before this validation,
+so a failed interception configuration preserves the previous app model.
+
+The General settings projection always emits both fields. Older clients may
+omit either on PUT to retain its current value. Changes use existing restart,
+acknowledgement, persistence and rollback semantics. Raw canonical YAML/JSON
+omits false/empty values to preserve legacy default snapshots. Packaged example
+configurations show the explicit opt-in defaults. This does not add DoH/DoT
+interception or change the default DNS mode. See
+[proxy interception](../dns-proxy-interception.md).
+
 **Experimental additive mode (2026-12-03).** The behavior below remains the
 `app.dnsProxy.mode: proxy` default. Explicit `nfqueue` enables passive IPv4/IPv6
-UDP/53 response observation via libmnl; `app.dnsProxy.nfqueue.queueNum` defaults
+UDP/TCP DNS response observation via libmnl; `app.dnsProxy.nfqueue.queueNum` defaults
 to 3553 and accepts 0..65535. It does not redirect queries, bind a DNS port,
-resolve the proxy upstream, fake PTR, strip AAAA or observe TCP. Old YAML and
+resolve the proxy upstream, fake PTR or strip AAAA. Since 2026-12-23 it also
+observes replies to redirected port-53 queries using conntrack's original
+destination port, with an explicitly diagnosed per-family source-port fallback.
+TCP observation uses bounded stream state from an observed SYN+ACK; missed
+handshakes, gaps and resource limits can prevent learning while packets pass
+unchanged. Old YAML and
 canonical default saves retain their shape. The General settings API adds the
 two fields; omitted new PUT fields retain the current values. Both changes use
 the existing runtime-restart/rollback operation. See

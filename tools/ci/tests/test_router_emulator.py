@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Host orchestration checks; these do not boot OpenWrt or test routing."""
 
-from contextlib import ExitStack, nullcontext, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
 import importlib.util
 import io
 import json
@@ -171,6 +171,61 @@ class RouterEmulatorTest(unittest.TestCase):
         self.assertEqual(self.browser_calls, 1)
         self.assertNotIn("opkg install /tmp/mt-c-ci.ipk", self.commands)
         self.assertFalse(any("wget -T 30 -O /tmp/mtci-dhcp.sh" in command for command in self.commands))
+
+    def test_upgrade_syncs_clock_after_certificates_before_tls_preflight(self):
+        release = {"version": "0.8.7.6", "revision": 1, "suffix": "aarch64_cortex-a53.ipk"}
+        baseline = self.directory / "baseline-release.json"
+        baseline.write_text(json.dumps(release))
+        log_dir = self.directory / "logs"
+        log_dir.mkdir()
+        browser_script = self.directory / "webui" / "tests" / "router-update.ts"
+        info = {"installed_version": release["version"], "installed_revision": 1,
+                "asset_suffix": release["suffix"], "can_install": True}
+        for fail_clock in (False, True):
+            with self.subTest(fail_clock=fail_clock), ExitStack() as stack:
+                order = []
+                serial = MagicMock()
+                fixture = MagicMock(events=[], control_port=12345)
+
+                @contextmanager
+                def serve():
+                    order.append("new certificates")
+                    yield fixture
+
+                def synchronize(passed_serial):
+                    self.assertIs(passed_serial, serial)
+                    order.append("verified guest clock")
+                    if fail_clock:
+                        raise smoke.SmokeFailure("guest UTC clock failed verification")
+
+                def launch_browser(*_args, **_kwargs):
+                    order.append("browser upgrade")
+                    raise RuntimeError("browser boundary reached")
+
+                fixture.serve.side_effect = serve
+                fixture.configure_guest.side_effect = lambda _serial: order.append("TLS preflight")
+                stack.enter_context(patch.object(smoke, "GitHubFixture", return_value=fixture))
+                stack.enter_context(patch.object(smoke, "router_api", return_value=info))
+                stack.enter_context(patch.object(smoke, "set_guest_clock", side_effect=synchronize))
+                for name in ("preserve_upgrade_config", "record_upgrade_baseline", "record_daemon_evidence",
+                             "check_upgraded_service", "check_update_package_cleanup"):
+                    stack.enter_context(patch.object(smoke, name))
+                browser = stack.enter_context(patch.object(smoke.subprocess, "run",
+                    side_effect=launch_browser))
+                invoke = lambda: smoke.run_webui_upgrade(serial, self.package, baseline, log_dir,
+                                                         browser_script, self.package)
+                if fail_clock:
+                    with self.assertRaisesRegex(smoke.SmokeFailure, "clock failed verification"):
+                        invoke()
+                    fixture.configure_guest.assert_not_called()
+                    browser.assert_not_called()
+                    self.assertEqual(order, ["new certificates", "verified guest clock"])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "browser boundary reached"):
+                        invoke()
+                    self.assertEqual(order, ["new certificates", "verified guest clock",
+                                             "TLS preflight", "browser upgrade"])
+                    fixture.restore_guest.assert_called_once_with(serial)
 
     def test_ipk_installs_with_opkg_before_testing_backend(self):
         self.run_guest("24.10.4")

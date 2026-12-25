@@ -30,6 +30,7 @@ static uint16_t last_dns_id;
 static size_t last_answers;
 static unsigned aaaa_answers;
 static char last_client[INET6_ADDRSTRLEN];
+static char last_network[4];
 static mt_loop_t *error_loop;
 
 struct mnl_socket *__wrap_mnl_socket_open(int bus)
@@ -101,14 +102,15 @@ static void reset(void)
 {
     opened = closed = configurations = callbacks = verdict_count = error_callbacks = 0;
     config_error = send_error = send_failures = receive_error = receive_failures = 0;
-    last_dns_id = 0; last_answers = 0; aaaa_answers = 0; last_client[0] = 0;
+    last_dns_id = 0; last_answers = 0; aaaa_answers = 0; last_client[0] = 0; last_network[0] = 0;
     omit_ack = wrong_ack = false; error_loop = NULL;
     memcpy(kernel_release, "6.8.0-test", sizeof("6.8.0-test"));
 }
 static void response(const mt_dns_msg_t *msg, const char *client, const char *network, void *ud)
 {
     (void)ud;
-    if (strcmp(network, "udp")) { abort(); }
+    if (strcmp(network, "udp") && strcmp(network, "tcp")) { abort(); }
+    memcpy(last_network, network, strlen(network) + 1);
     callbacks++; last_dns_id = msg->id; last_answers = msg->n_answers;
     memcpy(last_client, client, strlen(client) + 1);
     for (size_t i = 0; i < msg->n_answers; i++) {
@@ -170,6 +172,55 @@ static struct nlmsghdr *packet(uint8_t *buf, uint32_t id, const uint8_t *payload
 }
 static mt_err_t dispatch(mt_dnsqueue_t *q, uint8_t *buf, size_t len)
 { return dispatch_datagram(q, buf, len, true, 0, NULL); }
+
+static void put32(uint8_t *p, uint32_t n)
+{ p[0] = (uint8_t)(n >> 24); p[1] = (uint8_t)(n >> 16); p[2] = (uint8_t)(n >> 8); p[3] = (uint8_t)n; }
+
+static size_t dns_frame(uint8_t *frame)
+{
+    put16(frame, sizeof(dns_answer));
+    memcpy(frame + 2, dns_answer, sizeof(dns_answer));
+    return 2 + sizeof(dns_answer);
+}
+
+/* Exercise the full netlink path and check unchanged bytes on every segment,
+ * including handshake/control packets and segments completing DNS frames. */
+static mt_err_t tcp_segment(mt_dnsqueue_t *q, bool ipv6, bool options,
+    uint16_t source_port, uint16_t client_port, uint32_t seq, uint8_t flags,
+    const uint8_t *data, size_t len)
+{
+    size_t ip_len = ipv6 ? 40U : 20U;
+    if (options) { ip_len += ipv6 ? 8U : 4U; }
+    size_t tcp_len = options ? 24U : 20U;
+    size_t total = ip_len + tcp_len + len;
+    if (total > 65535) { abort(); }
+    uint8_t *payload = calloc(1, total), *buf = malloc(total + 128), *saved = malloc(total + 128);
+    if (!payload || !buf || !saved) { abort(); }
+    if (ipv6) {
+        payload[0] = 0x60; payload[6] = options ? 0 : IPPROTO_TCP; payload[7] = 64;
+        put16(payload + 4, total - 40);
+        payload[8] = payload[24] = 0x20; payload[9] = payload[25] = 1;
+        payload[10] = payload[26] = 0x0d; payload[11] = payload[27] = 0xb8;
+        payload[23] = 1; payload[39] = 2;
+        if (options) { payload[40] = IPPROTO_TCP; }
+    } else {
+        payload[0] = options ? 0x46 : 0x45; payload[9] = IPPROTO_TCP;
+        put16(payload + 2, total);
+        payload[12] = payload[13] = payload[14] = payload[15] = 8;
+        payload[16] = 192; payload[18] = 2; payload[19] = 2;
+    }
+    uint8_t *tcp = payload + ip_len;
+    put16(tcp, source_port); put16(tcp + 2, client_port); put32(tcp + 4, seq);
+    tcp[12] = (uint8_t)((tcp_len / 4) << 4); tcp[13] = flags;
+    if (len) { memcpy(tcp + tcp_len, data, len); }
+    struct nlmsghdr *h = packet(buf, verdict_count + 1, payload, total);
+    size_t wire_len = h->nlmsg_len;
+    memcpy(saved, buf, wire_len);
+    mt_err_t err = dispatch(q, buf, wire_len);
+    if (memcmp(saved, buf, wire_len)) { abort(); }
+    free(saved); free(buf); free(payload);
+    return err;
+}
 
 TEST startup_acks_atomic_fail_open_config_and_closes_cleanly(void)
 {
@@ -261,7 +312,7 @@ TEST unsupported_or_malformed_packets_are_still_accepted(void)
         case 4: payload[6] = 0x20; break; /* MF. */
         case 5: payload[7] = 1; break; /* Non-first fragment. */
         case 6: payload[9] = IPPROTO_TCP; break;
-        case 7: put16(payload + 20, 54); break;
+        case 7: payload[9] = IPPROTO_ICMP; break;
         case 8: put16(payload + 24, 7); break;
         case 9: put16(payload + 24, n); break;
         case 10: payload[30] &= 0x7f; break; /* Query. */
@@ -446,6 +497,257 @@ TEST question_history_uses_observed_client_address(void)
     delete_queue(q, loop); PASS();
 }
 
+TEST redirected_udp_uses_current_client_address(void)
+{
+    reset(); mt_loop_t *loop; mt_dnsqueue_t *q = new_queue(&loop);
+    ASSERT_EQ(MT_OK, mt_dnsqueue_start(q));
+    for (unsigned v6 = 0; v6 < 2; v6++) {
+        uint8_t payload[256], buf[512]; size_t n = ip_packet(payload, v6 != 0, false);
+        put16(payload + (v6 ? 40 : 20), 41100);
+        struct nlmsghdr *h = packet(buf, v6 + 1, payload, n);
+        ASSERT_EQ(MT_OK, dispatch(q, buf, h->nlmsg_len));
+        ASSERT_EQ(v6 + 1, callbacks); ASSERT_STR_EQ("udp", last_network);
+        ASSERT_STR_EQ(v6 ? "2001:db8::2" : "192.0.2.2", last_client);
+        ASSERT_EQ(callbacks, verdict_callbacks[v6]);
+    }
+    delete_queue(q, loop); PASS();
+}
+
+TEST tcp_split_prefix_payload_and_coalesced_frames(void)
+{
+    for (unsigned which = 0; which < 4; which++) {
+        reset(); mt_loop_t *loop; mt_dnsqueue_t *q = new_queue(&loop);
+        ASSERT_EQ(MT_OK, mt_dnsqueue_start(q));
+        bool v6 = (which & 1U) != 0, options = (which & 2U) != 0;
+        uint16_t port = which < 2 ? 53 : 41100;
+        uint8_t frame[2 + sizeof(dns_answer)], combined[2 * sizeof(frame)];
+        size_t n = dns_frame(frame);
+        ASSERT_EQ(MT_OK, tcp_segment(q, v6, options, port, 20053, 100, 0x12, NULL, 0));
+        ASSERT_EQ(MT_OK, tcp_segment(q, v6, options, port, 20053, 101, 0x10, frame, 1));
+        ASSERT_EQ(0U, callbacks); ASSERT_EQ(0U, q->tcp_bytes);
+        ASSERT_EQ(MT_OK, tcp_segment(q, v6, options, port, 20053, 102, 0x10, frame + 1, 7));
+        ASSERT_EQ(0U, callbacks); ASSERT_EQ(sizeof(dns_answer), q->tcp_bytes);
+        ASSERT_EQ(MT_OK, tcp_segment(q, v6, options, port, 20053, 109, 0x18, frame + 8, n - 8));
+        ASSERT_EQ(1U, callbacks); ASSERT_EQ(callbacks, verdict_callbacks[3]);
+        ASSERT_STR_EQ("tcp", last_network);
+        ASSERT_STR_EQ(v6 ? "2001:db8::2" : "192.0.2.2", last_client);
+        ASSERT_EQ(0U, q->tcp_bytes);
+        ASSERT_EQ(MT_OK, tcp_segment(q, v6, options, port, 20053, 101, 0x18, frame, n));
+        ASSERT_EQ(1U, callbacks); /* Full retransmit is not logged twice. */
+        memcpy(combined, frame, n); memcpy(combined + n, frame, n);
+        ASSERT_EQ(MT_OK, tcp_segment(q, v6, options, port, 20053, 101 + (uint32_t)n,
+                                    0x18, combined, sizeof(combined)));
+        ASSERT_EQ(3U, callbacks); ASSERT_EQ(callbacks, verdict_callbacks[5]);
+        ASSERT_EQ(2U, q->stats.observed); ASSERT_EQ(6U, q->stats.accepted);
+        delete_queue(q, loop);
+    }
+    PASS();
+}
+
+TEST tcp_synack_data_overlap_fin_and_sequence_wrap(void)
+{
+    reset(); mt_loop_t *loop; mt_dnsqueue_t *q = new_queue(&loop);
+    ASSERT_EQ(MT_OK, mt_dnsqueue_start(q));
+    uint8_t frame[2 + sizeof(dns_answer)]; size_t n = dns_frame(frame);
+    uint32_t isn = UINT32_MAX - 9U, first = isn + 1U;
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 41100, 20053, isn, 0x12, frame, 15));
+    ASSERT_EQ(0U, callbacks);
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 41100, 20053, first + 5U, 0x18, frame + 5, n - 5));
+    ASSERT_EQ(1U, callbacks); ASSERT_EQ(0U, q->tcp_bytes);
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 41100, 20053, isn, 0x12, frame, 15));
+    ASSERT_EQ(1U, callbacks); /* Late SYN+ACK retransmit preserves progress. */
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 41100, 20053, first + (uint32_t)n, 0x19, frame, n));
+    ASSERT_EQ(2U, callbacks); ASSERT_EQ(callbacks, verdict_callbacks[3]);
+    ASSERT_EQ(0U, q->tcp_bytes);
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 41100, 20053, first + 2U * (uint32_t)n, 0x18, frame, n));
+    ASSERT_EQ(2U, callbacks); /* FIN closed the observation state. */
+    delete_queue(q, loop); PASS();
+}
+
+TEST tcp_gaps_conflicts_and_missing_handshake_never_guess_framing(void)
+{
+    reset(); mt_loop_t *loop; mt_dnsqueue_t *q = new_queue(&loop);
+    ASSERT_EQ(MT_OK, mt_dnsqueue_start(q));
+    uint8_t frame[2 + sizeof(dns_answer)], changed[sizeof(frame)]; size_t n = dns_frame(frame);
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 101, 0x18, frame, n));
+    ASSERT_EQ(0U, callbacks);
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 100, 0x12, NULL, 0));
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 101, 0x10, frame, 20));
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 122, 0x10, frame + 21, n - 21));
+    ASSERT_EQ(0U, q->tcp_bytes);
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 121, 0x18, frame + 20, n - 20));
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 100, 0x12, NULL, 0));
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 101, 0x18, frame, n));
+    ASSERT_EQ(0U, callbacks); /* Neither a delayed segment nor SYN retransmit repairs a gap. */
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 1000, 0x12, NULL, 0));
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 1001, 0x10, frame, 20));
+    memcpy(changed, frame, n); changed[10] ^= 1;
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 1011, 0x18, changed + 10, n - 10));
+    ASSERT_EQ(0U, callbacks); ASSERT_EQ(0U, q->tcp_bytes);
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 2000, 0x12, NULL, 0));
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 2001, 0x18, frame, n));
+    ASSERT_EQ(1U, callbacks);
+    delete_queue(q, loop); PASS();
+}
+
+TEST tcp_tuple_isolation_and_reset_discard_partial_messages(void)
+{
+    reset(); mt_loop_t *loop; mt_dnsqueue_t *q = new_queue(&loop);
+    ASSERT_EQ(MT_OK, mt_dnsqueue_start(q));
+    uint8_t frame[2 + sizeof(dns_answer)]; size_t n = dns_frame(frame);
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 100, 0x12, NULL, 0));
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20054, 100, 0x12, NULL, 0));
+    ASSERT_EQ(MT_OK, tcp_segment(q, true, false, 53, 20053, 100, 0x12, NULL, 0));
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 101, 0x10, frame, 20));
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20054, 101, 0x18, frame, n));
+    ASSERT_EQ(1U, callbacks); ASSERT_EQ(sizeof(dns_answer), q->tcp_bytes);
+    ASSERT_EQ(MT_OK, tcp_segment(q, true, false, 53, 20053, 101, 0x18, frame, n));
+    ASSERT_EQ(2U, callbacks); ASSERT_STR_EQ("2001:db8::2", last_client);
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 121, 0x14, NULL, 0));
+    ASSERT_EQ(0U, q->tcp_bytes);
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 121, 0x18, frame + 20, n - 20));
+    ASSERT_EQ(2U, callbacks);
+    delete_queue(q, loop); PASS();
+}
+
+TEST tcp_invalid_frames_are_accepted_without_learning(void)
+{
+    reset(); mt_loop_t *loop; mt_dnsqueue_t *q = new_queue(&loop);
+    ASSERT_EQ(MT_OK, mt_dnsqueue_start(q));
+    uint8_t frame[2 + sizeof(dns_answer)]; size_t n = dns_frame(frame);
+    for (unsigned which = 0; which < 4; which++) {
+        dns_frame(frame);
+        if (which == 0) { put16(frame, 0); }
+        else if (which == 1) { put16(frame, MT_DNS_HEADER_LEN - 1); }
+        else if (which == 2) { frame[4] &= 0x7f; } /* A DNS query. */
+        else { frame[8] = 255; } /* Impossible answer count. */
+        uint32_t isn = 100U + 1000U * which;
+        ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, isn, 0x12, NULL, 0));
+        ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, isn + 1U, 0x18, frame, n));
+        ASSERT_EQ(0U, callbacks); ASSERT_EQ(0U, q->tcp_bytes);
+    }
+    ASSERT_EQ(8U, verdict_count); ASSERT_EQ(8U, q->stats.ignored);
+    delete_queue(q, loop); PASS();
+}
+
+TEST tcp_payload_budget_timeout_and_idle_pooling(void)
+{
+    reset(); mt_loop_t *loop; mt_dnsqueue_t *q = new_queue(&loop);
+    ASSERT_EQ(MT_OK, mt_dnsqueue_start(q));
+    const uint8_t large_prefix[] = {0xff, 0xff};
+    for (uint16_t i = 0; i < 5; i++) {
+        ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, (uint16_t)(20053 + i), 100, 0x12, NULL, 0));
+        ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, (uint16_t)(20053 + i), 101, 0x10, large_prefix, 2));
+    }
+    ASSERT_EQ(4U * 65535U, q->tcp_bytes); ASSERT(q->tcp_bytes <= MT_DNSQUEUE_TCP_BYTES);
+    for (size_t i = 0; i < MT_DNSQUEUE_TCP_FLOWS; i++) {
+        q->tcp[i].last_ms = monotonic_ms() - MT_DNSQUEUE_TCP_IDLE_MS - 1;
+    }
+    uint8_t frame[2 + sizeof(dns_answer)]; size_t n = dns_frame(frame);
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 103, 0x18, frame, n));
+    ASSERT_EQ(0U, q->tcp_bytes); ASSERT_EQ(0U, callbacks);
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 1000, 0x12, NULL, 0));
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 1001, 0x18, frame, n));
+    ASSERT_EQ(1U, callbacks);
+    for (size_t i = 0; i < MT_DNSQUEUE_TCP_FLOWS; i++) {
+        q->tcp[i].last_ms = monotonic_ms() - MT_DNSQUEUE_TCP_IDLE_MS - 1;
+    }
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 1001 + (uint32_t)n, 0x18, frame, n));
+    ASSERT_EQ(2U, callbacks); /* An idle, completed stream remains synchronized. */
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 1001 + 2U * (uint32_t)n, 0x10, frame, 10));
+    ASSERT_EQ(sizeof(dns_answer), q->tcp_bytes);
+    ASSERT_EQ(MT_OK, mt_dnsqueue_stop(q)); ASSERT_EQ(0U, q->tcp_bytes);
+    for (size_t i = 0; i < MT_DNSQUEUE_TCP_FLOWS; i++) { ASSERT_FALSE(q->tcp[i].used); }
+    delete_queue(q, loop); PASS();
+}
+
+TEST tcp_known_receive_loss_invalidates_partial_streams(void)
+{
+    for (unsigned which = 0; which < 5; which++) {
+        reset(); mt_loop_t *loop; mt_dnsqueue_t *q = new_queue(&loop);
+        ASSERT_EQ(MT_OK, mt_dnsqueue_start(q));
+        uint8_t frame[2 + sizeof(dns_answer)], payload[256], buf[512];
+        size_t n = dns_frame(frame);
+        ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 100, 0x12, NULL, 0));
+        ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 101, 0x10, frame, 20));
+        ASSERT_EQ(sizeof(dns_answer), q->tcp_bytes);
+        if (which == 0) {
+            receive_error = ENOBUFS; receive_failures = 1;
+            queue_ready(loop, q->fd, EPOLLIN | EPOLLERR, q);
+        } else if (which == 1) {
+            struct nlmsghdr *h = mnl_nlmsg_put_header(buf);
+            h->nlmsg_type = NLMSG_OVERRUN;
+            ASSERT_EQ(MT_OK, dispatch(q, buf, h->nlmsg_len));
+        } else if (which == 2) {
+            size_t len = ip_packet(payload, false, false);
+            struct nlmsghdr *h = packet(buf, verdict_count + 1, payload, len);
+            mnl_attr_put_u32(h, MT_NFQA_CAP_LEN, htonl((uint32_t)len + 1));
+            ASSERT_EQ(MT_OK, dispatch(q, buf, h->nlmsg_len));
+        } else if (which == 3) {
+            struct nlmsghdr *h = packet(buf, verdict_count + 1, NULL, 0);
+            ASSERT_EQ(MT_OK, dispatch(q, buf, h->nlmsg_len));
+        } else {
+            size_t len = ip_packet(payload, false, false);
+            struct nlmsghdr *h = packet(buf, verdict_count + 1, payload, len - 1);
+            ASSERT_EQ(MT_OK, dispatch(q, buf, h->nlmsg_len));
+        }
+        ASSERT(q->stats.running); ASSERT_EQ(0U, q->tcp_bytes);
+        ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 121, 0x18, frame + 20, n - 20));
+        ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 100, 0x12, NULL, 0));
+        ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 101, 0x18, frame, n));
+        ASSERT_EQ(0U, callbacks); /* No resurrection through a SYN+ACK retransmit. */
+        ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 1000, 0x12, NULL, 0));
+        ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 1001, 0x18, frame, n));
+        ASSERT_EQ(1U, callbacks);
+        delete_queue(q, loop);
+    }
+    PASS();
+}
+
+TEST tcp_tuple_table_eviction_is_bounded_and_requires_handshake(void)
+{
+    reset(); mt_loop_t *loop; mt_dnsqueue_t *q = new_queue(&loop);
+    ASSERT_EQ(MT_OK, mt_dnsqueue_start(q));
+    uint8_t frame[2 + sizeof(dns_answer)]; size_t n = dns_frame(frame);
+    for (uint16_t i = 0; i < MT_DNSQUEUE_TCP_FLOWS; i++) {
+        ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, (uint16_t)(20053 + i), 100, 0x12, NULL, 0));
+        q->tcp[i].last_ms = (int64_t)i;
+    }
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 21000, 100, 0x12, NULL, 0));
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 20053, 101, 0x18, frame, n));
+    ASSERT_EQ(0U, callbacks);
+    ASSERT_EQ(MT_OK, tcp_segment(q, false, false, 53, 21000, 101, 0x18, frame, n));
+    ASSERT_EQ(1U, callbacks);
+    size_t used = 0;
+    for (size_t i = 0; i < MT_DNSQUEUE_TCP_FLOWS; i++) { used += q->tcp[i].used ? 1U : 0U; }
+    ASSERT_EQ(MT_DNSQUEUE_TCP_FLOWS, used);
+    delete_queue(q, loop); PASS();
+}
+
+TEST tcp_maximum_dns_message_and_query_history(void)
+{
+    reset(); mt_loop_t *loop; mt_dnsqueue_t *q = new_queue(&loop);
+    ASSERT_EQ(MT_OK, mt_dnsqueue_start(q));
+    mt_dns_query_log_t *log = mt_dns_query_log_create(); ASSERT(log != NULL);
+    ASSERT(mt_dns_query_log_set_enabled(log, true)); mt_dnsqueue_set_query_log(q, log);
+    uint8_t *frame = calloc(1, 65537); ASSERT(frame != NULL);
+    put16(frame, 65535); memcpy(frame + 2, dns_answer, sizeof(dns_answer));
+    put16(frame + 12, 1); /* Additional OPT record fills the DNS wire limit. */
+    size_t opt = 2 + sizeof(dns_answer);
+    put16(frame + opt + 1, 41); put16(frame + opt + 3, 4096);
+    put16(frame + opt + 9, 65537 - opt - 11);
+    ASSERT_EQ(MT_OK, tcp_segment(q, true, true, 41100, 20053, 100, 0x12, NULL, 0));
+    ASSERT_EQ(MT_OK, tcp_segment(q, true, true, 41100, 20053, 101, 0x10, frame, 32768));
+    ASSERT_EQ(0U, callbacks); ASSERT_EQ(65535U, q->tcp_bytes);
+    ASSERT_EQ(MT_OK, tcp_segment(q, true, true, 41100, 20053, 32869, 0x18, frame + 32768, 32769));
+    ASSERT_EQ(1U, callbacks); ASSERT_EQ(0U, q->tcp_bytes);
+    mt_dns_query_entry_t entry; ASSERT(mt_dns_query_log_get(log, 0, &entry));
+    ASSERT_STR_EQ("2001:db8::2", entry.client); ASSERT_STR_EQ("a.test", entry.domain);
+    ASSERT_EQ(MT_DNS_TYPE_A, entry.qtype); ASSERT(entry.tcp);
+    free(frame); mt_dnsqueue_set_query_log(q, NULL); mt_dns_query_log_destroy(log);
+    delete_queue(q, loop); PASS();
+}
+
 GREATEST_MAIN_DEFS();
 int main(int argc, char **argv)
 {
@@ -465,5 +767,15 @@ int main(int argc, char **argv)
     RUN_TEST(blocked_verdict_deadline_closes_queue_instead_of_waiting_forever);
     RUN_TEST(shutdown_drains_unobserved_packets_and_remains_idempotent);
     RUN_TEST(question_history_uses_observed_client_address);
+    RUN_TEST(redirected_udp_uses_current_client_address);
+    RUN_TEST(tcp_split_prefix_payload_and_coalesced_frames);
+    RUN_TEST(tcp_synack_data_overlap_fin_and_sequence_wrap);
+    RUN_TEST(tcp_gaps_conflicts_and_missing_handshake_never_guess_framing);
+    RUN_TEST(tcp_tuple_isolation_and_reset_discard_partial_messages);
+    RUN_TEST(tcp_invalid_frames_are_accepted_without_learning);
+    RUN_TEST(tcp_payload_budget_timeout_and_idle_pooling);
+    RUN_TEST(tcp_known_receive_loss_invalidates_partial_streams);
+    RUN_TEST(tcp_tuple_table_eviction_is_bounded_and_requires_handshake);
+    RUN_TEST(tcp_maximum_dns_message_and_query_history);
     GREATEST_MAIN_END();
 }

@@ -414,6 +414,19 @@ static void emit_config(emitter_ctx_t *ctx, const mt_config_t *cfg, const char *
     map_end(ctx);
     emit_plain(ctx, "disableRemap53");
     emit_bool(ctx, a->dns_proxy.disable_remap53);
+    /* Omit new default values to preserve legacy canonical snapshots. */
+    if (a->dns_proxy.intercept_all) {
+        emit_plain(ctx, "interceptAll");
+        emit_bool(ctx, true);
+    }
+    if (a->dns_proxy.n_intercept_exclude) {
+        emit_plain(ctx, "interceptExclude");
+        seq_start(ctx, false);
+        for (size_t i = 0; i < a->dns_proxy.n_intercept_exclude; i++) {
+            emit_string(ctx, a->dns_proxy.intercept_exclude[i]);
+        }
+        seq_end(ctx);
+    }
     emit_plain(ctx, "disableFakePTR");
     emit_bool(ctx, a->dns_proxy.disable_fake_ptr);
     emit_plain(ctx, "disableDropAAAA");

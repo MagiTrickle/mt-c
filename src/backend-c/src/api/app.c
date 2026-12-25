@@ -117,6 +117,7 @@ static void app_nf_leave(mt_app_t *app) {
 static mt_ruleset_deps_t ruleset_deps(mt_app_t *app) {
     mt_ruleset_deps_t deps = {
         .config = app->cfg,
+        .dns_remap = app->port_remap,
 #ifdef MT_ENTWARE_KN
         .policy = &app->policy_scope,
         .interface_states = app->interface_states,
@@ -354,6 +355,7 @@ mt_app_t *mt_app_create(const mt_app_deps_t *deps) {
     app->rtnl = deps->rtnl;
     app->pipeline = deps->pipeline;
     app->start_idx = deps->start_idx;
+    app->port_remap = deps->port_remap;
 
 #ifdef MT_ENTWARE_KN
     atomic_init(&app->policy_generation, 1);

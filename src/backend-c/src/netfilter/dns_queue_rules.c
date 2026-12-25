@@ -10,6 +10,7 @@ struct mt_dns_queue_rules {
     uint16_t queue_num;
     mt_ipt_t *ipt4, *ipt6;
     bool enabled;
+    bool original_port4, original_port6;
     mt_dns_queue_rules_error_cb error_cb;
     void *error_ud;
 };
@@ -30,6 +31,7 @@ mt_dns_queue_rules_t *mt_dns_queue_rules_new(const char *prefix, uint16_t queue_
     r->queue_num = queue_num;
     r->ipt4 = ipt4;
     r->ipt6 = ipt6;
+    r->original_port4 = r->original_port6 = true;
     mt_ipt_set_policy_violation_callback(ipt4, unsafe_policy, r);
     mt_ipt_set_policy_violation_callback(ipt6, unsafe_policy, r);
     return r;
@@ -47,7 +49,7 @@ void mt_dns_queue_rules_set_error_callback(mt_dns_queue_rules_t *r,
     if (r) { r->error_cb = cb; r->error_ud = ud; }
 }
 
-static mt_err_t prepare(mt_dns_queue_rules_t *r, mt_ipt_t *ipt) {
+static mt_err_t prepare(mt_dns_queue_rules_t *r, mt_ipt_t *ipt, bool original_port) {
     if (!ipt) { return MT_OK; }
     mt_err_t err = mt_ipt_register_chain_patch(ipt, "mangle", "POSTROUTING");
     if (err == MT_OK) { err = mt_ipt_register_chain_override(ipt, "mangle", r->chain); }
@@ -59,9 +61,21 @@ static mt_err_t prepare(mt_dns_queue_rules_t *r, mt_ipt_t *ipt) {
      * the proxy's interception scope, not an NFQUEUE restriction. */
     const char *loopback[] = {"-o", "lo", "-j", "RETURN"};
     err = mt_ipt_append(ipt, "mangle", r->chain, loopback, 4);
-    const char *queue[] = {"-p", "udp", "--sport", "53", "-j", "NFQUEUE",
-                          "--queue-num", number, "--queue-bypass"};
-    if (err == MT_OK) { err = mt_ipt_append(ipt, "mangle", r->chain, queue, 9); }
+    const char *protocols[] = {"udp", "tcp"};
+    for (size_t i = 0; i < 2 && err == MT_OK; i++) {
+        const char *queue[] = {"-p", protocols[i], "--sport", "53", "-j", "NFQUEUE",
+                              "--queue-num", number, "--queue-bypass"};
+        err = mt_ipt_append(ipt, "mangle", r->chain, queue, 9);
+    }
+    /* A firmware REDIRECT can change a DNS server's reply source port until
+     * reverse NAT, which runs after mangle POSTROUTING. Match the ORIGINAL
+     * query's destination port, only in conntrack's reply direction. */
+    for (size_t i = 0; original_port && i < 2 && err == MT_OK; i++) {
+        const char *queue[] = {"-p", protocols[i], "-m", "conntrack", "--ctdir", "REPLY",
+                              "--ctorigdstport", "53", "-j", "NFQUEUE",
+                              "--queue-num", number, "--queue-bypass"};
+        err = mt_ipt_append(ipt, "mangle", r->chain, queue, 13);
+    }
     const char *jump[] = {"-j", r->chain};
     /* NF_ACCEPT continues at the next hook, not the next iptables rule. The
      * engine keeps this exact jump last and checks the same saved snapshot's
@@ -72,8 +86,26 @@ static mt_err_t prepare(mt_dns_queue_rules_t *r, mt_ipt_t *ipt) {
 
 mt_err_t mt_dns_queue_rules_prepare_iptables(mt_dns_queue_rules_t *r) {
     if (!r || !r->enabled) { return MT_OK; }
-    mt_err_t err = prepare(r, r->ipt4);
-    return err == MT_OK ? prepare(r, r->ipt6) : err;
+    mt_err_t err = prepare(r, r->ipt4, r->original_port4);
+    return err == MT_OK ? prepare(r, r->ipt6, r->original_port6) : err;
+}
+
+static mt_err_t enable_family(mt_dns_queue_rules_t *r, mt_ipt_t *ipt, bool *original_port) {
+    if (!ipt) { return MT_OK; }
+    mt_err_t err = mt_ipt_commit(ipt);
+    if (err == MT_OK || !*original_port || !mt_ipt_conntrack_unavailable(ipt)) { return err; }
+    /* Retry only a diagnosed optional-match failure, not a lock/race,
+     * policy violation, permission failure or unrelated invalid rule. The
+     * reduced rules replace this family's override and retain its terminal
+     * policy check. A successful downgrade is remembered by rebuilds. */
+    err = prepare(r, ipt, false);
+    if (err == MT_OK) { err = mt_ipt_commit(ipt); }
+    if (err == MT_OK) {
+        *original_port = false;
+        MT_WARN("NFQUEUE IPv%u conntrack DNS matching unavailable; observing UDP/TCP source port 53 only",
+                mt_ipt_proto(ipt) == MT_IPT_PROTO_IPV4 ? 4u : 6u);
+    }
+    return err;
 }
 
 static mt_err_t remove_rules(mt_dns_queue_rules_t *r, mt_ipt_t *ipt) {
@@ -99,10 +131,11 @@ mt_err_t mt_dns_queue_rules_disable(mt_dns_queue_rules_t *r) {
 mt_err_t mt_dns_queue_rules_enable(mt_dns_queue_rules_t *r) {
     if (!r) { return MT_ERR_INVAL; }
     if (r->enabled) { return MT_OK; }
+    r->original_port4 = r->original_port6 = true;
     r->enabled = true;
     mt_err_t err = mt_dns_queue_rules_prepare_iptables(r);
-    if (err == MT_OK && r->ipt4) { err = mt_ipt_commit(r->ipt4); }
-    if (err == MT_OK && r->ipt6) { err = mt_ipt_commit(r->ipt6); }
+    if (err == MT_OK) { err = enable_family(r, r->ipt4, &r->original_port4); }
+    if (err == MT_OK) { err = enable_family(r, r->ipt6, &r->original_port6); }
     if (err != MT_OK) {
         if (err == MT_ERR_STATE) {
             MT_ERROR("NFQUEUE requires an existing mangle POSTROUTING chain with ACCEPT policy");

@@ -2,6 +2,8 @@
 #include "magitrickle/lookup.h"
 #include "magitrickle/subparse.h"
 
+#include <arpa/inet.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <net/if.h>
@@ -385,6 +387,10 @@ void mt_app_config_clear(mt_app_config_t *c)
     free(c->http_web.skin);
     free(c->dns_proxy.host.address);
     free(c->dns_proxy.upstream.address);
+    for (size_t i = 0; i < c->dns_proxy.n_intercept_exclude; i++) {
+        free(c->dns_proxy.intercept_exclude[i]);
+    }
+    free(c->dns_proxy.intercept_exclude);
     free(c->netfilter.iptables.chain_prefix);
     free(c->netfilter.ipset.table_prefix);
     for (size_t i = 0; i < c->n_link; i++) {
@@ -402,6 +408,8 @@ mt_err_t mt_app_config_clone(mt_app_config_t *dst, const mt_app_config_t *src)
     dst->http_web.skin = NULL;
     dst->dns_proxy.host.address = NULL;
     dst->dns_proxy.upstream.address = NULL;
+    dst->dns_proxy.intercept_exclude = NULL;
+    dst->dns_proxy.n_intercept_exclude = 0;
     dst->netfilter.iptables.chain_prefix = NULL;
     dst->netfilter.ipset.table_prefix = NULL;
     dst->log_level = NULL;
@@ -418,6 +426,19 @@ mt_err_t mt_app_config_clone(mt_app_config_t *dst, const mt_app_config_t *src)
         mt_app_config_clear(dst);
         return err;
     }
+    if (src->dns_proxy.n_intercept_exclude > 0) {
+        size_t count = src->dns_proxy.n_intercept_exclude;
+        if (count > MT_DNS_INTERCEPT_EXCLUDE_MAX || !src->dns_proxy.intercept_exclude) {
+            mt_app_config_clear(dst); return MT_ERR_INVAL;
+        }
+        dst->dns_proxy.intercept_exclude = calloc(count, sizeof(*dst->dns_proxy.intercept_exclude));
+        if (!dst->dns_proxy.intercept_exclude) { mt_app_config_clear(dst); return MT_ERR_NOMEM; }
+        for (size_t i = 0; i < count; i++) {
+            err = mt_strset(&dst->dns_proxy.intercept_exclude[i], src->dns_proxy.intercept_exclude[i]);
+            if (err != MT_OK) { mt_app_config_clear(dst); return err; }
+            dst->dns_proxy.n_intercept_exclude++;
+        }
+    }
     if (src->n_link > 0) {
         dst->link = calloc(src->n_link, sizeof(*dst->link));
         if (!dst->link) { mt_app_config_clear(dst); return MT_ERR_NOMEM; }
@@ -427,6 +448,124 @@ mt_err_t mt_app_config_clone(mt_app_config_t *dst, const mt_app_config_t *src)
             dst->n_link++;
         }
     }
+    return MT_OK;
+}
+
+mt_err_t mt_dns_intercept_source_normalize(const char *source,
+                                           char out[MT_DNS_INTERCEPT_SOURCE_MAX + 1u])
+{
+    if (!source || !out) { return MT_ERR_INVAL; }
+    size_t len = strnlen(source, MT_DNS_INTERCEPT_SOURCE_MAX + 1u);
+    if (!len || len > MT_DNS_INTERCEPT_SOURCE_MAX) { return MT_ERR_INVAL; }
+    char address[MT_DNS_INTERCEPT_SOURCE_MAX + 1u];
+    memcpy(address, source, len + 1u);
+    char *slash = strchr(address, '/');
+    unsigned prefix = 0;
+    if (slash) {
+        *slash++ = '\0';
+        if (!*slash || (slash[0] == '0' && slash[1])) { return MT_ERR_INVAL; }
+        for (const char *p = slash; *p; p++) {
+            if (*p < '0' || *p > '9' || prefix > 128u) { return MT_ERR_INVAL; }
+            prefix = prefix * 10u + (unsigned)(*p - '0');
+        }
+    }
+    uint8_t bytes[16];
+    int family = AF_INET;
+    size_t size = 4u;
+    if (inet_pton(AF_INET, address, bytes) != 1) {
+        if (inet_pton(AF_INET6, address, bytes) != 1) { return MT_ERR_INVAL; }
+        family = AF_INET6; size = 16u;
+    }
+    unsigned bits = (unsigned)size * 8u;
+    if (slash && prefix > bits) { return MT_ERR_INVAL; }
+    if (!slash) { prefix = bits; }
+    for (size_t i = 0; i < size; i++) {
+        unsigned offset = (unsigned)i * 8u;
+        if (offset >= prefix) { bytes[i] = 0; }
+        else if (prefix - offset < 8u) {
+            bytes[i] &= (uint8_t)(0xffu << (8u - (prefix - offset)));
+        }
+    }
+    /* inet_ntop may spell IPv4-compatible IPv6 with a dotted suffix. Use
+     * hexadecimal there, matching Go/netip and the settings UI; IPv4-mapped
+     * IPv6 retains its conventional ::ffff:192.0.2.1 spelling. */
+    static const uint8_t compatible_prefix[12] = {0};
+    if (family == AF_INET6 && !memcmp(bytes, compatible_prefix, sizeof(compatible_prefix))) {
+        unsigned high = ((unsigned)bytes[12] << 8u) | bytes[13];
+        unsigned low = ((unsigned)bytes[14] << 8u) | bytes[15];
+        if (high) { (void)snprintf(out, MT_DNS_INTERCEPT_SOURCE_MAX + 1u, "::%x:%x", high, low); }
+        else if (low) { (void)snprintf(out, MT_DNS_INTERCEPT_SOURCE_MAX + 1u, "::%x", low); }
+        else { memcpy(out, "::", sizeof("::")); }
+    } else if (!inet_ntop(family, bytes, out, MT_DNS_INTERCEPT_SOURCE_MAX + 1u)) { return MT_ERR_INVAL; }
+    if (prefix < bits) {
+        size_t used = strlen(out);
+        (void)snprintf(out + used, MT_DNS_INTERCEPT_SOURCE_MAX + 1u - used, "/%u", prefix);
+    }
+    return MT_OK;
+}
+
+static int compare_dns_sources(const void *a, const void *b)
+{
+    const char *const *left = a, *const *right = b;
+    return strcmp(*left, *right);
+}
+
+mt_err_t mt_dns_intercept_config_normalize(mt_app_config_t *app, const char **field)
+{
+    if (field) { *field = NULL; }
+    if (!app) { return MT_ERR_INVAL; }
+    if (app->dns_proxy.intercept_all && app->dns_proxy.mode == MT_DNS_MODE_PROXY &&
+        !app->dns_proxy.disable_remap53) {
+        const char *listen = app->dns_proxy.host.address;
+        bool wildcard = listen && (!strcmp(listen, "[::]") || !strcmp(listen, "::") ||
+            (!strcmp(listen, "0.0.0.0") && app->netfilter.disable_ipv6));
+        if (!wildcard) {
+            if (field) { *field = "dnsProxy.host.address"; }
+            return MT_ERR_INVAL;
+        }
+        if (field) { *field = "link"; }
+        if (!app->n_link || !app->link) { return MT_ERR_INVAL; }
+        for (size_t i = 0; i < app->n_link; i++) {
+            const char *name = app->link[i];
+            if (!name || !*name || strlen(name) >= IF_NAMESIZE) { return MT_ERR_INVAL; }
+            for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+                if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+                      (*p >= '0' && *p <= '9') || *p == '_' || *p == '-' ||
+                      *p == '.' || *p == ':')) { return MT_ERR_INVAL; }
+            }
+        }
+    }
+    if (field) { *field = "dnsProxy.interceptExclude"; }
+    size_t count = app->dns_proxy.n_intercept_exclude;
+    if (count > MT_DNS_INTERCEPT_EXCLUDE_MAX || (count && !app->dns_proxy.intercept_exclude)) {
+        return MT_ERR_INVAL;
+    }
+    if (!count) { if (field) { *field = NULL; } return MT_OK; }
+    char **sources = calloc(count, sizeof(*sources));
+    if (!sources) { return MT_ERR_NOMEM; }
+    mt_err_t err = MT_OK;
+    for (size_t i = 0; i < count; i++) {
+        char value[MT_DNS_INTERCEPT_SOURCE_MAX + 1u];
+        err = mt_dns_intercept_source_normalize(app->dns_proxy.intercept_exclude[i], value);
+        if (err != MT_OK) { break; }
+        sources[i] = strdup(value);
+        if (!sources[i]) { err = MT_ERR_NOMEM; break; }
+    }
+    if (err != MT_OK) {
+        for (size_t i = 0; i < count; i++) { free(sources[i]); }
+        free(sources); return err;
+    }
+    qsort(sources, count, sizeof(*sources), compare_dns_sources);
+    size_t used = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (used && !strcmp(sources[used - 1u], sources[i])) { free(sources[i]); }
+        else { sources[used++] = sources[i]; }
+    }
+    for (size_t i = 0; i < count; i++) { free(app->dns_proxy.intercept_exclude[i]); }
+    free(app->dns_proxy.intercept_exclude);
+    app->dns_proxy.intercept_exclude = sources;
+    app->dns_proxy.n_intercept_exclude = used;
+    if (field) { *field = NULL; }
     return MT_OK;
 }
 

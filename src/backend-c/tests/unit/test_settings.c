@@ -855,6 +855,104 @@ TEST dns_transport_projection_rejects_invalid_fields(void)
     cJSON_Delete(json); mt_app_config_clear(&base); PASS();
 }
 
+TEST dns_interception_projection_preserves_legacy_fields_and_normalizes_sources(void)
+{
+    mt_app_config_t base, parsed; char field[96];
+    ASSERT_EQ(MT_OK, mt_app_config_init_defaults(&base));
+    cJSON *json = mt_settings_json(&base); ASSERT(json);
+    cJSON *dns = item(json, "dnsProxy");
+    ASSERT(cJSON_IsFalse(item(dns, "interceptAll")));
+    ASSERT(cJSON_IsArray(item(dns, "interceptExclude")));
+    ASSERT_EQ(0, cJSON_GetArraySize(item(dns, "interceptExclude")));
+    cJSON_ReplaceItemInObjectCaseSensitive(dns, "interceptAll", cJSON_CreateTrue());
+    cJSON_ReplaceItemInObjectCaseSensitive(dns, "interceptExclude",
+        cJSON_Parse("[\"2001:DB8::7/64\",\"192.0.2.129/24\",\"192.0.2.1/32\",\"192.0.2.1\"]"));
+    ASSERT_EQ(MT_OK, mt_settings_parse(json, &base, &parsed, field));
+    ASSERT(parsed.dns_proxy.intercept_all); ASSERT_EQ(3u, parsed.dns_proxy.n_intercept_exclude);
+    ASSERT_STR_EQ("192.0.2.0/24", parsed.dns_proxy.intercept_exclude[0]);
+    ASSERT_STR_EQ("192.0.2.1", parsed.dns_proxy.intercept_exclude[1]);
+    ASSERT_STR_EQ("2001:db8::/64", parsed.dns_proxy.intercept_exclude[2]);
+    mt_app_config_clear(&base); base = parsed;
+    cJSON_DeleteItemFromObjectCaseSensitive(dns, "interceptAll");
+    cJSON_DeleteItemFromObjectCaseSensitive(dns, "interceptExclude");
+    ASSERT_EQ(MT_OK, mt_settings_parse(json, &base, &parsed, field));
+    ASSERT(parsed.dns_proxy.intercept_all); ASSERT_EQ(3u, parsed.dns_proxy.n_intercept_exclude);
+    ASSERT(parsed.dns_proxy.intercept_exclude != base.dns_proxy.intercept_exclude);
+    char old_revision[65], new_revision[65];
+    ASSERT_EQ(MT_OK, mt_settings_revision(&base, old_revision));
+    ASSERT_EQ(MT_OK, mt_settings_revision(&parsed, new_revision));
+    ASSERT_STR_EQ(old_revision, new_revision);
+    mt_app_config_clear(&parsed);
+    cJSON_AddBoolToObject(dns, "interceptAll", false);
+    cJSON_AddArrayToObject(dns, "interceptExclude");
+    ASSERT_EQ(MT_OK, mt_settings_parse(json, &base, &parsed, field));
+    ASSERT_FALSE(parsed.dns_proxy.intercept_all); ASSERT_EQ(0u, parsed.dns_proxy.n_intercept_exclude);
+    ASSERT_EQ(MT_OK, mt_settings_revision(&parsed, new_revision));
+    ASSERT(strcmp(old_revision, new_revision));
+    mt_app_config_clear(&parsed); mt_app_config_clear(&base); cJSON_Delete(json); PASS();
+}
+
+TEST dns_interception_projection_rejects_invalid_fields_and_active_listener(void)
+{
+    mt_app_config_t base, parsed; char field[96];
+    ASSERT_EQ(MT_OK, mt_app_config_init_defaults(&base));
+    const char *bad_bool[] = {"null", "0", "\"true\"", "[]", "{}"};
+    for (size_t i = 0; i < sizeof(bad_bool) / sizeof(bad_bool[0]); i++) {
+        cJSON *json = mt_settings_json(&base); ASSERT(json);
+        cJSON_ReplaceItemInObjectCaseSensitive(item(json, "dnsProxy"), "interceptAll", cJSON_Parse(bad_bool[i]));
+        ASSERT_EQ(MT_ERR_INVAL, mt_settings_parse(json, &base, &parsed, field));
+        ASSERT_STR_EQ("dnsProxy.interceptAll", field); cJSON_Delete(json);
+    }
+    const char *bad_lists[] = {"null", "{}", "\"192.0.2.1\"", "[false]", "[0]", "[\"example.org\"]",
+        "[\"192.0.2.1/33\"]", "[\"fe80::1%br0\"]", "[\"192.0.2.1 --jump RETURN\"]"};
+    for (size_t i = 0; i < sizeof(bad_lists) / sizeof(bad_lists[0]); i++) {
+        cJSON *json = mt_settings_json(&base); ASSERT(json);
+        cJSON_ReplaceItemInObjectCaseSensitive(item(json, "dnsProxy"), "interceptExclude", cJSON_Parse(bad_lists[i]));
+        ASSERT_EQ(MT_ERR_INVAL, mt_settings_parse(json, &base, &parsed, field));
+        ASSERT_STR_EQ("dnsProxy.interceptExclude", field); cJSON_Delete(json);
+    }
+    cJSON *json = mt_settings_json(&base); ASSERT(json);
+    cJSON *dns = item(json, "dnsProxy"), *excluded = item(dns, "interceptExclude");
+    for (size_t i = 0; i < MT_DNS_INTERCEPT_EXCLUDE_MAX; i++) {
+        ASSERT(cJSON_AddItemToArray(excluded, cJSON_CreateString("192.0.2.1")));
+    }
+    ASSERT_EQ(MT_OK, mt_settings_parse(json, &base, &parsed, field));
+    ASSERT_EQ(1u, parsed.dns_proxy.n_intercept_exclude);
+    mt_app_config_clear(&parsed);
+    ASSERT(cJSON_AddItemToArray(excluded, cJSON_CreateString("192.0.2.1")));
+    ASSERT_EQ(MT_ERR_INVAL, mt_settings_parse(json, &base, &parsed, field));
+    ASSERT_STR_EQ("dnsProxy.interceptExclude", field); cJSON_Delete(json);
+    json = mt_settings_json(&base); ASSERT(json); dns = item(json, "dnsProxy");
+    cJSON_AddBoolToObject(dns, "interceptAll", false);
+    ASSERT_EQ(MT_ERR_INVAL, mt_settings_parse(json, &base, &parsed, field));
+    ASSERT_STR_EQ("dnsProxy.interceptAll", field); cJSON_Delete(json);
+    json = mt_settings_json(&base); ASSERT(json); dns = item(json, "dnsProxy");
+    cJSON_ReplaceItemInObjectCaseSensitive(dns, "interceptAll", cJSON_CreateTrue());
+    cJSON_ReplaceItemInObjectCaseSensitive(item(dns, "host"), "address", cJSON_CreateString("127.0.0.1"));
+    ASSERT_EQ(MT_ERR_INVAL, mt_settings_parse(json, &base, &parsed, field));
+    ASSERT_STR_EQ("dnsProxy.host.address", field);
+    cJSON_ReplaceItemInObjectCaseSensitive(dns, "mode", cJSON_CreateString("nfqueue"));
+    ASSERT_EQ(MT_OK, mt_settings_parse(json, &base, &parsed, field));
+    ASSERT(parsed.dns_proxy.intercept_all); mt_app_config_clear(&parsed);
+    cJSON_ReplaceItemInObjectCaseSensitive(dns, "mode", cJSON_CreateString("proxy"));
+    cJSON_ReplaceItemInObjectCaseSensitive(dns, "disableRemap53", cJSON_CreateTrue());
+    ASSERT_EQ(MT_OK, mt_settings_parse(json, &base, &parsed, field));
+    ASSERT(parsed.dns_proxy.intercept_all); mt_app_config_clear(&parsed);
+    cJSON_ReplaceItemInObjectCaseSensitive(dns, "disableRemap53", cJSON_CreateFalse());
+    cJSON_ReplaceItemInObjectCaseSensitive(item(dns, "host"), "address", cJSON_CreateString("0.0.0.0"));
+    ASSERT_EQ(MT_ERR_INVAL, mt_settings_parse(json, &base, &parsed, field));
+    cJSON_ReplaceItemInObjectCaseSensitive(item(json, "netfilter"), "disableIPv6", cJSON_CreateTrue());
+    ASSERT_EQ(MT_OK, mt_settings_parse(json, &base, &parsed, field));
+    mt_app_config_clear(&parsed);
+    cJSON_ReplaceItemInObjectCaseSensitive(json, "link", cJSON_CreateArray());
+    ASSERT_EQ(MT_ERR_INVAL, mt_settings_parse(json, &base, &parsed, field));
+    ASSERT_STR_EQ("link", field);
+    cJSON_ReplaceItemInObjectCaseSensitive(json, "link", cJSON_Parse("[\"br+\"]"));
+    ASSERT_EQ(MT_ERR_INVAL, mt_settings_parse(json, &base, &parsed, field));
+    ASSERT_STR_EQ("link", field);
+    cJSON_Delete(json); mt_app_config_clear(&base); PASS();
+}
+
 TEST preview_classifies_actual_changes_without_mutating_or_resolving(void)
 {
     dns_stub_t stub; ASSERT(stub_start(&stub, 12)); harness_t *h = harness_start(stub.port, false); ASSERT(h);
@@ -870,6 +968,7 @@ TEST preview_classifies_actual_changes_without_mutating_or_resolving(void)
         {"dnsProxy.host.address", "\"0.0.0.0\"", true}, {"dnsProxy.host.port", "1", true},
         {"dnsProxy.mode", "\"nfqueue\"", true}, {"dnsProxy.nfqueue.queueNum", "0", true},
         {"dnsProxy.upstream.address", "\"unresolvable.invalid\"", true}, {"dnsProxy.upstream.port", "1", true},
+        {"dnsProxy.interceptAll", "true", true}, {"dnsProxy.interceptExclude", "[\"192.0.2.1\"]", true},
         {"dnsProxy.disableRemap53", "false", true}, {"dnsProxy.disableFakePTR", "true", false},
         {"dnsProxy.disableDropAAAA", "true", false}, {"dnsProxy.maxIdleConns", "20", true},
         {"dnsProxy.maxConcurrent", "50", true}, {"dnsProxy.timeoutMs", "6000", true},
@@ -931,7 +1030,8 @@ TEST nfqueue_switch_preserves_proxy_settings_and_live_changes_do_not_restart(voi
     ASSERT_EQ(200, request(web, "GET", "/test/state", NULL, &state));
     ASSERT(cJSON_IsFalse(item(state, "proxy"))); ASSERT(cJSON_IsFalse(item(state, "remap")));
     ASSERT(cJSON_IsTrue(item(state, "nfqueue"))); ASSERT_EQ(0, item(state, "queue_number")->valueint);
-    ASSERT_EQ(2, item(state, "queue_rules")->valueint); cJSON_Delete(state);
+    /* Four UDP/TCP selectors and the terminal POSTROUTING jump. */
+    ASSERT_EQ(5, item(state, "queue_rules")->valueint); cJSON_Delete(state);
     mt_config_t saved; ASSERT_EQ(MT_OK, mt_config_init_defaults(&saved));
     ASSERT_EQ(MT_OK, mt_config_load_file(&saved, h->path));
     ASSERT_EQ(MT_DNS_MODE_NFQUEUE, saved.app.dns_proxy.mode);
@@ -1629,6 +1729,8 @@ int main(int argc, char **argv)
     RUN_TEST(projection_is_strict_and_preserves_hidden_settings);
     RUN_TEST(dns_transport_projection_accepts_legacy_clients_without_resetting_mode);
     RUN_TEST(dns_transport_projection_rejects_invalid_fields);
+    RUN_TEST(dns_interception_projection_preserves_legacy_fields_and_normalizes_sources);
+    RUN_TEST(dns_interception_projection_rejects_invalid_fields_and_active_listener);
     RUN_TEST(preview_classifies_actual_changes_without_mutating_or_resolving);
     RUN_TEST(nfqueue_switch_preserves_proxy_settings_and_live_changes_do_not_restart);
     RUN_TEST(nfqueue_startup_policy_and_persistence_failures_roll_back_and_retry);

@@ -240,6 +240,7 @@ static mt_err_t ruleset_enable_locked(mt_ruleset_t *rs) {
     mt_ipset_to_link_set_interface_states(link, rs->deps.interface_states);
 #endif
     mt_ipset_to_link_set_priority(link, mt_group_routing_order(rs->group));
+    mt_ipset_to_link_set_dns_remap(link, rs->deps.dns_remap);
 
     mt_err_t err = MT_OK;
     if (rs->group->profile && *rs->group->profile) {

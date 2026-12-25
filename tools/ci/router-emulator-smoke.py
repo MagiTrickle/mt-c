@@ -450,6 +450,9 @@ def run_webui_upgrade(serial, package, baseline_release, log_dir, browser_script
     # Test CA and host mapping exist only in the disposable guest. The browser
     # overrides only GitHub discovery; every router API and package operation is real.
     with fixture.serve():
+        # These certificates were minted after the boot-time synchronization.
+        # QEMU's guest clock may have fallen behind their notBefore timestamp.
+        set_guest_clock(serial)
         try:
             fixture.configure_guest(serial)
             command = ["bun", str(browser_script), "--router-url", f"http://127.0.0.1:{API_HOST_PORT}",

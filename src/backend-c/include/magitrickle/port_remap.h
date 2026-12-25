@@ -30,6 +30,17 @@ mt_port_remap_t *mt_port_remap_new(const char *chain_prefix, uint16_t from, uint
                                    mt_ipt_t *ipt6);
 void mt_port_remap_free(mt_port_remap_t *p);
 
+/* Opt-in interception on the exact input interfaces. Sources are canonical
+ * literal IPs/CIDRs; upstream is the same resolved endpoint used by the proxy.
+ * Copies all inputs. Configure only before enable. A separate routing gate
+ * leaves candidates' policy marks intact without accepting unrelated rules. */
+mt_err_t mt_port_remap_intercept_all(mt_port_remap_t *p,
+                                    const char *const *links, size_t n_links,
+                                    const char *const *exclude, size_t n_exclude,
+                                    const mt_remap_addr_t *upstream);
+/* Borrowed dispatcher name, or NULL for the unchanged legacy remap. */
+const char *mt_port_remap_routing_chain(const mt_port_remap_t *p);
+
 mt_err_t mt_port_remap_enable(mt_port_remap_t *p);
 mt_err_t mt_port_remap_disable(mt_port_remap_t *p);
 

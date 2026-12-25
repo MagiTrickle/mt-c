@@ -994,6 +994,13 @@ static mt_err_t daemon_start(struct daemon *d, mt_config_t *cfg, const char *con
     mt_update_resume();
     mt_log_set_level(mt_log_level_from_str(cfg->app.log_level));
     mt_err_t err = MT_OK;
+    d->failure_stage = "validate DNS interception settings";
+    const char *invalid_dns_field = NULL;
+    err = mt_dns_intercept_config_normalize(&cfg->app, &invalid_dns_field);
+    if (err != MT_OK) {
+        MT_ERROR("invalid DNS interception settings: %s", invalid_dns_field ? invalid_dns_field : mt_err_str(err));
+        return err;
+    }
     d->failure_stage = "initialize event loop";
     if (mt_loop_create(&d->loop) != MT_OK) {
         MT_ERROR("failed to create event loop");
@@ -1118,7 +1125,7 @@ static mt_err_t daemon_start(struct daemon *d, mt_config_t *cfg, const char *con
                      qcfg.queue_num, mt_err_str(err));
             return err;
         }
-        MT_INFO("experimental NFQUEUE DNS mode, queue %u: passive UDP/53 replies; proxy PTR/AAAA options are inactive",
+        MT_INFO("experimental NFQUEUE DNS mode, queue %u: passive UDP/TCP DNS replies; proxy PTR/AAAA options are inactive",
                 qcfg.queue_num);
     } else {
         if (prepared_upstream) { d->upstream = *prepared_upstream; }
@@ -1169,6 +1176,28 @@ static mt_err_t daemon_start(struct daemon *d, mt_config_t *cfg, const char *con
             MT_ERROR("failed to override DNS: out of memory");
             return err != MT_OK ? err : MT_ERR_SYS;
         }
+        if (cfg->app.dns_proxy.intercept_all) {
+            mt_remap_addr_t upstream = {0};
+            upstream.family = d->upstream.address.ss_family;
+            if (upstream.family == AF_INET) {
+                upstream.iplen = 4;
+                memcpy(upstream.ip, &((const struct sockaddr_in *)&d->upstream.address)->sin_addr, 4);
+            } else if (upstream.family == AF_INET6) {
+                const struct in6_addr *address = &((const struct sockaddr_in6 *)&d->upstream.address)->sin6_addr;
+                if (IN6_IS_ADDR_V4MAPPED(address)) {
+                    upstream.family = AF_INET; upstream.iplen = 4;
+                    memcpy(upstream.ip, address->s6_addr + 12, 4);
+                } else {
+                    upstream.iplen = 16;
+                    memcpy(upstream.ip, address, 16);
+                }
+            }
+            err = mt_port_remap_intercept_all(d->port_remap,
+                (const char *const *)cfg->app.link, cfg->app.n_link,
+                (const char *const *)cfg->app.dns_proxy.intercept_exclude,
+                cfg->app.dns_proxy.n_intercept_exclude, &upstream);
+            if (err != MT_OK) { return err; }
+        }
 #ifndef MT_ENTWARE_KN
         err = mt_port_remap_enable(d->port_remap);
         if (err != MT_OK) {
@@ -1186,6 +1215,7 @@ static mt_err_t daemon_start(struct daemon *d, mt_config_t *cfg, const char *con
         .cache = d->cache,
         .pipeline = d->pipeline,
         .pipeline_prepared = true,
+        .port_remap = d->port_remap,
         .ipt4 = d->ipt4,
         .ipt6 = d->ipt6,
         .rtnl = d->rtnl,

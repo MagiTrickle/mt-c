@@ -35,6 +35,7 @@ struct mt_ipset_to_link {
     uint16_t priority;
 
     bool enabled;
+    const mt_port_remap_t *dns_remap;
 #ifdef MT_ENTWARE_KN
     const mt_kn_policy_scope_t *policy;
     const mt_kn_ifstate_t *interface_states;
@@ -78,6 +79,19 @@ void mt_ipset_to_link_free(mt_ipset_to_link_t *l) {
 
 void mt_ipset_to_link_set_priority(mt_ipset_to_link_t *l, uint16_t priority) {
     l->priority = priority;
+}
+
+void mt_ipset_to_link_set_dns_remap(mt_ipset_to_link_t *l, const mt_port_remap_t *remap) {
+    if (l) { l->dns_remap = remap; }
+}
+
+static const char *routing_parent(const mt_ipset_to_link_t *l) {
+    const char *dns = mt_port_remap_routing_chain(l->dns_remap);
+    if (dns) { return dns; }
+#ifdef MT_ENTWARE_KN
+    if (l->policy && l->policy->config.enabled) { return l->policy->dispatch; }
+#endif
+    return "PREROUTING";
 }
 
 /* ---- iptables chain rules ------------------------------------------------ */
@@ -137,10 +151,7 @@ static mt_err_t build_iptables_rules(mt_ipset_to_link_t *l, mt_ipt_t *ipt, const
     /* MARK is non-terminating: the last matching jump supplies both the
      * packet and connection mark. Order all groups and subscriptions
      * together so the highest configured priority runs last. */
-    const char *parent = "PREROUTING";
-#ifdef MT_ENTWARE_KN
-    if (l->policy && l->policy->config.enabled) { parent = l->policy->dispatch; }
-#endif
+    const char *parent = routing_parent(l);
     err = mt_ipt_append_ordered(ipt, "mangle", parent, l->priority, pre_args, 2);
     if (err != MT_OK) { return err; }
 
@@ -189,10 +200,7 @@ static mt_err_t delete_iptables_rules(mt_ipset_to_link_t *l, mt_ipt_t *ipt) {
     err = mt_ipt_register_chain_delete(ipt, "mangle", l->chain_name);
     if (err != MT_OK && first_err == MT_OK) { first_err = err; }
     const char *pre_args[] = {"-j", l->chain_name};
-    const char *parent = "PREROUTING";
-#ifdef MT_ENTWARE_KN
-    if (l->policy && l->policy->config.enabled) { parent = l->policy->dispatch; }
-#endif
+    const char *parent = routing_parent(l);
     err = mt_ipt_delete(ipt, "mangle", parent, pre_args, 2);
     if (err != MT_OK && err != MT_ERR_NOENT && first_err == MT_OK) { first_err = err; }
 
