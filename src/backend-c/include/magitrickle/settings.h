@@ -13,7 +13,8 @@ typedef mt_err_t (*mt_settings_live_apply_fn)(mt_app_config_t *candidate, void *
 cJSON *mt_settings_json(const mt_app_config_t *app);
 mt_err_t mt_settings_revision(const mt_app_config_t *app, char revision[65]);
 /* On success out owns a clone of base with only public fields replaced.
- * Older clients may omit dnsProxy.mode/nfqueue; their current values survive.
+ * Older clients may omit dnsProxy.mode/nfqueue/interceptAll/interceptExclude;
+ * their current values survive. Responses always include these capabilities.
  * On error out is empty; field identifies the invalid public field. */
 mt_err_t mt_settings_parse(const cJSON *json, const mt_app_config_t *base,
                            mt_app_config_t *out, char field[96]);

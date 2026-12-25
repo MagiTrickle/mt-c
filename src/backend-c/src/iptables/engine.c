@@ -30,6 +30,7 @@ struct mt_ipt {
     mt_cancel_t *cancel; /* borrowed, nullable */
     mt_ipt_policy_violation_cb policy_violation_cb;
     void *policy_violation_ud;
+    bool conntrack_unavailable;
 };
 
 mt_ipt_t *mt_ipt_new(mt_ipt_executable_t *exe) {
@@ -850,6 +851,7 @@ static mt_err_t prune_obsolete(mt_ipt_t *ipt, const mt_ipt_rules_snapshot_t *cur
 }
 
 static mt_err_t commit_rules(mt_ipt_t *ipt, const char *owned_prefix) {
+    ipt->conntrack_unavailable = false;
     /* Checked here as well as inside the executable so an abort that
      * lands between the two transfers still stops the write: reading the
      * table we are about to diff against is pointless once we know the
@@ -978,6 +980,9 @@ static mt_err_t commit_rules(mt_ipt_t *ipt, const char *owned_prefix) {
     }
 
     err = ipt->exe->ops->restore(ipt->exe, buf.data, buf.len);
+    if (err != MT_OK && ipt->exe->ops->conntrack_unavailable) {
+        ipt->conntrack_unavailable = ipt->exe->ops->conntrack_unavailable(ipt->exe);
+    }
     mt_bytebuf_free(&buf);
     return err;
 }
@@ -986,7 +991,12 @@ mt_err_t mt_ipt_commit(mt_ipt_t *ipt) {
     return commit_rules(ipt, NULL);
 }
 
+bool mt_ipt_conntrack_unavailable(const mt_ipt_t *ipt) {
+    return ipt && ipt->conntrack_unavailable;
+}
+
 mt_err_t mt_ipt_commit_reconcile(mt_ipt_t *ipt, const char *owned_prefix) {
+    if (ipt) { ipt->conntrack_unavailable = false; }
     if (!ipt || !owned_prefix || !*owned_prefix) { return MT_ERR_INVAL; }
     return commit_rules(ipt, owned_prefix);
 }

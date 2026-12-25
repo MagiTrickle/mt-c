@@ -2,6 +2,8 @@
  * namespace by dnsqueue.py; ordinary make test never runs this helper. */
 #include "magitrickle/dnsqueue.h"
 #include "magitrickle/dns_queue_rules.h"
+#include "magitrickle/dnspipeline.h"
+#include "magitrickle/ipset.h"
 #include "magitrickle/log.h"
 
 #include <arpa/inet.h>
@@ -13,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <time.h>
 #include <unistd.h>
 
 struct fixture {
@@ -20,6 +23,9 @@ struct fixture {
     mt_dnsqueue_t *queue;
     mt_dns_queue_rules_t *rules;
     mt_ipt_t *ipt4, *ipt6;
+    mt_cache_t *cache;
+    mt_dns_pipeline_t *pipeline;
+    mt_ipset_t *addresses;
     unsigned seen[65536];
     bool failed;
 };
@@ -60,16 +66,57 @@ ssize_t __wrap_mnl_socket_sendto(const struct mnl_socket *nl, const void *buf, s
     return __real_mnl_socket_sendto(nl, copy.bytes, len);
 }
 
-static void observed(const mt_dns_msg_t *msg, const char *client, const char *network, void *ud)
-{
-    (void)client; (void)network;
-    struct fixture *f = ud; f->seen[msg->id]++;
-}
 static void failed(mt_err_t error, void *ud)
 {
     struct fixture *f = ud;
     fprintf(stderr, "queue failed: %s\n", mt_err_str(error));
     f->failed = true; mt_loop_stop(f->loop);
+}
+static void learned_address(const mt_match_action_t *action, void *ud)
+{
+    struct fixture *f = ud;
+    mt_err_t err;
+    if (action->addr_len == 4) {
+        mt_ipv4_subnet_t subnet = {.cidr = 32};
+        memcpy(subnet.addr, action->addr, sizeof(subnet.addr));
+        err = mt_ipset_add4(f->addresses, subnet, &action->ttl_seconds);
+    } else if (action->addr_len == 16) {
+        mt_ipv6_subnet_t subnet = {.cidr = 128};
+        memcpy(subnet.addr, action->addr, sizeof(subnet.addr));
+        err = mt_ipset_add6(f->addresses, subnet, &action->ttl_seconds);
+    } else { err = MT_ERR_INVAL; }
+    if (err != MT_OK) { failed(err, f); }
+}
+static void observed(const mt_dns_msg_t *msg, const char *client, const char *network, void *ud)
+{
+    (void)client; (void)network;
+    struct fixture *f = ud;
+    mt_dns_pipeline_handle_message(f->pipeline, msg, (int64_t)time(NULL));
+    f->seen[msg->id]++;
+}
+static mt_err_t setup_pipeline(struct fixture *f)
+{
+    /* Real production matching/cache/IPSet APIs; the fixture only connects
+     * the sink for this one group. Unique addresses per DNS ID ensure that
+     * an earlier successful lookup cannot hide a missed response. */
+    mt_rule_t rule = {.type = MT_RULE_WILDCARD, .rule = "*.test", .enable = true};
+    mt_rule_t *rules[] = {&rule};
+    mt_group_t group = {.name = "nfqueue-kernel", .enable = true, .rules = rules, .n_rules = 1};
+    group.id.b[3] = 1;
+    mt_group_t *groups[] = {&group};
+    mt_config_t config = {.groups = groups, .n_groups = 1};
+    mt_ruleset_snapshot_t *snapshot = mt_ruleset_snapshot_build(&config);
+    f->cache = mt_cache_create(64);
+    f->pipeline = f->cache ? mt_dns_pipeline_create(f->cache, 0, learned_address, f) : NULL;
+    if (!snapshot || !f->pipeline) {
+        mt_ruleset_snapshot_free(snapshot);
+        return MT_ERR_NOMEM;
+    }
+    mt_dns_pipeline_set_snapshot(f->pipeline, snapshot);
+    char name[MT_IPSET_NAME_SIZE];
+    snprintf(name, sizeof(name), "mt_dnsq_%ld", (long)getpid());
+    f->addresses = mt_ipset_new(mt_ipset_nl_real_new(), name);
+    return f->addresses ? mt_ipset_enable(f->addresses) : MT_ERR_NOMEM;
 }
 static mt_err_t start(struct fixture *f)
 {
@@ -104,6 +151,21 @@ static void control(mt_loop_t *loop, int fd, uint32_t events, void *ud)
         unsigned long id = strtoul(command + 5, NULL, 10);
         if (id > 65535) { err = MT_ERR_INVAL; }
         else { printf("seen %lu %u\n", id, f->seen[id]); fflush(stdout); return; }
+    } else if (!strncmp(command, "learned ", 8)) {
+        unsigned long id = strtoul(command + 8, NULL, 10);
+        if (id > 65535) { err = MT_ERR_INVAL; }
+        else {
+            uint8_t address4[4] = {198, 18, (uint8_t)(id >> 8), (uint8_t)id};
+            uint8_t address6[16] = {0x20, 1, 0x0d, 0xb8};
+            address6[14] = (uint8_t)(id >> 8); address6[15] = (uint8_t)id;
+            bool has4 = false, has6 = false;
+            err = mt_ipset_test_address(f->addresses, address4, 4, &has4);
+            if (err == MT_OK) { err = mt_ipset_test_address(f->addresses, address6, 16, &has6); }
+            if (err == MT_OK) {
+                printf("learned %lu %d %d\n", id, has4 ? 1 : 0, has6 ? 1 : 0);
+                fflush(stdout); return;
+            }
+        }
     } else if (!strcmp(command, "stats")) {
         mt_dnsqueue_stats_t stats;
         mt_dnsqueue_stats(f->queue, &stats);
@@ -133,6 +195,7 @@ int main(void)
         if (!f->ipt4 || !f->ipt6 || !f->rules) { err = MT_ERR_NOMEM; }
         mt_dns_queue_rules_set_error_callback(f->rules, failed, f);
     }
+    if (err == MT_OK) { err = setup_pipeline(f); }
     if (err == MT_OK) { err = start(f); }
     if (err == MT_OK) { err = mt_loop_add_fd(f->loop, STDIN_FILENO, EPOLLIN, control, f); }
     if (err == MT_OK) {
@@ -142,8 +205,10 @@ int main(void)
     if (err != MT_OK) { fprintf(stderr, "fixture failed: %s\n", mt_err_str(err)); }
     mt_err_t cleanup = mt_dns_queue_rules_disable(f->rules);
     mt_err_t drain = mt_dnsqueue_stop(f->queue);
+    mt_err_t sets = f->addresses ? mt_ipset_disable(f->addresses) : MT_OK;
     mt_dns_queue_rules_free(f->rules); mt_dnsqueue_destroy(f->queue);
     mt_ipt_free(f->ipt4); mt_ipt_free(f->ipt6); mt_loop_destroy(f->loop);
-    bool bad = f->failed || err != MT_OK || cleanup != MT_OK || drain != MT_OK;
+    mt_dns_pipeline_destroy(f->pipeline); mt_cache_destroy(f->cache); mt_ipset_free(f->addresses);
+    bool bad = f->failed || err != MT_OK || cleanup != MT_OK || drain != MT_OK || sets != MT_OK;
     free(f); return bad ? 1 : 0;
 }

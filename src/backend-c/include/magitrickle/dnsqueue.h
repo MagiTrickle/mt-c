@@ -1,9 +1,17 @@
 /* Experimental, passive DNS response observation over Linux NFQUEUE.
  *
  * The proxy remains the default. This backend never binds a DNS port,
- * changes a packet, fakes PTR, strips AAAA, or reassembles TCP/fragments.
- * Only complete IPv4/IPv6 UDP responses from port 53 reach the existing
- * response callback; every received packet ID is accepted, including
+ * changes a packet, fakes PTR, strips AAAA, or reassembles IP fragments.
+ * Dedicated queue rules select replies to DNS queries, including replies
+ * whose current source port differs from 53 before reverse NAT. Complete
+ * IPv4/IPv6 UDP and TCP responses reach the existing response callback;
+ * TCP observation requires the server SYN+ACK and contiguous stream bytes.
+ * At most 64 TCP tuples and 256 KiB of partial messages are retained. A
+ * partial message expires lazily on the next TCP packet after 30 s without
+ * data; gaps/limits/timeouts and known receive loss
+ * disable that stream's observation until a new handshake. Idle completed
+ * streams keep sequence state until LRU eviction, FIN/RST or shutdown.
+ * Every received packet ID is accepted, including
  * unsupported/malformed/truncated packets. The callback runs on the loop
  * before the verdict, so routing can be populated before delivery.
  *
@@ -29,7 +37,7 @@ typedef struct mt_dnsqueue_config {
 typedef struct mt_dnsqueue_stats {
     bool running;
     uint64_t packets;
-    uint64_t observed;
+    uint64_t observed; /* Packets completing at least one DNS response. */
     uint64_t ignored;
     uint64_t accepted; /* Verdicts successfully sent, not kernel delivery ACKs. */
     uint64_t receive_overflows; /* ENOBUFS notifications, not a packet count. */

@@ -51,12 +51,13 @@ cJSON *mt_settings_json(const mt_app_config_t *a)
     cJSON *web_host = http ? cJSON_AddObjectToObject(http, "host") : NULL;
     cJSON *dns = root ? cJSON_AddObjectToObject(root, "dnsProxy") : NULL;
     cJSON *nfqueue = dns ? cJSON_AddObjectToObject(dns, "nfqueue") : NULL;
+    cJSON *excluded = dns ? cJSON_AddArrayToObject(dns, "interceptExclude") : NULL;
     cJSON *dns_host = dns ? cJSON_AddObjectToObject(dns, "host") : NULL;
     cJSON *upstream = dns ? cJSON_AddObjectToObject(dns, "upstream") : NULL;
     cJSON *nf = root ? cJSON_AddObjectToObject(root, "netfilter") : NULL;
     cJSON *ipset = nf ? cJSON_AddObjectToObject(nf, "ipset") : NULL;
     cJSON *links = root ? cJSON_AddArrayToObject(root, "link") : NULL;
-    if (!root || !http || !auth || !web_host || !dns || !nfqueue || !dns_host || !upstream ||
+    if (!root || !http || !auth || !web_host || !dns || !nfqueue || !excluded || !dns_host || !upstream ||
         !nf || !ipset || !links ||
         !cJSON_AddStringToObject(dns, "mode", a->dns_proxy.mode == MT_DNS_MODE_NFQUEUE ? "nfqueue" : "proxy") ||
         !cJSON_AddNumberToObject(nfqueue, "queueNum", a->dns_proxy.nfqueue.queue_num) ||
@@ -69,6 +70,7 @@ cJSON *mt_settings_json(const mt_app_config_t *a)
         !cJSON_AddStringToObject(upstream, "address", a->dns_proxy.upstream.address) ||
         !cJSON_AddNumberToObject(upstream, "port", a->dns_proxy.upstream.port) ||
         !cJSON_AddBoolToObject(dns, "disableRemap53", a->dns_proxy.disable_remap53) ||
+        !cJSON_AddBoolToObject(dns, "interceptAll", a->dns_proxy.intercept_all) ||
         !cJSON_AddBoolToObject(dns, "disableFakePTR", a->dns_proxy.disable_fake_ptr) ||
         !cJSON_AddBoolToObject(dns, "disableDropAAAA", a->dns_proxy.disable_drop_aaaa) ||
         !cJSON_AddNumberToObject(dns, "maxIdleConns", (uint32_t)a->dns_proxy.max_idle_conns) ||
@@ -80,6 +82,12 @@ cJSON *mt_settings_json(const mt_app_config_t *a)
         !cJSON_AddBoolToObject(root, "showAllInterfaces", a->show_all_interfaces) ||
         !cJSON_AddStringToObject(root, "logLevel", a->log_level && log_level(a->log_level) ? a->log_level : "info")) {
         cJSON_Delete(root); return NULL;
+    }
+    for (size_t i = 0; i < a->dns_proxy.n_intercept_exclude; i++) {
+        cJSON *source = cJSON_CreateString(a->dns_proxy.intercept_exclude[i]);
+        if (!source || !cJSON_AddItemToArray(excluded, source)) {
+            cJSON_Delete(source); cJSON_Delete(root); return NULL;
+        }
     }
     for (size_t i = 0; i < a->n_link; i++) {
         cJSON *name = cJSON_CreateString(a->link[i]);
@@ -185,7 +193,7 @@ mt_err_t mt_settings_parse(const cJSON *json, const mt_app_config_t *base,
     static const char *const http_keys[] = {"enabled", "auth", "host"};
     static const char *const auth_keys[] = {"enabled"};
     static const char *const host_keys[] = {"address", "port"};
-    static const char *const dns_keys[] = {"host", "upstream", "disableRemap53", "disableFakePTR", "disableDropAAAA", "maxIdleConns", "maxConcurrent", "timeoutMs", "mode", "nfqueue"};
+    static const char *const dns_keys[] = {"host", "upstream", "disableRemap53", "disableFakePTR", "disableDropAAAA", "maxIdleConns", "maxConcurrent", "timeoutMs", "mode", "nfqueue", "interceptAll", "interceptExclude"};
     static const char *const nfqueue_keys[] = {"queueNum"};
     static const char *const nf_keys[] = {"disableIPv4", "disableIPv6", "ipset"};
     static const char *const ipset_keys[] = {"additionalTTLSeconds"};
@@ -215,6 +223,34 @@ mt_err_t mt_settings_parse(const cJSON *json, const mt_app_config_t *base,
     if (nfqueue) {
         NUMBER(nfqueue, "queueNum", 0, UINT16_MAX, value, "dnsProxy.nfqueue.queueNum");
         out->dns_proxy.nfqueue.queue_num = (uint16_t)value;
+    }
+    if (member(dns, "interceptAll")) {
+        BOOL(dns, "interceptAll", out->dns_proxy.intercept_all, "dnsProxy.interceptAll");
+    }
+    const cJSON *excluded = member(dns, "interceptExclude");
+    if (excluded) {
+        REQUIRE(cJSON_IsArray(excluded), "dnsProxy.interceptExclude");
+        size_t excluded_count = (size_t)cJSON_GetArraySize(excluded);
+        REQUIRE(excluded_count <= MT_DNS_INTERCEPT_EXCLUDE_MAX, "dnsProxy.interceptExclude");
+        for (size_t i = 0; i < out->dns_proxy.n_intercept_exclude; i++) {
+            free(out->dns_proxy.intercept_exclude[i]);
+        }
+        free(out->dns_proxy.intercept_exclude);
+        out->dns_proxy.intercept_exclude = NULL; out->dns_proxy.n_intercept_exclude = 0;
+        if (excluded_count) {
+            out->dns_proxy.intercept_exclude = calloc(excluded_count, sizeof(*out->dns_proxy.intercept_exclude));
+            if (!out->dns_proxy.intercept_exclude) { err = MT_ERR_NOMEM; goto fail; }
+        }
+        const cJSON *source;
+        cJSON_ArrayForEach(source, excluded) {
+            REQUIRE(cJSON_IsString(source), "dnsProxy.interceptExclude");
+            char normalized[MT_DNS_INTERCEPT_SOURCE_MAX + 1u];
+            REQUIRE(mt_dns_intercept_source_normalize(source->valuestring, normalized) == MT_OK,
+                    "dnsProxy.interceptExclude");
+            err = mt_strset(&out->dns_proxy.intercept_exclude[out->dns_proxy.n_intercept_exclude], normalized);
+            if (err != MT_OK) { goto fail; }
+            out->dns_proxy.n_intercept_exclude++;
+        }
     }
     BOOL(http, "enabled", out->http_web.enabled, "httpWeb.enabled");
     BOOL(auth, "enabled", out->http_web.auth.enabled, "httpWeb.auth.enabled");
@@ -251,6 +287,12 @@ mt_err_t mt_settings_parse(const cJSON *json, const mt_app_config_t *base,
             if (err != MT_OK) { goto fail; }
             out->n_link++;
         }
+    }
+    const char *invalid_field = NULL;
+    err = mt_dns_intercept_config_normalize(out, &invalid_field);
+    if (err != MT_OK) {
+        snprintf(field, 96, "%s", invalid_field ? invalid_field : "dnsProxy");
+        goto fail;
     }
 #undef STRING
 #undef NUMBER

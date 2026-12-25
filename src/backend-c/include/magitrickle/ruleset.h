@@ -49,6 +49,7 @@ typedef struct mt_ruleset_deps {
     const mt_kn_ifstate_t *interface_states;
 #endif
     const mt_config_t *config; /* live profile registry, borrowed; optional without profile refs */
+    const mt_port_remap_t *dns_remap; /* optional proxy interception routing gate */
     mt_ipt_t *ipt4;
     mt_ipt_t *ipt6;
     mt_rtnl_t *rtnl;

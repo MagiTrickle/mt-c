@@ -5544,3 +5544,86 @@ rotation, shared suppression, confidentiality, timeouts and transport limits.
 Generic builds retain no Keenetic objects. Native test results and any runtime
 restrictions must be reported separately from physical-router/cross-ABI
 validation. See [protocol evidence and operating guide](../keenetic-rci-auth.md).
+
+## NFQUEUE redirected replies and bounded TCP observation (2026-12-23)
+
+Issue #98 extends the explicit NFQUEUE mode introduced on 2026-12-03. Select
+both UDP and TCP replies with source port 53, plus conntrack REPLY packets
+whose original destination port was 53. This observes replies before reverse
+NAT restores the DNS port, including Keenetic redirects to 41100, without a
+firmware-specific port list. Keep the loopback exclusion, terminal POSTROUTING
+jump, ACCEPT-policy validation and existing routing/policy scope.
+
+Only an explicit diagnostic for an unavailable conntrack match or unsupported
+original-port/direction option permits a per-family retry with source-port
+rules. Preserve that choice during reconciliation and report its reduced
+coverage. Generic restore errors and policy, permission or unrelated extension
+failures remain errors. This is firewall compatibility within NFQUEUE mode,
+not an automatic switch between NFQUEUE and proxy.
+
+The configured queue belongs exclusively to these DNS selectors. The parser
+trusts that selection rather than rechecking a source port that NAT may have
+changed; IP bounds, DNS response flags and DNS decoding still apply. Each
+identifiable queued packet receives the original unchanged ACCEPT verdict.
+No new config/API key, dependency, proxy redirect or default-mode change is
+introduced. The optional proxy-wide interception proposal remains separate.
+
+TCP streams are synchronized only by an observed server SYN+ACK. Track at most
+64 flows and allocate at most 256 KiB for incomplete DNS messages, each limited
+to the protocol's 65,535 bytes. Length prefixes can span packets, a connection
+can carry multiple messages, and already-seen bytes are not learned again.
+Preserve synchronized idle connections at message boundaries while slots are
+available; expire incomplete frames lazily after 30 seconds on the next TCP
+packet. Gaps, conflicting buffered overlaps, malformed framing, known capture
+loss and resource limits invalidate that
+stream's observation until a new handshake. LRU eviction, missed handshakes
+and unsupported IP fragments may miss learning; they never change verdicts.
+Callbacks run before the verdict for the packet completing a response.
+
+Regression coverage extends the existing transport, firewall and real-kernel
+fixtures, including redirected queries, TCP framing, ipset learning, fallback
+and unrelated restore failures. See [scope and verification](experimental-nfqueue.md)
+for limits. Firmware-specific hardware validation remains distinct from the
+Linux namespace tests; no performance improvement is claimed.
+
+
+## Opt-in proxy interception of external DNS (2026-12-24)
+
+The remaining proxy path from issue #98 is an explicit opt-in extension.
+`dnsProxy.interceptAll: false` retains the historical destination-address
+remapping. True in active proxy/remap mode redirects UDP/TCP destination port
+53 on the configured input interfaces, including external resolver addresses.
+NFQUEUE remains independent and the default mode remains proxy.
+
+`dnsProxy.interceptExclude` is a bounded list of source IPv4/IPv6 addresses or
+CIDRs. It is validated even while dormant, limited to 128 inputs of up to 49
+characters, normalized to network addresses, sorted and deduplicated. A host
+prefix is stored as an address. IPv4-mapped IPv6 remains IPv6 with a dotted
+suffix; IPv4-compatible IPv6 uses hexadecimal, matching Go and the WebUI.
+Hostnames, zones, bracketed addresses, whitespace
+and malformed masks are rejected. Runtime exclusion of the resolved configured
+upstream is automatic; additional local resolvers used indirectly by the router
+must be listed explicitly. Active rules use input-interface REDIRECT instead of the legacy address DNAT.
+Exclusions bypass interception for router and external destinations alike,
+while leaving ordinary routing available to those clients.
+
+Active interception requires a wildcard DNS listener; an IPv4-only wildcard is
+accepted only with IPv6 netfilter disabled. The configured link list must be
+nonempty and contain exact interface names; `+` wildcards are rejected and
+loopback is always excluded. YAML app overlays now stage an owned
+copy before applying cross-field interception validation; a rejected candidate
+cannot partially replace the old DNS settings. All new strings participate in
+model cloning and cleanup.
+
+General-settings GET always emits both fields, making presence a frontend
+capability signal. PUT permits omission by older clients and retains their
+current values. Canonical raw YAML/JSON omits false/empty defaults to preserve
+historical differential snapshots; packaged YAML documents the opt-in defaults.
+Both settings participate in the existing revision and DNS restart classifier,
+with the same acknowledgement, rollback and persistence requirements as other
+DNS-runtime changes. User-authored exclusions remain stored across DNS mode
+switches and while remapping is disabled.
+
+Tests cover strict types, duplicate keys, CIDR masking, IPv4/IPv6 host prefixes,
+source-list limits, cross-field listener validation, dormant settings, owned
+copies, YAML/JSON roundtrips, omitted older-client fields and restart previews.

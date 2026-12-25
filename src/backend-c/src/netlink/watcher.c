@@ -43,7 +43,8 @@ static void notify_resync(mt_nl_watcher_t *w)
 }
 
 /* These are attributes of *this* notification, not a persisted state
- * transition. None of them is used for routing or callback selection. */
+ * transition. Only wireless_attr takes part in callback selection: it
+ * tells wireless-extension events from link notifications. */
 typedef struct link_log_attributes {
     char name[IFNAMSIZ];
     uint8_t operstate, carrier;
@@ -120,7 +121,13 @@ static bool handle_link_msg(mt_nl_watcher_t *w, const struct nlmsghdr *h)
                  mtu, a.wireless_attr ? "present" : "absent",
                  (unsigned)ifi->ifi_flags, (unsigned)ifi->ifi_change);
     }
-    /* Callbacks run for every notification, including identical flags. */
+    /* The kernel multicasts wireless-extension events (wext-core.c) as
+     * RTM_NEWLINK with IFLA_WIRELESS and a zero change mask: they report
+     * driver messages, not link state. Some Wi-Fi drivers send several per
+     * second (band steering polls every client), and each one used to
+     * schedule a route reconciliation and a full netfilter rebuild. */
+    if (h->nlmsg_type == RTM_NEWLINK && a.wireless_attr && ifi->ifi_change == 0) { return true; }
+    /* Callbacks run for every other notification, including identical flags. */
     if (w->link_cb) { w->link_cb(a.name, up, w->link_ud); }
     return true;
 }

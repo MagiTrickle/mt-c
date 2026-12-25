@@ -17,6 +17,7 @@
 #include "magitrickle/err.h"
 #include "magitrickle/ipset.h"
 #include "magitrickle/iptables.h"
+#include "magitrickle/port_remap.h"
 #ifdef MT_ENTWARE_KN
 #include "magitrickle/keenetic_policy.h"
 #include "magitrickle/keenetic_ifstate.h"
@@ -37,6 +38,8 @@ mt_ipset_to_link_t *mt_ipset_to_link_new(const char *chain_name, const char *ifa
                                          mt_ipset_t *ipset, mt_ipt_t *ipt4, mt_ipt_t *ipt6,
                                          mt_rtnl_t *rtnl, uint32_t start_idx);
 void mt_ipset_to_link_free(mt_ipset_to_link_t *l);
+/* Borrowed interception graph; set before enable, keep alive through disable. */
+void mt_ipset_to_link_set_dns_remap(mt_ipset_to_link_t *l, const mt_port_remap_t *remap);
 /* Copies an ordered profile chain. May be called while enabled; keeps the
  * ipset, mark and blackhole and rolls back the chain on an apply error. */
 mt_err_t mt_ipset_to_link_set_interfaces(mt_ipset_to_link_t *l,

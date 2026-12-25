@@ -44,6 +44,7 @@ static cJSON *from_yaml(yaml_document_t *doc, yaml_node_t *n) {
 TEST direct_json_has_the_same_schema_and_scalar_types_as_canonical_yaml(void) {
     const char *fixtures[] = {
         "configVersion: 0.8\n",
+        "configVersion: 0.8\napp: {dnsProxy: {interceptAll: true, interceptExclude: [192.0.2.129/24, '2001:DB8::1/64', 192.0.2.2]}}\n",
         "configVersion: 0.8\napp: {logLevel: debug, showAllInterfaces: true, link: [br0, br1]}\n"
         "profiles: [{id: primary, name: 'Профиль', interfaces: [tun0, tun1]}]\n"
         "groups: [{id: '12345678', name: 'true', color: '#aabbcc', profile: primary, priority: 90, "

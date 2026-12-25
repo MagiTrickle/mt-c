@@ -3,10 +3,11 @@
 
     sudo unshare --net python3 tests/kernel/dnsqueue.py build/host/dnsqueue-peer
 
-Uses production queue/rule code, IPv4/IPv6 router and forwarded external DNS,
-unchanged payloads, terminal-hook ordering, fail-open pressure, graceful drain,
-and queue-bypass after SIGKILL. Missing capabilities/modules are failures; CI
-must not turn unavailable kernel coverage into a passing skip.
+Uses production queue/rule/pipeline/IPSet code, IPv4/IPv6 router and forwarded
+external DNS over UDP/TCP, redirected port-41100 replies, unchanged payloads,
+terminal-hook ordering, fail-open pressure, graceful drain, and queue-bypass
+after SIGKILL. Missing capabilities/modules are failures; CI must not turn
+unavailable kernel coverage into a passing skip.
 """
 
 import json
@@ -23,18 +24,80 @@ import threading
 import time
 
 
-def endpoint(port):
+def read_exact(sock, size):
+    data = bytearray()
+    while len(data) < size:
+        block = sock.recv(size - len(data))
+        if not block:
+            raise AssertionError("TCP stream closed before the complete DNS frame")
+        data.extend(block)
+    return bytes(data)
+
+
+def serve_tcp(sock):
+    # Three pipelined questions exercise partial framing and multiple replies
+    # on one connection. TCP_NODELAY plus an explicit delay makes the first
+    # prefix byte and a partial message traverse NFQUEUE as separate packets.
+    with sock:
+        sock.settimeout(5)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        replies = []
+        for _ in range(3):
+            size = struct.unpack("!H", read_exact(sock, 2))[0]
+            query = read_exact(sock, size)
+            payload = answer(struct.unpack("!H", query[:2])[0])
+            replies.append(struct.pack("!H", len(payload)) + payload)
+        wire = b"".join(replies)
+        sock.sendall(wire[:1])
+        time.sleep(0.03)
+        sock.sendall(wire[1:9])
+        time.sleep(0.03)
+        sock.sendall(wire[9:])
+
+
+def tcp_exchange(command):
+    family = socket.AF_INET6 if command["family"] == 6 else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        sock.settimeout(5)
+        sock.connect((command["to"], command["port"]))
+        queries = [bytes.fromhex(wire) for wire in command["queries"]]
+        sock.sendall(b"".join(struct.pack("!H", len(wire)) + wire for wire in queries))
+        for _ in queries:
+            size = struct.unpack("!H", read_exact(sock, 2))[0]
+            data = read_exact(sock, size)
+            print(json.dumps({"data": data.hex(), "source": sock.getpeername()[0],
+                              "port": sock.getpeername()[1], "protocol": "tcp"}), flush=True)
+
+
+def udp_exchange(command):
+    # A fresh source port creates a new conntrack flow, independent of the
+    # unsolicited port-20053 packets used by the lifecycle/pressure cases.
+    family = socket.AF_INET6 if command["family"] == 6 else socket.AF_INET
+    with socket.socket(family, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(5)
+        sock.connect((command["to"], command["port"]))
+        sock.send(bytes.fromhex(command["request"]))
+        data, peer = sock.recvfrom(65535)
+        print(json.dumps({"data": data.hex(), "source": peer[0], "port": peer[1],
+                          "protocol": "udp"}), flush=True)
+
+
+def endpoint(port, resolver=False, tcp_only=False):
     sockets = {}
     selector = selectors.DefaultSelector()
     selector.register(sys.stdin, selectors.EVENT_READ)
     for family, address in [(socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")]:
-        sock = socket.socket(family, socket.SOCK_DGRAM)
-        if family == socket.AF_INET6:
-            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
-        sock.bind((address, port))
-        sockets[family] = sock
-        selector.register(sock, selectors.EVENT_READ)
+        for kind in ((socket.SOCK_STREAM,) if tcp_only else (socket.SOCK_DGRAM, socket.SOCK_STREAM)):
+            sock = socket.socket(family, kind)
+            if family == socket.AF_INET6:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+            sock.bind((address, port))
+            if kind == socket.SOCK_STREAM:
+                sock.listen(8)
+            else:
+                sockets[family] = sock
+            selector.register(sock, selectors.EVENT_READ, kind)
     print(json.dumps({"ready": os.getpid()}), flush=True)
     while True:
         for key, _ in selector.select():
@@ -43,14 +106,28 @@ def endpoint(port):
                 if not line:
                     return
                 command = json.loads(line)
+                if "queries" in command:
+                    tcp_exchange(command)
+                    continue
+                if "request" in command:
+                    udp_exchange(command)
+                    continue
                 sock = sockets[socket.AF_INET6 if command["family"] == 6 else socket.AF_INET]
                 data = bytes.fromhex(command["data"])
                 for _ in range(command.get("repeat", 1)):
                     sock.sendto(data, (command["to"], command["port"]))
                 print(json.dumps({"sent": command.get("repeat", 1)}), flush=True)
+            elif key.data == socket.SOCK_STREAM:
+                sock, _ = key.fileobj.accept()
+                threading.Thread(target=serve_tcp, args=(sock,), daemon=True).start()
             else:
                 data, peer = key.fileobj.recvfrom(65535)
-                print(json.dumps({"data": data.hex(), "source": peer[0], "port": peer[1]}), flush=True)
+                if resolver:
+                    assert len(data) >= 12 and not data[2] & 0x80, "invalid DNS query"
+                    key.fileobj.sendto(answer(struct.unpack("!H", data[:2])[0]), peer)
+                else:
+                    print(json.dumps({"data": data.hex(), "source": peer[0], "port": peer[1],
+                                      "protocol": "udp"}), flush=True)
 
 
 class Peer:
@@ -134,21 +211,45 @@ def answer(ident, extra_label_bytes=0):
     # A and AAAA must both remain byte-for-byte unchanged in passive mode.
     return struct.pack("!HHHHHH", ident, 0x8180, 1, 2, 0, 0) + (
         bytes([1 + extra_label_bytes]) + b"a" * (1 + extra_label_bytes) + b"\x04test\0\0\x01\0\x01" +
-        b"\xc0\x0c\0\x01\0\x01\0\0\0\x3c\0\x04\xc0\0\x02\x63"
+        b"\xc0\x0c\0\x01\0\x01\0\0\0\x3c\0\x04\xc6\x12" + struct.pack("!H", ident) +
         b"\xc0\x0c\0\x1c\0\x01\0\0\0\x3c\0\x10"
-        b"\x20\x01\x0d\xb8" + b"\0" * 11 + b"\x63")
+        b"\x20\x01\x0d\xb8" + b"\0" * 10 + struct.pack("!H", ident))
 
 
-def received(client, expected):
+def question(ident):
+    return struct.pack("!HHHHHH", ident, 0x0100, 1, 0, 0, 0) + b"\x01a\x04test\0\0\x01\0\x01"
+
+
+def received(client, expected, port=53, protocol="udp"):
     ident = expected[:2].hex()
     result = client.wait(lambda event: event.get("data", "").startswith(ident))
     assert result["data"] == expected.hex(), "NFQUEUE changed the DNS payload"
-    assert result["port"] == 53, "DNS source port changed"
+    assert result["port"] == port, "DNS source port changed"
+    assert result["protocol"] == protocol, "wrong DNS transport"
 
 
 def seen(helper, ident, expected):
     result = helper.command(f"seen {ident}")
     assert result == f"seen {ident} {expected}", result
+    # This goes through the real kernel IPSet TEST command, not the fixture's
+    # callback counters. Every response carries unique A and AAAA addresses.
+    present = int(expected != 0)
+    result = helper.command(f"learned {ident}")
+    assert result == f"learned {ident} {present} {present}", result
+
+
+def tcp_case(client, helper, family, destination, ident, port=53, expected=1):
+    client.send({"family": family, "to": destination, "port": port,
+                 "queries": [question(ident + offset).hex() for offset in range(3)]})
+    for offset in range(3):
+        received(client, answer(ident + offset), port=port, protocol="tcp")
+        seen(helper, ident + offset, expected)
+
+
+def udp_case(client, helper, family, destination, ident, port=53, expected=1):
+    client.send({"family": family, "to": destination, "port": port, "request": question(ident).hex()})
+    received(client, answer(ident), port=port)
+    seen(helper, ident, expected)
 
 
 def terminal(tool):
@@ -198,6 +299,10 @@ def integration(binary):
         peers.append(server)
         configure_endpoint(client, "mt-q-lan", "mt-q-client", "192.0.2.1", "192.0.2.2", "fd42:1::1", "fd42:1::2")
         configure_endpoint(server, "mt-q-wan", "mt-q-server", "198.51.100.1", "198.51.100.53", "fd42:2::1", "fd42:2::53")
+        for mode, port in (("--tcp-only", "53"), ("--resolver", "41100")):
+            resolver = Peer([sys.executable, script, mode, port], True)
+            peers.append(resolver)
+            resolver.wait(lambda event: "ready" in event)
         for tool in ("iptables", "ip6tables"):
             run(tool, "-t", "mangle", "-A", "POSTROUTING", "-p", "udp", "--sport", "53",
                 "-j", "MARK", "--set-mark", "0x5a")
@@ -233,6 +338,33 @@ def integration(binary):
             server.wait(lambda event: "sent" in event)
             received(client, payload)
             seen(helper, 200 + family, 1)
+        for family in (4, 6):
+            router = "192.0.2.1" if family == 4 else "fd42:1::1"
+            external = "198.51.100.53" if family == 4 else "fd42:2::53"
+            tcp_case(client, helper, family, router, 2000 + family * 10)
+            tcp_case(client, helper, family, external, 2100 + family * 10)
+            # A resolver that was contacted on 41100 directly is outside the
+            # port-53 selector. Removing a userspace source-port guard must
+            # not widen which traffic the production firewall queues.
+            udp_case(client, helper, family, router, 2200 + family, port=41100, expected=0)
+            tcp_case(client, helper, family, router, 2300 + family * 10, port=41100, expected=0)
+        for tool in ("iptables", "ip6tables"):
+            for protocol, mark in (("udp", "0x5c"), ("tcp", "0x5d")):
+                # This reproduces the Keenetic rule shape. At mangle
+                # POSTROUTING the reply still has source 41100; conntrack's
+                # original destination, not the current source port, is 53.
+                run(tool, "-t", "nat", "-A", "PREROUTING", "-i", "mt-q-lan",
+                    "-p", protocol, "--dport", "53", "-j", "REDIRECT", "--to-ports", "41100")
+                run(tool, "-t", "mangle", "-I", "POSTROUTING", "1", "-p", protocol,
+                    "--sport", "41100", "-j", "MARK", "--set-mark", mark)
+        for family in (4, 6):
+            for offset, destination in enumerate(("192.0.2.1", "198.51.100.53") if family == 4
+                                                 else ("fd42:1::1", "fd42:2::53")):
+                udp_case(client, helper, family, destination, 2400 + family * 10 + offset)
+                tcp_case(client, helper, family, destination, 2500 + family * 20 + offset * 3)
+            tool = "iptables" if family == 4 else "ip6tables"
+            assert counter(tool, "0x5c") >= 2, "redirected UDP replies did not leave from 41100"
+            assert counter(tool, "0x5d") >= 2, "redirected TCP replies did not leave from 41100"
         for tool in ("iptables", "ip6tables"):
             assert counter(tool, "0x5a") >= 2, "foreign mangle rule was bypassed"
             # A foreign append after the old jump must precede it after rebuild.
@@ -246,6 +378,13 @@ def integration(binary):
             sock.sendto(payload, ("192.0.2.2" if family == 4 else "fd42:1::2", 20053))
             received(client, payload)
             assert counter(tool, "0x5b") >= 1, "appended foreign rule was bypassed"
+            router = "192.0.2.1" if family == 4 else "fd42:1::1"
+            udp_case(client, helper, family, router, 2700 + family)
+            tcp_case(client, helper, family, router, 2800 + family * 10)
+        for tool in ("iptables", "ip6tables"):
+            for protocol in ("udp", "tcp"):
+                run(tool, "-t", "nat", "-D", "PREROUTING", "-i", "mt-q-lan",
+                    "-p", protocol, "--dport", "53", "-j", "REDIRECT", "--to-ports", "41100")
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
             receiver.bind(("127.0.0.1", 0)); receiver.settimeout(3)
             payload = answer(400)
@@ -308,7 +447,7 @@ def integration(binary):
         for tool in ("iptables", "ip6tables"):
             assert "MT_DNSQ" not in run(tool + "-save", "-t", "mangle")
         assert "-P POSTROUTING DROP" in run("iptables", "-t", "mangle", "-S", "POSTROUTING")
-        print("PASS real NFQUEUE: IPv4/IPv6, router/external DNS, unchanged bytes including odd lengths, foreign mangle ordering, loopback exclusion, drain, fail-open pressure, crash bypass, changed-policy teardown")
+        print("PASS real NFQUEUE: IPv4/IPv6, router/external UDP+TCP, redirected port-41100 replies, split TCP framing and pipelined responses, real IPSet learning, unchanged bytes including odd lengths, foreign mangle ordering, loopback exclusion, drain, fail-open pressure, crash bypass, changed-policy teardown")
     finally:
         for peer in reversed(peers):
             peer.terminate()
@@ -319,6 +458,8 @@ def integration(binary):
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--endpoint":
         endpoint(int(sys.argv[2]))
+    elif len(sys.argv) == 3 and sys.argv[1] in ("--resolver", "--tcp-only"):
+        endpoint(int(sys.argv[2]), resolver=True, tcp_only=sys.argv[1] == "--tcp-only")
     elif len(sys.argv) == 2:
         integration(sys.argv[1])
     else:

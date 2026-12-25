@@ -62,6 +62,7 @@ typedef struct mt_app_deps {
     mt_ipt_t *ipt6;
     mt_rtnl_t *rtnl;
     mt_dns_pipeline_t *pipeline;
+    mt_port_remap_t *port_remap; /* optional, already configured before groups are created */
     uint32_t start_idx;
     /* daemon_start already installed the snapshot for this configuration
      * before touching the kernel. Other callers can leave this false. */
