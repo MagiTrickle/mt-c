@@ -117,17 +117,22 @@ mt_err_t mt_group_add_rule(mt_group_t *g, mt_rule_t *r)
     return MT_OK;
 }
 
+static void *rule_vector(size_t n, size_t element_size)
+{
+    /* Match grow_array's capacity so a later append can reuse this vector. */
+    size_t cap = INITIAL_ARRAY_CAP;
+    while (cap < n) {
+        if (cap > SIZE_MAX / 2 / element_size) { return NULL; }
+        cap *= 2;
+    }
+    return malloc(cap * element_size);
+}
+
 mt_err_t mt_group_share_rules(mt_group_t *dst, const mt_group_t *source)
 {
     if (dst->rules || dst->n_rules) { return MT_ERR_STATE; }
     if (!source->n_rules) { return MT_OK; }
-    /* Match grow_array's capacity so a later append can reuse this vector. */
-    size_t cap = INITIAL_ARRAY_CAP;
-    while (cap < source->n_rules) {
-        if (cap > SIZE_MAX / 2 / sizeof(*dst->rules)) { return MT_ERR_NOMEM; }
-        cap *= 2;
-    }
-    dst->rules = malloc(cap * sizeof(*dst->rules));
+    dst->rules = rule_vector(source->n_rules, sizeof(*dst->rules));
     if (!dst->rules) { return MT_ERR_NOMEM; }
     for (size_t i = 0; i < source->n_rules; i++) {
         mt_rule_t *r = source->rules[i];
@@ -168,9 +173,44 @@ void mt_sub_rule_free(mt_sub_rule_t *r)
     if (r == NULL) {
         return;
     }
+    if (r->extra_refs) { r->extra_refs--; return; }
     free(r->rule);
     free(r->type);
     free(r);
+}
+
+mt_err_t mt_sub_rule_detach(mt_sub_rule_t **slot)
+{
+    mt_sub_rule_t *old = *slot;
+    if (!old->extra_refs) { return MT_OK; }
+    mt_sub_rule_t *copy = malloc(sizeof(*copy));
+    if (!copy) { return MT_ERR_NOMEM; }
+    *copy = (mt_sub_rule_t){.id = old->id, .enable = old->enable};
+    mt_err_t err = mt_strset(&copy->rule, old->rule);
+    if (err == MT_OK) { err = mt_strset(&copy->type, old->type); }
+    if (err != MT_OK) { mt_sub_rule_free(copy); return err; }
+    *slot = copy;
+    mt_sub_rule_free(old);
+    return MT_OK;
+}
+
+mt_err_t mt_subscription_share_rules(mt_subscription_t *dst, const mt_subscription_t *source)
+{
+    if (dst->rules || dst->n_rules) { return MT_ERR_STATE; }
+    if (!source->n_rules) { return MT_OK; }
+    dst->rules = rule_vector(source->n_rules, sizeof(*dst->rules));
+    if (!dst->rules) { return MT_ERR_NOMEM; }
+    for (size_t i = 0; i < source->n_rules; i++) {
+        mt_sub_rule_t *r = source->rules[i];
+        if (r->extra_refs == UINT16_MAX) {
+            while (dst->n_rules) { mt_sub_rule_free(dst->rules[--dst->n_rules]); }
+            free(dst->rules); dst->rules = NULL;
+            return MT_ERR_LIMIT;
+        }
+        r->extra_refs++;
+        dst->rules[dst->n_rules++] = r;
+    }
+    return MT_OK;
 }
 
 mt_subscription_t *mt_subscription_new(void)
@@ -352,6 +392,9 @@ mt_err_t mt_subscription_apply_overrides(const mt_subscription_t *sub,
         size_t j;
         if (!rule || !rule->rule || !mt_lookup_get(index, rule->rule, strlen(rule->rule), &j)) { continue; }
         const mt_sub_override_t *override = sub->overrides[j];
+        err = mt_sub_rule_detach(&rules[i]);
+        if (err != MT_OK) { break; }
+        rule = rules[i];
         if (override->type) { err = mt_strset(&rule->type, override->type); }
         if (err == MT_OK && override->enable >= 0) { rule->enable = override->enable != 0; }
     }
@@ -365,6 +408,9 @@ mt_err_t mt_subscription_restore_cached_rules(mt_subscription_t *sub)
     for (size_t i = 0; i < sub->n_rules; i++) {
         mt_sub_rule_t *rule = sub->rules[i];
         if (!rule || !rule->rule || !*rule->rule) { continue; }
+        mt_err_t detach = mt_sub_rule_detach(&sub->rules[i]);
+        if (detach != MT_OK) { return detach; }
+        rule = sub->rules[i];
         const char *type = mt_sub_detect_type(rule->rule);
         if (!rule->type || strcmp(rule->type, type) != 0) {
             mt_err_t err = mt_strset(&rule->type, type);

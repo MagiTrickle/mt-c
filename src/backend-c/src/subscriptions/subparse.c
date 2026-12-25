@@ -635,9 +635,10 @@ static mt_err_t fix_ids(mt_sub_rule_t **rules, size_t n, const bool *new_rows, b
         if (!mt_id_is_zero(*id)) {
             err = mt_id_set_add(&pool.used, *id);
             if (err != MT_ERR_EXIST) { continue; }
-            err = MT_OK;
         }
-        *id = (mt_id_t){0};
+        err = mt_sub_rule_detach(&rules[i]);
+        if (err != MT_OK) { break; }
+        rules[i]->id = (mt_id_t){0};
         repair = true;
     }
     if (repair && changed) { *changed = true; }

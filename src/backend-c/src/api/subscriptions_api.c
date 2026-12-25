@@ -52,29 +52,27 @@ static mt_err_t record_rule_override(mt_subscription_t *sub, const mt_sub_rule_t
 static mt_err_t apply_rule_changes(const cJSON *changes, mt_subscription_t *sub,
                                     const char **err_msg) {
     if (!cJSON_IsArray(changes)) { *err_msg = "invalid ruleChanges"; return MT_ERR_INVAL; }
-    if (!changes->child) { return MT_OK; }
-    mt_lookup_t by_id = {0}, seen = {0};
-    mt_err_t err = MT_OK;
-    for (size_t i = 0; i < sub->n_rules; i++) {
-        err = mt_lookup_put(&by_id, sub->rules[i]->id.b, 4, i, NULL);
-        if (err != MT_OK) { break; }
+    rule_edits_t edits = {0};
+    mt_err_t err = index_edits(&edits, changes);
+    if (err == MT_ERR_INVAL) { *err_msg = "invalid or duplicate rule change"; }
+    for (size_t i = 0; err == MT_OK && edits.remaining && i < sub->n_rules; i++) {
+        match_edit(&edits, sub->rules[i]->id, i);
     }
+    size_t pos = 0;
     const cJSON *change;
     cJSON_ArrayForEach(change, changes) {
         if (err != MT_OK) { break; }
-        mt_id_t id; bool present; size_t index;
+        size_t index = edits.rows[pos++];
         const cJSON *type = cJSON_GetObjectItemCaseSensitive(change, "type");
         const cJSON *enable = cJSON_GetObjectItemCaseSensitive(change, "enable");
         const cJSON *previous_type = cJSON_GetObjectItemCaseSensitive(change, "previousType");
         const cJSON *previous_enable = cJSON_GetObjectItemCaseSensitive(change, "previousEnable");
         const cJSON *pattern = cJSON_GetObjectItemCaseSensitive(change, "rule");
-        if (request_id(change, &id, &present) != MT_OK || !present ||
-            !cJSON_IsString(type) || !cJSON_IsBool(enable) || !cJSON_IsString(previous_type) ||
-            !cJSON_IsBool(previous_enable) || !cJSON_IsString(pattern) ||
-            mt_lookup_get(&seen, id.b, 4, NULL)) {
+        if (!cJSON_IsString(type) || !cJSON_IsBool(enable) || !cJSON_IsString(previous_type) ||
+            !cJSON_IsBool(previous_enable) || !cJSON_IsString(pattern)) {
             *err_msg = "invalid or duplicate rule change"; err = MT_ERR_INVAL; break;
         }
-        if (!mt_lookup_get(&by_id, id.b, 4, &index)) {
+        if (index == SIZE_MAX) {
             *err_msg = "subscription rules changed; reload before saving"; err = MT_ERR_STATE; break;
         }
         mt_sub_rule_t *rule = sub->rules[index];
@@ -83,14 +81,18 @@ static mt_err_t apply_rule_changes(const cJSON *changes, mt_subscription_t *sub,
             rule->enable != (bool)cJSON_IsTrue(previous_enable)) {
             *err_msg = "subscription rules changed; reload before saving"; err = MT_ERR_STATE; break;
         }
-        err = mt_lookup_put(&seen, id.b, 4, index, NULL);
-        if (err == MT_OK) { err = mt_strset(&rule->type, type->valuestring); }
-        if (err == MT_OK) { rule->enable = cJSON_IsTrue(enable); }
+        bool type_changed = strcmp(previous_type->valuestring, type->valuestring) != 0;
+        if (!type_changed && rule->enable == (bool)cJSON_IsTrue(enable)) { continue; }
+        err = mt_sub_rule_detach(&sub->rules[index]);
+        if (err != MT_OK) { break; }
+        rule = sub->rules[index];
+        if (type_changed) { err = mt_strset(&rule->type, type->valuestring); }
         if (err == MT_OK) {
+            rule->enable = cJSON_IsTrue(enable);
             err = record_rule_override(sub, rule, previous_type->valuestring, cJSON_IsTrue(previous_enable));
         }
     }
-    mt_lookup_clear(&by_id); mt_lookup_clear(&seen);
+    clear_edits(&edits);
     return err;
 }
 
@@ -216,19 +218,8 @@ static mt_err_t subscription_from_req(mt_app_t *app, const cJSON *req, const mt_
         mt_id_set_clear(&baseline_ids);
         if (err != MT_OK) { mt_subscription_free(sub); return err; }
     } else if (existing) {
-        for (size_t i = 0; i < existing->n_rules; i++) {
-            mt_sub_rule_t *r = mt_sub_rule_new();
-            mt_err_t e = r ? MT_OK : MT_ERR_NOMEM;
-            if (e == MT_OK) { r->id = existing->rules[i]->id; }
-            if (e == MT_OK) { e = mt_strset(&r->rule, existing->rules[i]->rule); }
-            if (e == MT_OK) { e = mt_strset(&r->type, existing->rules[i]->type); }
-            if (e == MT_OK) { r->enable = existing->rules[i]->enable; }
-            if (e != MT_OK || mt_subscription_add_rule(sub, r) != MT_OK) {
-                mt_sub_rule_free(r);
-                mt_subscription_free(sub);
-                return e != MT_OK ? e : MT_ERR_NOMEM;
-            }
-        }
+        err = mt_subscription_share_rules(sub, existing);
+        if (err != MT_OK) { mt_subscription_free(sub); return err; }
     }
     if (existing) {
         err = mt_subscription_overrides_copy(sub, existing);

@@ -101,50 +101,22 @@ static size_t rule_index(const mt_group_t *group, mt_id_t id) {
     return group->n_rules;
 }
 
-/* Index only requested edits, then visit each row at most once. A duplicate
- * request, missing ID or stale precondition discards the entire candidate. */
 static mt_err_t apply_group_rule_changes(const cJSON *changes, mt_group_t *group) {
     if (!cJSON_IsArray(changes)) { return MT_ERR_INVAL; }
-    size_t count = (size_t)cJSON_GetArraySize(changes);
-    if (!count) { return MT_OK; }
-    if (count > group->n_rules) { return MT_ERR_STATE; }
-    if (count == 1) {
-        const cJSON *only = changes->child;
-        mt_id_t id; bool present;
-        if (request_id(only, &id, &present) != MT_OK || !present) { return MT_ERR_STATE; }
-        size_t i = rule_index(group, id);
-        if (i == group->n_rules) { return MT_ERR_STATE; }
-        return apply_rule_change(&group->rules[i], only);
+    rule_edits_t edits = {0};
+    mt_err_t err = index_edits(&edits, changes);
+    for (size_t i = 0; err == MT_OK && edits.remaining && i < group->n_rules; i++) {
+        match_edit(&edits, group->rules[i]->id, i);
     }
-    const cJSON **pending = calloc(count, sizeof(*pending));
-    if (!pending) { return MT_ERR_NOMEM; }
-    mt_lookup_t index = {0};
-    mt_err_t err = mt_lookup_reserve(&index, count);
+    if (err == MT_ERR_INVAL || (err == MT_OK && edits.remaining)) { err = MT_ERR_STATE; }
+    size_t pos = 0;
     const cJSON *change;
-    size_t remaining = 0;
     cJSON_ArrayForEach(change, changes) {
         if (err != MT_OK) { break; }
-        mt_id_t id; bool present, inserted;
-        if (request_id(change, &id, &present) != MT_OK || !present) {
-            err = MT_ERR_STATE;
-            break;
-        }
-        err = mt_lookup_put(&index, id.b, sizeof(id.b), remaining, &inserted);
-        if (err != MT_OK) { break; }
-        if (!inserted) { err = MT_ERR_STATE; break; }
-        pending[remaining++] = change;
+        err = apply_rule_change(&group->rules[edits.rows[pos++]], change);
     }
-    for (size_t i = 0; err == MT_OK && remaining && i < group->n_rules; i++) {
-        const mt_id_t *id = &group->rules[i]->id;
-        size_t slot;
-        if (!mt_lookup_get(&index, id->b, sizeof(id->b), &slot) || !pending[slot]) { continue; }
-        err = apply_rule_change(&group->rules[i], pending[slot]);
-        pending[slot] = NULL;
-        remaining--;
-    }
-    free(pending);
-    mt_lookup_clear(&index);
-    return err == MT_OK && remaining ? MT_ERR_STATE : err;
+    clear_edits(&edits);
+    return err;
 }
 
 /* Build a detached candidate. Without a full replacement, unchanged rows

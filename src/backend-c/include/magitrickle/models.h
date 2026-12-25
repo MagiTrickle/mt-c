@@ -1,8 +1,8 @@
 /* Data models mirroring src/backend/models (Go).
  *
  * Ownership: every char* inside a model is owned by that model (strdup'd on
- * set, freed by the *_free function). Staged groups may share immutable
- * rules until publication or rollback. Only the loop owner changes references.
+ * set, freed by the *_free function). Groups and subscriptions can share
+ * immutable rules. Only the loop owner changes references.
  *
  * Contract notes (compatibility-contract.md §1):
  * - absent `enable` in YAML unmarshals to false (plain Go bool);
@@ -80,6 +80,7 @@ typedef struct mt_sub_rule {
     char *rule;
     char *type;
     bool enable;
+    uint16_t extra_refs; /* loop-owned once published */
 } mt_sub_rule_t;
 
 /* User-authored rule exceptions are stored separately from downloaded rules. */
@@ -212,6 +213,9 @@ mt_err_t mt_group_check_rule_ids(const mt_group_t *group);
 
 mt_sub_rule_t *mt_sub_rule_new(void);
 void mt_sub_rule_free(mt_sub_rule_t *r);
+/* A compact update shares unchanged rows. Detach a row before mutating it. */
+mt_err_t mt_sub_rule_detach(mt_sub_rule_t **slot);
+mt_err_t mt_subscription_share_rules(mt_subscription_t *dst, const mt_subscription_t *source);
 
 mt_subscription_t *mt_subscription_new(void);
 void mt_subscription_free(mt_subscription_t *s);

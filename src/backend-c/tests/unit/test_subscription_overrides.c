@@ -268,6 +268,30 @@ TEST indexed_large_overrides_update_copy_and_apply(void) {
     PASS();
 }
 
+TEST shared_rows_detach_before_override_or_legacy_id_repair(void) {
+    mt_subscription_t *live = mt_subscription_new(), *edit = mt_subscription_new();
+    ASSERT(live && edit);
+    ASSERT_EQ(MT_OK, mt_sub_parse_rules("one.test\ntwo.test\nthree.test\n",
+                                       &live->rules, &live->n_rules));
+    ASSERT_EQ(3u, live->n_rules);
+    live->rules[1]->id = live->rules[0]->id;
+    ASSERT_EQ(MT_OK, mt_subscription_share_rules(edit, live));
+    ASSERT(live->rules != edit->rules && live->rules[0] == edit->rules[0]);
+    ASSERT_EQ(MT_OK, mt_sub_rules_fix_ids(edit->rules, edit->n_rules));
+    ASSERT(mt_id_equal(live->rules[0]->id, live->rules[1]->id));
+    ASSERT(!mt_id_equal(edit->rules[0]->id, edit->rules[1]->id));
+    ASSERT_EQ(MT_OK, mt_subscription_override_set(edit, "one.test", "domain", 0));
+    ASSERT_EQ(MT_OK, mt_subscription_apply_overrides(edit, edit->rules, edit->n_rules));
+    ASSERT(live->rules[0]->enable && !edit->rules[0]->enable);
+    ASSERT_STR_EQ("namespace", live->rules[0]->type);
+    ASSERT_STR_EQ("domain", edit->rules[0]->type);
+    ASSERT(live->rules[2] == edit->rules[2]);
+    mt_subscription_free(live);
+    ASSERT_STR_EQ("three.test", edit->rules[2]->rule);
+    mt_subscription_free(edit);
+    PASS();
+}
+
 TEST duplicate_override_patterns_are_rejected(void) {
     const char *fixture = "configVersion: 0.8.5\nsubscriptions:\n- id: aabbccdd\n"
         "  overrides: [{rule: example.org, enable: false}, {rule: example.org, type: domain}]\n";
@@ -288,6 +312,7 @@ int main(int argc, char **argv) {
     RUN_TEST(fresh_source_preserves_ids_without_resurrecting_removed_overrides);
     RUN_TEST(refresh_agrees_with_multiset_comparison_and_repairs_legacy_ids);
     RUN_TEST(indexed_large_overrides_update_copy_and_apply);
+    RUN_TEST(shared_rows_detach_before_override_or_legacy_id_repair);
     RUN_TEST(duplicate_override_patterns_are_rejected);
     GREATEST_MAIN_END();
 }
