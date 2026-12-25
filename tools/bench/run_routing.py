@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[2]
 BACKEND = Path("src/backend-c")
 HARNESS = ROOT / "tools/bench/routing.c"
 SOURCES = [
-    "src/platform/loop.c", "src/util/queue.c",
+    "src/platform/loop.c", "src/util/queue.c", "src/dns/hosts.c", "src/config/hosts_models.c",
+    "src/config/profiles.c",
     "src/dns/pipeline.c", "src/dns/wire.c", "src/dns_cache/cache.c",
     "src/rules/match.c", "src/rules/wildcard.c", "src/rules/snapshot.c",
     "src/subscriptions/subparse.c", "src/subscriptions/runtime.c", "src/netfilter/ipset.c",
@@ -32,8 +33,10 @@ CASES = {
     "wire": 1_000_000, "name": 2_000_000, "escaped": 15_000,
     "a": 1_500_000, "miss": 1_500_000, "multi": 300_000,
     "multiglob": 4000, "multiregex": 700, "chain": 100_000, "rotate": 32_768, "fanin": 1200,
-    "cache": 5, "aliases": 4, "snapshot": 15, "json": 4,
+    "cache": 5, "aliases": 4, "snapshot": 15, "domains": 15, "json": 4,
+    "groups": 400_000, "journal": 600_000, "groupedit": 4, "groupfull": 3,
     "regex": 1500, "wildcard": 5000, "manual": 5000, "keyword": 5000,
+    "refresh": 4, "reordered": 4, "hosts": 2, "hostsedit": 2, "hostsbuild": 5,
     "sync": 6, "exact": 10, "static": 25,
 }
 
@@ -42,22 +45,30 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT)
 
 
-def build(tree, binary):
+def build(tree, binary, journal):
     """Use each tree's own sources, even for files that share an interface."""
     sources = list(SOURCES)
     flags = FLAGS.copy()
-    inputs = ["src/netfilter/ruleset.c", "tests/unit/fake_ipset_nl.h"]
+    if journal:
+        flags.append("-DHAVE_JOURNAL_MATCH")
+    inputs = ["src/netfilter/ruleset.c", "tests/unit/fake_ipset_nl.h",
+              "src/api/app.c", "src/api/hosts_app.inc"]
+    if "mt_sub_prepare_refresh(" not in (tree / "include/magitrickle/subparse.h").read_text():
+        flags.append("-DLEGACY_SUB_REFRESH")
     if (tree / "src/api/rules_json.c").exists():
         sources.append("src/api/rules_json.c")
+        inputs.append("src/api/groups.c")
     else:
         flags.append("-DLEGACY_RULES_JSON")
         inputs.append("src/api/subscriptions_api.c")
+    if (tree / "src/netfilter/subnet.h").exists():
+        inputs.append("src/netfilter/subnet.h")
     inputs.extend(sources)
     inputs.extend(str(file.relative_to(tree)) for file in (tree / "include").rglob("*.h"))
     digest = hashlib.sha256()
     for path in sorted(inputs):
         digest.update(path.encode() + b"\0" + hashlib.sha256((tree / path).read_bytes()).digest())
-    base = ["gcc", *flags, str(HARNESS), *sources, "-lpcre2-8", "-lcjson", "-lpthread"]
+    base = ["gcc", *flags, str(HARNESS), *sources, "-lpcre2-8", "-lcjson", "-lpthread", "-lm"]
     subprocess.run([*base, "-o", binary], check=True, cwd=tree)
     wrap = ["-Wl,--wrap=" + f for f in ("malloc", "calloc", "realloc", "strdup")]
     subprocess.run([*base, "-DCOUNT_ALLOCATIONS", *wrap, "-o", str(binary) + "-count"],
@@ -74,10 +85,19 @@ def run(args, directory):
     archive = git("archive", revision, str(BACKEND))
     subprocess.run(["tar", "-xf", "-", "-C", directory], input=archive, check=True)
     trees = {"baseline": directory / BACKEND, "candidate": ROOT / BACKEND}
-    hashes = {key: build(tree, directory / key) for key, tree in trees.items()}
+    journal = all("mt_dns_pipeline_match_name(" in (tree / "include/magitrickle/dnspipeline.h").read_text()
+                  for tree in trees.values())
+    unsupported = set() if journal else {"journal"}
+    if not all((tree / "src/api/rules_json.c").exists() for tree in trees.values()):
+        unsupported.update(("groupedit", "groupfull"))
+    if args.cases and unsupported.intersection(args.cases):
+        raise SystemExit("baseline does not support: " + ", ".join(sorted(unsupported.intersection(args.cases))))
+    hashes = {key: build(tree, directory / key, journal) for key, tree in trees.items()}
     os.sched_setaffinity(0, {args.cpu})
     report = {
         "utc": datetime.now(timezone.utc).isoformat(), "baseline": revision,
+        "candidate": git("rev-parse", "HEAD").decode().strip(),
+        "candidate_dirty": bool(git("status", "--porcelain", "--", str(BACKEND), "tools/bench")),
         "os": platform.system(), "arch": platform.machine(), "kernel": platform.release(),
         "cpu": args.cpu, "pairs": args.pairs, "libc": platform.libc_ver(),
         "compiler": subprocess.check_output(["gcc", "--version"], text=True).splitlines()[0],
@@ -87,8 +107,10 @@ def run(args, directory):
         "scope": "Linux host, process CPU, VmHWM including setup, fake netfilter transport",
         "cases": {},
     }
-    for case, iterations in CASES.items():
-        iterations = 2 if args.smoke else iterations
+    for case in args.cases or CASES:
+        if case in unsupported:
+            continue
+        iterations = 2 if args.smoke else CASES[case]
         samples = {key: {"cpu_ns": [], "peak_kib": []} for key in trees}
         report["cases"][case] = dict(iterations=iterations, samples=samples)
         for key, row in samples.items():
@@ -116,6 +138,7 @@ def main():
     parser.add_argument("--baseline", default="3d7a099bed77ac9f614198cfc6d750d86b6b859c")
     parser.add_argument("--cpu", type=int, default=min(os.sched_getaffinity(0)))
     parser.add_argument("--pairs", type=int, default=7)
+    parser.add_argument("--cases", nargs="+", choices=CASES, help="run only these workloads")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--smoke", action="store_true", help="validate fixtures, omit timing report")
     args = parser.parse_args()
