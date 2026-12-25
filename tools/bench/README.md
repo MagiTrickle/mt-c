@@ -32,6 +32,21 @@ unchanged or changed Hosts downloads without network I/O. `hostsbuild`
 isolates snapshot construction. `groups` and `journal` match across 16 groups.
 Workloads requiring APIs absent from the baseline are skipped by default.
 
+For configuration I/O, run `make -C src/backend-c bench_config_io`. Each
+invocation uses a fresh process and reports CPU nanoseconds and peak RSS in
+KiB for 100,000 rows. Use new output paths and compare files with `cmp`.
+The YAML write includes atomic persistence. JSON includes serialization but
+excludes writing the result to the file. Use `group` instead of `hosts`
+for routing groups, or `api` instead of `json` for a Hosts subscription response.
+
+```sh
+bench=src/backend-c/build/host/bench-config-io
+dir=$(mktemp -d)
+"$bench" hosts write "$dir/config.yaml"
+"$bench" hosts read "$dir/config.yaml"
+"$bench" hosts json "$dir/config.json"
+```
+
 [cache_lifetime.c](cache_lifetime.c) measures bytes in allocations still
 owned by the DNS cache after insertion, partial expiry, full expiry and
 destruction. It excludes allocator overhead. The fixture runs two batches

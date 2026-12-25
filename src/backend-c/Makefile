@@ -580,6 +580,11 @@ bench_subscription_overrides: $(BUILDDIR)/bench-subscription-overrides
 $(BUILDDIR)/bench-subscription-overrides: ../../tools/bench/subscription-overrides.c $(LIB_OBJS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIB_OBJS) $(LDLIBS) $(DEP_LIBS)
 
+.PHONY: bench_config_io
+bench_config_io: $(BUILDDIR)/bench-config-io
+$(BUILDDIR)/bench-config-io: ../../tools/bench/config-io.c $(LIB_OBJS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIB_OBJS) $(LDLIBS) $(DEP_LIBS)
+
 # ---- analysis ---------------------------------------------------------
 
 ANALYSIS_SRCS := $(LIB_SRCS) $(MAIN_SRC) $(CONFIGTOOL_SRC) $(DNSTOOL_SRC) $(CACHETOOL_SRC) $(TEST_SUPPORT_SRCS)
