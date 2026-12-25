@@ -85,13 +85,21 @@ mt_err_t mt_lookup_reserve(mt_lookup_t *map, size_t count) {
 
 mt_err_t mt_lookup_put(mt_lookup_t *map, const void *key, size_t len, size_t value,
                        bool *inserted) {
+    return mt_lookup_get_or_put(map, key, len, &value, inserted);
+}
+
+mt_err_t mt_lookup_get_or_put(mt_lookup_t *map, const void *key, size_t len, size_t *value,
+                              bool *inserted) {
     if (inserted) { *inserted = false; }
     if (len > UINT32_MAX) { return MT_ERR_NOMEM; }
     uint32_t hash = hash_bytes(key, len);
     size_t slot = 0;
     if (map->cap) {
         slot = find_slot(map, key, len, hash);
-        if (map->entries[slot].hash) { return MT_OK; }
+        if (map->entries[slot].hash) {
+            *value = map->entries[slot].value;
+            return MT_OK;
+        }
     }
     if (map->len >= map->cap / 2) {
         mt_err_t err = mt_lookup_reserve(map, map->len + 1);
@@ -106,7 +114,7 @@ mt_err_t mt_lookup_put(mt_lookup_t *map, const void *key, size_t len, size_t val
         memcpy(entry->small, key, len);
     }
     entry->key_len = (uint32_t)len;
-    entry->value = value;
+    entry->value = *value;
     entry->hash = hash;
     map->len++;
     if (inserted) { *inserted = true; }

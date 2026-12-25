@@ -29,5 +29,8 @@ mt_err_t mt_lookup_reserve(mt_lookup_t *map, size_t count);
 /* Existing key is kept unchanged (first occurrence wins); inserted may be NULL. */
 mt_err_t mt_lookup_put(mt_lookup_t *map, const void *key, size_t len, size_t value,
                        bool *inserted);
+/* Store *value for a new key or return the first value through the same pointer. */
+mt_err_t mt_lookup_get_or_put(mt_lookup_t *map, const void *key, size_t len, size_t *value,
+                              bool *inserted);
 void mt_lookup_clear(mt_lookup_t *map);
 #endif

@@ -94,14 +94,17 @@ TEST long_binary_keys_survive_caller_reuse_and_table_growth(void) {
     for (size_t i = 0; i < 48; i++) {
         key[sizeof(key) - 1] = (unsigned char)i;
         bool inserted;
-        size_t value;
-        ASSERT_EQ(MT_OK, mt_lookup_put(&map, key, sizeof(key), 99, &inserted));
+        size_t value = 99;
+        ASSERT_EQ(MT_OK, mt_lookup_get_or_put(&map, key, sizeof(key), &value, &inserted));
         ASSERT_FALSE(inserted);
-        ASSERT(mt_lookup_get(&map, key, sizeof(key), &value));
         ASSERT_EQ(i, value);
     }
     mt_lookup_clear(&map);
-    ASSERT_EQ(MT_OK, mt_lookup_put(&map, key, sizeof(key), 42, NULL));
+    size_t value = 42;
+    ASSERT_EQ(MT_OK, mt_lookup_get_or_put(&map, key, sizeof(key), &value, NULL));
+    ASSERT_EQ(42u, value);
+    value = 0;
+    ASSERT(mt_lookup_get(&map, key, sizeof(key), &value)); ASSERT_EQ(42u, value);
     mt_lookup_clear(&map);
     PASS();
 }
