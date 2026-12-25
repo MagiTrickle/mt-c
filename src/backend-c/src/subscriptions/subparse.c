@@ -624,54 +624,123 @@ mt_err_t mt_sub_parse_rules(const char *list, mt_sub_rule_t ***out_rules, size_t
     return mt_sub_parse_rules_cancel(list, out_rules, out_n, NULL);
 }
 
-mt_err_t mt_sub_rules_fix_ids(mt_sub_rule_t **rules, size_t n) {
-    mt_lookup_t used = {0}; mt_id_pool_t pool = {0};
+/* Reserve surviving IDs first. A new row may already have drawn the ID of a
+ * later survivor, and a repaired legacy ID must not displace a valid one. */
+static mt_err_t fix_ids(mt_sub_rule_t **rules, size_t n, const bool *new_rows, bool *changed) {
+    mt_lookup_t used = {0};
     mt_err_t err = mt_lookup_reserve(&used, n);
+    bool repair = false;
     for (size_t i = 0; i < n && err == MT_OK; i++) {
-        if (!rules[i]) { continue; }
+        if (!rules[i] || (new_rows && new_rows[i])) { continue; }
         mt_id_t *id = &rules[i]->id;
         bool inserted = false;
         if (!mt_id_is_zero(*id)) { err = mt_lookup_put(&used, id->b, sizeof(id->b), i, &inserted); }
-        if (err == MT_OK && !inserted) { err = mt_id_pool_unique(&used, &pool, id); }
+        if (err == MT_OK && !inserted) {
+            *id = (mt_id_t){0};
+            repair = true;
+        }
+    }
+    if (repair && changed) { *changed = true; }
+    if (repair || new_rows) {
+        mt_id_pool_t pool = {0};
+        for (size_t i = 0; i < n && err == MT_OK; i++) {
+            if (!rules[i]) { continue; }
+            mt_id_t *id = &rules[i]->id;
+            if (!mt_id_is_zero(*id)) {
+                if (!new_rows || !new_rows[i]) { continue; }
+                bool inserted;
+                err = mt_lookup_put(&used, id->b, sizeof(id->b), i, &inserted);
+                if (err != MT_OK || inserted) { continue; }
+            }
+            err = mt_id_pool_unique(&used, &pool, id);
+        }
     }
     mt_lookup_clear(&used);
     return err;
 }
 
+mt_err_t mt_sub_rules_fix_ids(mt_sub_rule_t **rules, size_t n) {
+    return fix_ids(rules, n, NULL, NULL);
+}
+
+static const char *effective_type(const mt_sub_rule_t *rule) {
+    if (rule->type && *rule->type) { return rule->type; }
+    return mt_sub_detect_type(rule->rule ? rule->rule : "");
+}
+
+static bool same_sources(mt_sub_rule_t **parsed, mt_sub_rule_t **existing, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (!existing[i] || !existing[i]->rule ||
+            strcmp(parsed[i]->rule, existing[i]->rule) != 0) { return false; }
+    }
+    return true;
+}
+
+/* A fresh parse contains unique source texts. At equal counts, finding every
+ * text proves equality regardless of order, even with a legacy cache. Compare
+ * the effective settings while restoring IDs, then account for ID repairs. */
 static mt_err_t reconcile_rules(mt_sub_rule_t **parsed, size_t n,
                                 mt_sub_rule_t **existing, size_t n_existing,
-                                bool preserve_effective) {
+                                bool preserve_effective, bool *changed) {
+    *changed = n != n_existing;
+    bool ordered = !preserve_effective && !*changed && same_sources(parsed, existing, n);
+    bool *new_rows = NULL;
     mt_lookup_t by_text = {0};
     mt_err_t err = MT_OK;
-    for (size_t i = 0; i < n_existing; i++) {
-        const mt_sub_rule_t *r = existing[i];
-        if (!r || !r->rule || !*r->rule) { continue; }
-        err = mt_lookup_put(&by_text, r->rule, strlen(r->rule), i, NULL);
-        if (err != MT_OK) { break; }
+    if (n && !ordered) {
+        err = mt_lookup_reserve(&by_text, n_existing);
+        for (size_t i = 0; i < n_existing && err == MT_OK; i++) {
+            const mt_sub_rule_t *r = existing[i];
+            if (!r || !r->rule || !*r->rule) { continue; }
+            err = mt_lookup_put(&by_text, r->rule, strlen(r->rule), i, NULL);
+        }
     }
     for (size_t i = 0; i < n && err == MT_OK; i++) {
-        mt_sub_rule_t *r = parsed[i]; size_t j;
-        if (!r || !r->rule || !mt_lookup_get(&by_text, r->rule, strlen(r->rule), &j)) { continue; }
+        mt_sub_rule_t *r = parsed[i];
+        size_t j = i;
+        if (!ordered && (!r || !r->rule || !mt_lookup_get(&by_text, r->rule, strlen(r->rule), &j))) {
+            *changed = true;
+            if (!new_rows) {
+                new_rows = calloc(n, sizeof(*new_rows));
+                if (!new_rows) { err = MT_ERR_NOMEM; break; }
+            }
+            new_rows[i] = true;
+            continue;
+        }
         const mt_sub_rule_t *old = existing[j];
         r->id = old->id;
         if (preserve_effective) {
             r->enable = old->enable;
-            if (old->type && *old->type) { err = mt_strset(&r->type, old->type); }
+            if (old->type && *old->type && (!r->type || strcmp(r->type, old->type))) {
+                err = mt_strset(&r->type, old->type);
+            }
+        } else if (!*changed && (r->enable != old->enable ||
+                                 strcmp(effective_type(r), effective_type(old)))) {
+            *changed = true;
         }
     }
     mt_lookup_clear(&by_text);
-    if (err == MT_OK) { err = mt_sub_rules_fix_ids(parsed, n); }
+    if (err == MT_OK) { err = fix_ids(parsed, n, new_rows, changed); }
+    free(new_rows);
     return err;
 }
 
 mt_err_t mt_sub_reconcile_rules(mt_sub_rule_t **parsed, size_t n,
                                  mt_sub_rule_t **existing, size_t n_existing) {
-    return reconcile_rules(parsed, n, existing, n_existing, true);
+    bool ignored;
+    return reconcile_rules(parsed, n, existing, n_existing, true, &ignored);
 }
 
-mt_err_t mt_sub_reconcile_rule_ids(mt_sub_rule_t **parsed, size_t n,
-                                    mt_sub_rule_t **existing, size_t n_existing) {
-    return reconcile_rules(parsed, n, existing, n_existing, false);
+mt_err_t mt_sub_prepare_refresh(mt_subscription_t *sub, mt_sub_rule_t **parsed,
+                                size_t n, bool *changed) {
+    mt_err_t err = mt_subscription_migrate_overrides(sub);
+    if (err == MT_OK) { err = mt_subscription_apply_overrides(sub, parsed, n); }
+    if (err != MT_OK) { return err; }
+    if (!sub->n_rules) {
+        *changed = n != 0;
+        return MT_OK; /* IDs are already unique from the parser. */
+    }
+    return reconcile_rules(parsed, n, sub->rules, sub->n_rules, false, changed);
 }
 
 mt_err_t mt_sub_refresh_rules(const char *list, mt_sub_rule_t **existing,
@@ -690,7 +759,7 @@ typedef struct rule_state { mt_id_t id; bool enable; size_t count; } rule_state_
 
 static char *same_rules_key(const mt_sub_rule_t *rule) {
     const char *text = rule->rule ? rule->rule : "";
-    const char *type = rule->type && *rule->type ? rule->type : mt_sub_detect_type(text);
+    const char *type = effective_type(rule);
     size_t len = strlen(type) + 1 + strlen(text) + 1;
     char *key = malloc(len);
     if (key) { snprintf(key, len, "%s|%s", type, text); }

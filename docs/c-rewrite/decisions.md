@@ -5627,3 +5627,10 @@ switches and while remapping is disabled.
 Tests cover strict types, duplicate keys, CIDR masking, IPv4/IPv6 host prefixes,
 source-list limits, cross-field listener validation, dormant settings, owned
 copies, YAML/JSON roundtrips, omitted older-client fields and restart previews.
+
+## Subscription refresh identity (2026-12-25)
+
+Keep the first cached ID per surviving source text, even if an earlier new row
+drew the same random ID. Reserve survivors before repairing missing or duplicate
+IDs. A reordered download alone still leaves the live order and last_update
+unchanged. Explicit overrides remain authoritative as in D-82.

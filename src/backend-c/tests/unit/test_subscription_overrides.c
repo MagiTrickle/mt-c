@@ -183,21 +183,56 @@ TEST legacy_duplicate_patterns_follow_the_first_cached_occurrence(void) {
 }
 
 TEST fresh_source_preserves_ids_without_resurrecting_removed_overrides(void) {
-    mt_sub_rule_t **old = NULL, **fresh = NULL; size_t count = 0, refreshed = 0;
-    ASSERT_EQ(MT_OK, mt_sub_parse_rules("example.org", &old, &count));
-    old[0]->enable = false;
-    ASSERT_EQ(MT_OK, mt_strset(&old[0]->type, "domain"));
     mt_subscription_t *sub = mt_subscription_new(); ASSERT(sub);
     sub->overrides_present = true;
+    ASSERT_EQ(MT_OK, mt_sub_parse_rules("example.org", &sub->rules, &sub->n_rules));
+    sub->rules[0]->enable = false;
+    ASSERT_EQ(MT_OK, mt_strset(&sub->rules[0]->type, "domain"));
     for (size_t attempt = 0; attempt < 2; attempt++) {
-        ASSERT_EQ(MT_OK, mt_sub_parse_rules("example.org", &fresh, &refreshed));
-        ASSERT_EQ(MT_OK, mt_sub_reconcile_rule_ids(fresh, refreshed, old, count));
-        ASSERT_EQ(MT_OK, mt_subscription_apply_overrides(sub, fresh, refreshed));
-        ASSERT(mt_id_equal(old[0]->id, fresh[0]->id));
+        mt_sub_rule_t **fresh; size_t count; bool changed;
+        ASSERT_EQ(MT_OK, mt_sub_parse_rules("example.org", &fresh, &count));
+        ASSERT_EQ(MT_OK, mt_sub_prepare_refresh(sub, fresh, count, &changed));
+        ASSERT_EQ(attempt == 0, changed);
+        ASSERT(mt_id_equal(sub->rules[0]->id, fresh[0]->id));
         ASSERT(fresh[0]->enable); ASSERT_STR_EQ("namespace", fresh[0]->type);
-        mt_sub_rules_free(old, count); old = fresh; count = refreshed; fresh = NULL;
+        mt_sub_rules_free(sub->rules, sub->n_rules);
+        sub->rules = fresh; sub->n_rules = count;
     }
-    mt_sub_rules_free(old, count); mt_subscription_free(sub);
+    mt_subscription_free(sub);
+    PASS();
+}
+
+TEST refresh_agrees_with_multiset_comparison_and_repairs_legacy_ids(void) {
+    mt_subscription_t *sub = mt_subscription_new(); ASSERT(sub);
+    const char *source = "one.test,two.test";
+    ASSERT_EQ(MT_OK, mt_sub_parse_rules(source, &sub->rules, &sub->n_rules));
+    sub->rules[0]->enable = false;
+    ASSERT_EQ(MT_OK, mt_strset(&sub->rules[0]->type, MT_RULE_DOMAIN));
+    const char *inputs[] = {source, "two.test,one.test", "one.test,one.test,two.test",
+                            "two.test,other.test", "one.test", "", "one.test,two.test,three.test"};
+    for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); i++) {
+        mt_sub_rule_t **fresh; size_t n; bool changed;
+        ASSERT_EQ(MT_OK, mt_sub_parse_rules(inputs[i], &fresh, &n));
+        ASSERT_EQ(MT_OK, mt_sub_prepare_refresh(sub, fresh, n, &changed));
+        ASSERT_EQ(i >= 3, changed);
+        ASSERT_EQ(!mt_sub_same_rules(sub->rules, sub->n_rules, fresh, n), changed);
+        mt_sub_rules_free(fresh, n);
+    }
+    for (size_t i = 0; i < 3; i++) {
+        if (!i) { sub->rules[1]->id = sub->rules[0]->id; }
+        else if (i == 1) { sub->rules[1]->id = (mt_id_t){0}; }
+        else { ASSERT_EQ(MT_OK, mt_strset(&sub->rules[1]->rule, "one.test")); }
+        mt_sub_rule_t **fresh; size_t n; bool changed;
+        ASSERT_EQ(MT_OK, mt_sub_parse_rules(source, &fresh, &n));
+        ASSERT_EQ(MT_OK, mt_sub_prepare_refresh(sub, fresh, n, &changed));
+        ASSERT(changed);
+        ASSERT(mt_id_equal(fresh[0]->id, sub->rules[0]->id));
+        ASSERT_FALSE(mt_id_is_zero(fresh[1]->id));
+        ASSERT_FALSE(mt_id_equal(fresh[0]->id, fresh[1]->id));
+        ASSERT_FALSE(fresh[0]->enable); ASSERT_STR_EQ(MT_RULE_DOMAIN, fresh[0]->type);
+        mt_sub_rules_free(fresh, n);
+    }
+    mt_subscription_free(sub);
     PASS();
 }
 
@@ -251,6 +286,7 @@ int main(int argc, char **argv) {
     RUN_TEST(authoritative_empty_and_partial_overrides_reset_effective_cache);
     RUN_TEST(legacy_duplicate_patterns_follow_the_first_cached_occurrence);
     RUN_TEST(fresh_source_preserves_ids_without_resurrecting_removed_overrides);
+    RUN_TEST(refresh_agrees_with_multiset_comparison_and_repairs_legacy_ids);
     RUN_TEST(indexed_large_overrides_update_copy_and_apply);
     RUN_TEST(duplicate_override_patterns_are_rejected);
     GREATEST_MAIN_END();

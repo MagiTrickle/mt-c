@@ -984,11 +984,9 @@ static mt_err_t apply_subscription_rules(mt_app_t *app, mt_id_t id,
     *out_changed = false;
     mt_subscription_t *sub = find_subscription_mut(app, id);
     if (!sub) { mt_sub_rules_free(refreshed, n_refreshed); return MT_ERR_NOENT; }
-    mt_err_t rerr = mt_subscription_migrate_overrides(sub);
-    if (rerr == MT_OK) rerr = mt_sub_reconcile_rule_ids(refreshed, n_refreshed, sub->rules, sub->n_rules);
-    if (rerr == MT_OK) rerr = mt_subscription_apply_overrides(sub, refreshed, n_refreshed);
+    bool rules_changed;
+    mt_err_t rerr = mt_sub_prepare_refresh(sub, refreshed, n_refreshed, &rules_changed);
     if (rerr != MT_OK) { mt_sub_rules_free(refreshed, n_refreshed); return rerr; }
-    bool rules_changed = !mt_sub_same_rules(sub->rules, sub->n_rules, refreshed, n_refreshed);
 
     bool url_changed = strcmp(sub->url ? sub->url : "", fetch_url) != 0;
     char *new_url = NULL;
@@ -1133,17 +1131,16 @@ static mt_err_t mt_app_sync_due_subscriptions_unlocked(mt_app_t *app, int64_t no
 
         mt_sub_rule_t **refreshed = NULL;
         size_t n_refreshed = 0;
-        mt_err_t rerr = mt_subscription_migrate_overrides(sub);
-        if (rerr == MT_OK) rerr = mt_sub_parse_rules(body, &refreshed, &n_refreshed);
+        mt_err_t rerr = mt_sub_parse_rules(body, &refreshed, &n_refreshed);
         free(body);
-        if (rerr == MT_OK) rerr = mt_sub_reconcile_rule_ids(refreshed, n_refreshed, sub->rules, sub->n_rules);
-        if (rerr == MT_OK) rerr = mt_subscription_apply_overrides(sub, refreshed, n_refreshed);
+        if (rerr == MT_OK) {
+            rerr = mt_sub_prepare_refresh(sub, refreshed, n_refreshed, &plans[n_plans].changed);
+        }
         if (rerr != MT_OK) { mt_sub_rules_free(refreshed, n_refreshed); continue; }
 
         plans[n_plans].id = due_ids[i];
         plans[n_plans].refreshed = refreshed;
         plans[n_plans].n_refreshed = n_refreshed;
-        plans[n_plans].changed = !mt_sub_same_rules(sub->rules, sub->n_rules, refreshed, n_refreshed);
         n_plans++;
     }
     free(due_ids);

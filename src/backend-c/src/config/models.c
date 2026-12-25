@@ -174,11 +174,13 @@ mt_err_t mt_subscription_add_rule(mt_subscription_t *s, mt_sub_rule_t *r)
 
 static mt_err_t build_override_index(const mt_subscription_t *s, mt_lookup_t *index)
 {
+    mt_err_t err = mt_lookup_reserve(index, s->n_overrides);
+    if (err != MT_OK) { return err; }
     for (size_t i = 0; i < s->n_overrides; i++) {
         const mt_sub_override_t *entry = s->overrides[i];
         if (!entry || !entry->rule || !*entry->rule) { return MT_ERR_INVAL; }
         bool inserted = false;
-        mt_err_t err = mt_lookup_put(index, entry->rule, strlen(entry->rule), i, &inserted);
+        err = mt_lookup_put(index, entry->rule, strlen(entry->rule), i, &inserted);
         if (err != MT_OK) { return err; }
         if (!inserted) { return MT_ERR_EXIST; }
     }
@@ -293,6 +295,7 @@ mt_err_t mt_subscription_apply_overrides(const mt_subscription_t *sub,
                                         mt_sub_rule_t **rules, size_t count)
 {
     if (!sub || (count && !rules)) { return MT_ERR_INVAL; }
+    if (!sub->n_overrides) { return MT_OK; }
     mt_lookup_t temporary = {0};
     const mt_lookup_t *index = &sub->override_index;
     mt_err_t err = MT_OK;
