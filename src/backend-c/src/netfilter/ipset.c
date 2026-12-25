@@ -16,6 +16,7 @@
 #include "magitrickle/log.h"
 #include "magitrickle/lookup.h"
 #include "magitrickle/rand.h"
+#include "subnet.h"
 
 #define MT_IPSET_DEFAULT_TIMEOUT 300u /* matches Go's ipsetCreate: 300s */
 
@@ -232,11 +233,7 @@ static void refresh_key(uint8_t *key, const uint8_t *address, uint8_t iplen, uin
      * network addresses identically, without host-endian integer casts. */
     if (!cidr) { cidr = (uint8_t)(iplen * 8u); }
     memcpy(key, address, iplen);
-    for (uint8_t i = 0; i < iplen; i++) {
-        unsigned offset = (unsigned)i * 8u;
-        if (offset >= cidr) { key[i] = 0; }
-        else if (offset + 8u > cidr) { key[i] &= (uint8_t)(0xffu << (offset + 8u - cidr)); }
-    }
+    mask_subnet(key, iplen, cidr);
     key[iplen] = cidr;
 }
 
@@ -244,14 +241,10 @@ static mt_err_t refresh_put(refresh_family_t *f, const uint8_t *address, uint8_t
                              bool timed, uint32_t timeout, uint64_t now) {
     if (cidr > (unsigned)f->iplen * 8u) { return MT_ERR_INVAL; }
     uint8_t key[17]; refresh_key(key, address, f->iplen, cidr);
-    size_t pos;
-    if (!mt_lookup_get(&f->index, key, (size_t)f->iplen + 1, &pos)) {
-        if (f->n >= f->capacity) { return MT_ERR_STATE; }
-        pos = f->n;
-        mt_err_t err = mt_lookup_put(&f->index, key, (size_t)f->iplen + 1, pos, NULL);
-        if (err != MT_OK) { return err; }
-        f->n++;
-    }
+    size_t pos = f->n;
+    mt_err_t err = mt_lookup_get_or_put(&f->index, key, (size_t)f->iplen + 1, &pos, NULL);
+    if (err != MT_OK) { return err; }
+    if (pos == f->n) { f->n++; }
     if (!f->entries || pos >= f->n || pos >= f->capacity) { return MT_ERR_STATE; }
     refresh_entry_t *e = &f->entries[pos];
     memcpy(e->address, key, f->iplen); e->cidr = key[f->iplen];

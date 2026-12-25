@@ -13,6 +13,7 @@
 #include "magitrickle/lookup.h"
 #include "magitrickle/match.h"
 #include "magitrickle/profiles.h"
+#include "subnet.h"
 
 struct mt_ruleset {
     const mt_group_t *group;
@@ -42,141 +43,90 @@ typedef struct new6_list {
     mt_lookup_t index;
 } new6_list_t;
 
-/* improve_only==false: unconditional overwrite (subnet/subnet6 static rules,
- * always permanent -- matches Go's unconditional `newList[subnet] = nil`).
- * improve_only==true: only overwrite when the existing entry has a TTL and
- * the new TTL is strictly greater (matches the domain-rule loop's
- * `!exists || (oldTTL != nil && ttl > *oldTTL)` check in rule_set.go). */
-static mt_err_t new4_upsert(new4_list_t *l, mt_ipv4_subnet_t key, bool has_ttl, uint32_t ttl,
-                            bool improve_only) {
-    /* Explicit address+prefix bytes; never hash structure padding. */
-    unsigned char bytes[5];
-    memcpy(bytes, key.addr, 4); bytes[4] = key.cidr;
-    size_t i;
-    if (mt_lookup_get(&l->index, bytes, sizeof(bytes), &i)) {
-        if (!l->items || i >= l->n) { return MT_ERR_STATE; }
-        if (improve_only) {
-            bool should_overwrite = l->items[i].has_timeout && has_ttl && ttl > l->items[i].timeout;
-            if (!should_overwrite) { return MT_OK; }
+/* Keep implicit DNS hosts distinct from explicit /32 and /128 until
+ * replacement. Only address bytes and prefix belong to the key. */
+static mt_err_t subnet_slot(mt_lookup_t *index, const uint8_t *address, size_t width,
+                            uint8_t cidr, size_t *slot) {
+    uint8_t key[17];
+    memcpy(key, address, width);
+    key[width] = cidr;
+    return mt_lookup_get_or_put(index, key, width + 1, slot, NULL);
+}
+
+static void *grow_entries(void *items, size_t *cap, size_t size) {
+    if (*cap > SIZE_MAX / 2 / size) { return NULL; }
+    size_t next = *cap ? *cap * 2 : 16;
+    void *p = realloc(items, next * size);
+    if (p) { *cap = next; }
+    return p;
+}
+
+/* Static rules win. For DNS addresses keep the longest remaining TTL.
+ * On any error the caller discards both scratch lists before touching ipsets. */
+static mt_err_t new4_upsert(new4_list_t *l, mt_ipv4_subnet_t key, bool timed, uint32_t ttl) {
+    size_t i = l->n;
+    mt_err_t err = subnet_slot(&l->index, key.addr, sizeof(key.addr), key.cidr, &i);
+    if (err != MT_OK) { return err; }
+    if (i == l->n) {
+        if (i == l->cap) {
+            void *p = grow_entries(l->items, &l->cap, sizeof(*l->items));
+            if (!p) { return MT_ERR_NOMEM; }
+            l->items = p;
         }
-        l->items[i].has_timeout = has_ttl;
-        l->items[i].timeout = ttl;
+        l->n++;
+    } else if (timed && (!l->items[i].has_timeout || l->items[i].timeout >= ttl)) {
         return MT_OK;
     }
-    if (l->n == l->cap) {
-        if (l->cap > SIZE_MAX / 2 / sizeof(*l->items)) { return MT_ERR_NOMEM; }
-        size_t ncap = l->cap ? l->cap * 2 : 16;
-        mt_ipset_entry4_t *p = realloc(l->items, ncap * sizeof(*p));
-        if (!p) { return MT_ERR_NOMEM; }
-        l->items = p;
-        l->cap = ncap;
-    }
-    mt_err_t err = mt_lookup_put(&l->index, bytes, sizeof(bytes), l->n, NULL);
-    if (err != MT_OK) { return err; }
-    l->items[l->n].subnet = key;
-    l->items[l->n].has_timeout = has_ttl;
-    l->items[l->n].timeout = ttl;
-    l->n++;
+    l->items[i] = (mt_ipset_entry4_t){.subnet = key, .has_timeout = timed, .timeout = ttl};
     return MT_OK;
 }
 
-static mt_err_t new6_upsert(new6_list_t *l, mt_ipv6_subnet_t key, bool has_ttl, uint32_t ttl,
-                            bool improve_only) {
-    /* Explicit address+prefix bytes; never hash structure padding. */
-    unsigned char bytes[17];
-    memcpy(bytes, key.addr, 16); bytes[16] = key.cidr;
-    size_t i;
-    if (mt_lookup_get(&l->index, bytes, sizeof(bytes), &i)) {
-        if (!l->items || i >= l->n) { return MT_ERR_STATE; }
-        if (improve_only) {
-            bool should_overwrite = l->items[i].has_timeout && has_ttl && ttl > l->items[i].timeout;
-            if (!should_overwrite) { return MT_OK; }
+static mt_err_t new6_upsert(new6_list_t *l, mt_ipv6_subnet_t key, bool timed, uint32_t ttl) {
+    size_t i = l->n;
+    mt_err_t err = subnet_slot(&l->index, key.addr, sizeof(key.addr), key.cidr, &i);
+    if (err != MT_OK) { return err; }
+    if (i == l->n) {
+        if (i == l->cap) {
+            void *p = grow_entries(l->items, &l->cap, sizeof(*l->items));
+            if (!p) { return MT_ERR_NOMEM; }
+            l->items = p;
         }
-        l->items[i].has_timeout = has_ttl;
-        l->items[i].timeout = ttl;
+        l->n++;
+    } else if (timed && (!l->items[i].has_timeout || l->items[i].timeout >= ttl)) {
         return MT_OK;
     }
-    if (l->n == l->cap) {
-        if (l->cap > SIZE_MAX / 2 / sizeof(*l->items)) { return MT_ERR_NOMEM; }
-        size_t ncap = l->cap ? l->cap * 2 : 16;
-        mt_ipset_entry6_t *p = realloc(l->items, ncap * sizeof(*p));
-        if (!p) { return MT_ERR_NOMEM; }
-        l->items = p;
-        l->cap = ncap;
-    }
-    mt_err_t err = mt_lookup_put(&l->index, bytes, sizeof(bytes), l->n, NULL);
-    if (err != MT_OK) { return err; }
-    l->items[l->n].subnet = key;
-    l->items[l->n].has_timeout = has_ttl;
-    l->items[l->n].timeout = ttl;
-    l->n++;
+    l->items[i] = (mt_ipset_entry6_t){.subnet = key, .has_timeout = timed, .timeout = ttl};
     return MT_OK;
 }
 
-/* ---- subnet/subnet6 rule text parsing ("a.b.c.d[/n]") -------------------- */
-
-/* Parses either "ip/cidr" or a bare "ip" (implicit /32), matching Go's
- * net.ParseCIDR-then-net.ParseIP fallback in rule_set.go's sync(). Returns
- * false when the rule text isn't a valid IPv4 CIDR/address (Go: `continue`,
- * i.e. this rule contributes nothing). */
-static bool parse_ipv4_rule(const char *rule, mt_ipv4_subnet_t *out) {
+/* A bare address denotes a single host. Ignore malformed rules as before. */
+static bool parse_subnet(const char *rule, uint8_t *address, size_t width, uint8_t *cidr) {
     char buf[256];
-    if (snprintf(buf, sizeof(buf), "%s", rule) >= (int)sizeof(buf)) { return false; }
-
-    char *slash = strchr(buf, '/');
-    long ones = 32;
-    if (slash != NULL) {
-        *slash = '\0';
-        char *end = NULL;
-        ones = strtol(slash + 1, &end, 10);
-        if (end == slash + 1 || *end != '\0' || ones < 0 || ones > 32) { return false; }
+    size_t len = strnlen(rule, sizeof(buf));
+    if (len == sizeof(buf)) { return false; }
+    const char *slash = memchr(rule, '/', len);
+    long bits = (long)width * 8;
+    if (slash) {
+        char *end;
+        bits = strtol(slash + 1, &end, 10);
+        if (end == slash + 1 || *end || bits < 0 || bits > (long)width * 8) { return false; }
+        size_t n = (size_t)(slash - rule);
+        memcpy(buf, rule, n);
+        buf[n] = '\0';
+        rule = buf;
     }
-
-    struct in_addr a;
-    if (inet_pton(AF_INET, buf, &a) != 1) { return false; }
-
-    uint32_t ipval = ntohl(a.s_addr);
-    uint32_t mask = (ones == 0) ? 0u : (uint32_t)(0xFFFFFFFFu << (32 - ones));
-    uint32_t masked = ipval & mask;
-
-    out->addr[0] = (uint8_t)(masked >> 24);
-    out->addr[1] = (uint8_t)(masked >> 16);
-    out->addr[2] = (uint8_t)(masked >> 8);
-    out->addr[3] = (uint8_t)masked;
-    out->cidr = (uint8_t)ones;
+    if (inet_pton(width == 4 ? AF_INET : AF_INET6, rule, address) != 1) { return false; }
+    *cidr = (uint8_t)bits;
+    mask_subnet(address, width, *cidr);
     return true;
+}
+
+static bool parse_ipv4_rule(const char *rule, mt_ipv4_subnet_t *out) {
+    return parse_subnet(rule, out->addr, sizeof(out->addr), &out->cidr);
 }
 
 static bool parse_ipv6_rule(const char *rule, mt_ipv6_subnet_t *out) {
-    char buf[256];
-    if (snprintf(buf, sizeof(buf), "%s", rule) >= (int)sizeof(buf)) { return false; }
-
-    char *slash = strchr(buf, '/');
-    long ones = 128;
-    if (slash != NULL) {
-        *slash = '\0';
-        char *end = NULL;
-        ones = strtol(slash + 1, &end, 10);
-        if (end == slash + 1 || *end != '\0' || ones < 0 || ones > 128) { return false; }
-    }
-
-    struct in6_addr a;
-    if (inet_pton(AF_INET6, buf, &a) != 1) { return false; }
-
-    uint8_t full_bytes = (uint8_t)(ones / 8);
-    uint8_t rem_bits = (uint8_t)(ones % 8);
-    for (int i = 0; i < 16; i++) {
-        if (i < full_bytes) {
-            out->addr[i] = a.s6_addr[i];
-        } else if (i == full_bytes && rem_bits > 0) {
-            uint8_t mask = (uint8_t)(0xFFu << (8 - rem_bits));
-            out->addr[i] = (uint8_t)(a.s6_addr[i] & mask);
-        } else {
-            out->addr[i] = 0;
-        }
-    }
-    out->cidr = (uint8_t)ones;
-    return true;
+    return parse_subnet(rule, out->addr, sizeof(out->addr), &out->cidr);
 }
 
 /* ---- construction / lifecycle -------------------------------------------- */
@@ -364,11 +314,11 @@ static mt_err_t sync_collect_addresses(mt_cache_t *cache, const char *name, int6
         if (addr->addr_len == 4) {
             mt_ipv4_subnet_t subnet = {.cidr = 0};
             memcpy(subnet.addr, addr->addr, 4);
-            err = new4_upsert(new4, subnet, true, ttl, true);
+            err = new4_upsert(new4, subnet, true, ttl);
         } else if (addr->addr_len == 16) {
             mt_ipv6_subnet_t subnet = {.cidr = 0};
             memcpy(subnet.addr, addr->addr, 16);
-            err = new6_upsert(new6, subnet, true, ttl, true);
+            err = new6_upsert(new6, subnet, true, ttl);
         }
         if (err != MT_OK) { break; }
     }
@@ -428,14 +378,13 @@ static void sync_build_new_lists(mt_ruleset_t *rs, mt_cache_t *cache, int64_t no
             mt_ipv4_subnet_t subnet;
             if (!parse_ipv4_rule(rule->rule, &subnet)) { continue; }
             if (subnet.cidr == 0) {
-                /* TODO: matches Go's dirty hack for a full 0.0.0.0/0 rule,
-                 * splitting into two /1 halves; see decisions.md. */
+                /* CIDR zero denotes a host in ipset. Cover /0 with two /1s. */
                 mt_ipv4_subnet_t a = {.addr = {0x00, 0, 0, 0}, .cidr = 1};
                 mt_ipv4_subnet_t b = {.addr = {0x80, 0, 0, 0}, .cidr = 1};
-                *err = new4_upsert(new4, a, false, 0, false);
-                if (*err == MT_OK) { *err = new4_upsert(new4, b, false, 0, false); }
+                *err = new4_upsert(new4, a, false, 0);
+                if (*err == MT_OK) { *err = new4_upsert(new4, b, false, 0); }
             } else {
-                *err = new4_upsert(new4, subnet, false, 0, false);
+                *err = new4_upsert(new4, subnet, false, 0);
             }
             continue;
         }
@@ -449,10 +398,10 @@ static void sync_build_new_lists(mt_ruleset_t *rs, mt_cache_t *cache, int64_t no
                 mt_ipv6_subnet_t b = {0};
                 b.addr[0] = 0x80;
                 b.cidr = 1;
-                *err = new6_upsert(new6, a, false, 0, false);
-                if (*err == MT_OK) { *err = new6_upsert(new6, b, false, 0, false); }
+                *err = new6_upsert(new6, a, false, 0);
+                if (*err == MT_OK) { *err = new6_upsert(new6, b, false, 0); }
             } else {
-                *err = new6_upsert(new6, subnet, false, 0, false);
+                *err = new6_upsert(new6, subnet, false, 0);
             }
             continue;
         }
