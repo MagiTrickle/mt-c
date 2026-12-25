@@ -10,8 +10,9 @@ BACKEND = [
     b'magitrickle-ndm-lost', b'NDM interface snapshot unavailable',
 ]
 FRONTEND = [
-    b'/keenetic/policy', b'Use policy based filter', b'keenetic-policy-enabled',
-    'Политика Keenetic'.encode(),
+    # Match the policy API and form controls, not translated labels.
+    b'/keenetic/policy', b'keenetic-policy-enabled',
+    b'keenetic-policy-mode', b'keenetic-policy-select',
 ]
 
 

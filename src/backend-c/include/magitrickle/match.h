@@ -51,6 +51,11 @@ void mt_matcher_free(mt_matcher_t *m);
 /* Adds an enabled rule to the index. Skips disabled rules at the caller. */
 mt_err_t mt_matcher_add(mt_matcher_t *m, const char *type, const char *rule);
 
+/* The DNS journal links to the rule found by the same lookup as forwarding.
+ * The returned ID is borrowed until the next insertion or destruction. */
+mt_err_t mt_matcher_add_rule(mt_matcher_t *m, const char *type, const char *rule, mt_id_t id);
+const mt_id_t *mt_matcher_find_rule(mt_matcher_t *m, const char *domain);
+
 /* True when any indexed rule matches the domain. */
 bool mt_matcher_match(mt_matcher_t *m, const char *domain);
 

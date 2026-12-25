@@ -66,28 +66,27 @@ are documented in `dns-byte-budget.md`. The earlier review measurements remain i
 
 ## Related questions in one display row
 
-The default timeline combines A (IPv4), AAAA (IPv6) and HTTPS (type 65,
-**HTTPS parameters**) from the same client, case-insensitive domain and transport
-within one second of the first question. The window does not slide. Repeated
-questions of the same type begin another group, so retries are not swallowed.
-Other types and different clients/transports remain separate.
+The timeline combines A (IPv4), AAAA (IPv6) and HTTPS questions received
+within one second of the first question when the client, case-insensitive
+domain, transport, matching rule set and matched rule agree. A repeated type
+starts a new row. Each question remains a separate record in RAM.
 
-Rows appear immediately and expand as sibling questions arrive. Expanding a row
-shows every raw type and millisecond timestamp. The timeline combines
-related types automatically, without a separate Combine queries button.
-This is presentation only: raw events remain separate in RAM and the stored
-request count is not the number of display groups. Global domain grouping,
-search, device filters, pagination and router-provided device names are retained.
+Expand the row to see its DNS types, individual millisecond timestamps and
+transport. Related questions appear in the same detail view as they arrive.
+Types use the same colors as in the application log. The Group column shows
+the matching group or subscription. Select its name to open the corresponding
+routing tab and highlight the rule. For unmatched questions, the plus button
+opens the rule editor. After adding a rule, the journal links matching
+unassigned rows to the new rule in the group draft. Save changes on the
+Groups tab to apply them. A match reported by the server takes precedence.
 
-The clickable **Time** header uses the same sort indicators as Groups → Pattern,
-but has only two states: **newest first** (default) and **oldest first**. In
-aggregate domain mode, **Last request** controls the same direction using the
-latest timestamp for each domain, rather than request count. Sorting is applied
-to the complete filtered display before pagination. Switching it returns to the
-first page; filters, related-query membership and the live subscription are
-preserved. Equal timestamps keep stable order, and new SSE records and
-reconnected snapshots obey the selected direction. This is local view state;
-no router configuration or retained/streamed order is changed.
+The pinned date above the time column follows the first visible question.
+Select it to switch between newest first (default) and oldest first. In
+domain view the timestamp is the last request for each domain. Sorting
+applies to the full filtered history and returns to the top without changing
+the filters, related questions or live subscription. Equal timestamps keep
+stable order. New records and reconnected snapshots follow the selected
+direction. These settings affect only the local view.
 
 ## Authenticated API and SSE
 
@@ -109,6 +108,14 @@ most 32 rows in `snapshot_chunk`, and `snapshot_end`. New queries are pushed
 immediately. Enable/disable changes are broadcast with `capture`; clearing uses
 `clear`. Live rows carry `retained_from` so the WebUI drops byte-budget evictions
 independently of the byte-derived admission bound, and `memory_used` updates the usage display.
+
+For a match, snapshot and live SSE rows include the eight-digit hexadecimal
+ID of the highest-priority enabled group or subscription in `match_id` and
+the ID of its matching rule in `match_rule_id`. The WebUI accepts older
+rows containing only `match_id` and displays the name without a link.
+A replay uses the current rules.
+The badge describes a name match only. A CNAME target, the resolved addresses
+and the actual packet route can give different results.
 
 Snapshots may exceed 2 MiB in total, but each event is bounded to 64 KiB. The
 browser stages chunks and atomically replaces history after complete validation.

@@ -6,6 +6,7 @@
 typedef enum { DNS_SNAPSHOT_BEGIN, DNS_SNAPSHOT_ROWS, DNS_SNAPSHOT_END, DNS_LIVE } dns_phase_t;
 typedef struct dns_stream {
     mt_dns_query_log_t *log;
+    const mt_dns_pipeline_t *pipeline;
     mt_dns_clients_t *clients, *available_clients;
     uint64_t clients_revision;
     size_t clients_count, clients_sent;
@@ -105,6 +106,23 @@ static char *dns_snapshot_retry(dns_stream_t *s, size_t *len) {
     if (++s->snapshot_restarts > DNS_SNAPSHOT_MAX_RESTARTS) { *len = SIZE_MAX; return NULL; }
     return dns_snapshot_begin(s, len);
 }
+/* Replays and live questions use the same active snapshot. Keep configuration
+ * metadata out of the history budget and off the DNS capture path. */
+static cJSON *dns_stream_row(const dns_stream_t *s, const mt_dns_query_entry_t *entry) {
+    cJSON *row = dns_query_json(entry, NULL);
+    mt_id_t id, rule_id;
+    if (row && mt_dns_pipeline_match_name(s->pipeline, entry->domain, &id, &rule_id)) {
+        char text[MT_ID_STR_LEN], rule[MT_ID_STR_LEN];
+        mt_id_format(id, text);
+        mt_id_format(rule_id, rule);
+        if (!cJSON_AddStringToObject(row, "match_id", text) ||
+            !cJSON_AddStringToObject(row, "match_rule_id", rule)) {
+            cJSON_Delete(row);
+            return NULL;
+        }
+    }
+    return row;
+}
 static char *dns_stream_next(void *ud, size_t *len) {
     dns_stream_t *s = ud;
     uint64_t sequence = mt_dns_query_log_sequence(s->log);
@@ -165,7 +183,7 @@ static char *dns_stream_next(void *ud, size_t *len) {
             if (!mt_dns_query_log_get_id(s->log, first + i, &entry)) {
                 cJSON_Delete(data); return dns_snapshot_retry(s, len);
             }
-            cJSON *row = dns_query_json(&entry, NULL);
+            cJSON *row = dns_stream_row(s, &entry);
             if (!row || !cJSON_AddItemToArray(rows, row)) {
                 cJSON_Delete(row); cJSON_Delete(data); *len = SIZE_MAX; return NULL;
             }
@@ -188,7 +206,7 @@ static char *dns_stream_next(void *ud, size_t *len) {
     mt_dns_query_entry_t entry;
     if (!mt_dns_query_log_get_id(s->log, s->cursor + 1, &entry)) { *len = SIZE_MAX; return NULL; }
     s->cursor = entry.id;
-    cJSON *row = dns_query_json(&entry, NULL);
+    cJSON *row = dns_stream_row(s, &entry);
     /* Byte pressure can evict before the slot limit: viewers discard the
      * same oldest IDs, rather than keeping rows already gone on the router. */
     if (!row || !cJSON_AddNumberToObject(row, "retained_from", (double)(sequence - count + 1)) ||
@@ -209,6 +227,7 @@ static void handle_dns_stream(mt_http_req_t *req, mt_http_res_t *res, void *ud) 
     dns_stream_t *s = calloc(1, sizeof(*s));
     if (!s) { mt_http_res_write_error(res, 503, "out of memory"); return; }
     s->log = ctx->query_log; s->available_clients = ctx->dns_clients;
+    s->pipeline = ctx->dns_pipeline;
     s->subscription = mt_dns_query_log_subscribe(s->log, dns_stream_notify, s);
     if (!s->subscription) { free(s); mt_http_res_write_error(res, 503, "DNS stream subscriber limit reached"); return; }
     s->http = mt_http_stream_open(req, res, dns_stream_next, dns_stream_closed, s);

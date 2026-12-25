@@ -4444,6 +4444,25 @@ Performance claims belong to the accompanying benchmark scripts/raw results,
 not to CI success or a router estimate inferred from a host run.
 
 
+### Journal name matches (2026-12-24)
+
+The optional `match_id` on DNS stream rows uses the active DNS matcher and
+the routing priority and ID order when sending the question. The journal
+retains no rule metadata and captures no extra data while recording. This
+read-only lookup leaves DNS forwarding, answer processing, alias tracking,
+ipset updates and the finite queries endpoint unchanged. A reconnect can
+therefore show a new match after a rule edit. The stream test covers replay,
+live delivery, priority ties, disabled rules and snapshot replacement.
+
+The stream also includes `match_rule_id` for navigation to the winning rule
+in the editor. The active matcher stores rule IDs alongside indexed patterns.
+It reports the first hit along the existing lookup path, checking exact domains
+first, then the first terminal suffix reached in the namespace trie, then
+scanned wildcard and regex rules in insertion order. Repeated exact and
+namespace patterns retain their first enabled ID. Group priority and routing
+decisions stay unchanged. The extra field is optional for older streams and
+does not add bytes to the captured history.
+
 ## D-84 — System device inventories for DNS client labels (2026-10-22)
 
 PR #25 uses the router's existing inventory and event facilities. This supersedes
