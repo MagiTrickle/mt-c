@@ -39,6 +39,9 @@ typedef struct test_timer {
     void *ud;
 } test_timer_t;
 static struct {
+#ifdef MT_ENTWARE_KN
+    mt_config_t cfg;
+#endif
     test_timer_t timers[4];
     uint64_t now;
     int serial, fd, recv_error;
@@ -212,10 +215,9 @@ TEST wireless_extension_events_are_not_link_changes(void)
 {
     ASSERT(setup());
 #ifdef MT_ENTWARE_KN
-    mt_config_t cfg = {0};
-    cfg.app.keenetic_policy.enabled = true;
-    d.cfg = &cfg;
-    d.app = (mt_app_t *)&cfg; /* Observed only by the wrapped commit. */
+    fx.cfg.app.keenetic_policy.enabled = true;
+    d.cfg = &fx.cfg;
+    d.app = (mt_app_t *)&fx.cfg; /* Observed only by the wrapped commit. */
 #endif
     /* Wi-Fi drivers multicast these continuously (e.g. band steering). */
     for (unsigned i = 0; i < 100; i++) {
@@ -388,13 +390,12 @@ TEST ndm_pending_overflow_falls_back_to_all_profiles_not_all_direct_routes(void)
 TEST policy_local_addresses_refresh_only_on_topology_events(void)
 {
     ASSERT(setup());
-    mt_config_t cfg = {0};
-    d.cfg = &cfg;
+    d.cfg = &fx.cfg;
     /* Only the wrapped commit boundary observes this sentinel. */
-    d.app = (mt_app_t *)&cfg;
+    d.app = (mt_app_t *)&fx.cfg;
     on_addr_change("br0", &d);
     ASSERT_EQ(0u, fx.policy_refreshes);
-    cfg.app.keenetic_policy.enabled = true;
+    fx.cfg.app.keenetic_policy.enabled = true;
     on_addr_change("br0", &d);
     on_link_change("tun0", false, &d);
     on_netlink_resync(&d);
