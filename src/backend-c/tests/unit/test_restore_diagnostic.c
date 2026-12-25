@@ -87,6 +87,101 @@ TEST context_follows_current_table(void)
     PASS();
 }
 
+TEST only_explicit_missing_conntrack_diagnostics_allow_fallback(void)
+{
+    const char *missing[] = {
+        "iptables-restore v1.4.21: Couldn't load match `conntrack':No such file or directory\n",
+        "ip6tables-restore: Couldn't load match 'conntrack': Operation not supported\n",
+        "iptables-restore: Couldn't load match \"conntrack\": not found\n",
+        "iptables-restore: Couldn't find match `conntrack'\n",
+        "iptables-restore: Couldn't find match 'conntrack'\n",
+        "iptables-restore: unknown option \"--ctorigdstport\"\n",
+        "ip6tables-restore: unrecognized option '--ctdir'\n",
+    };
+    for (size_t i = 0; i < sizeof(missing) / sizeof(missing[0]); i++) {
+        ASSERT(mt_ipt_restore_lacks_conntrack(NULL, 0, (const uint8_t *)missing[i], strlen(missing[i])));
+    }
+    const char *unrelated[] = {
+        "iptables-restore: line 7 failed\n",
+        "iptables-restore: No chain/target/match by that name\n",
+        "iptables-restore: Couldn't load match `set':No such file or directory\n",
+        "iptables-restore: Couldn't load target `NFQUEUE':No such file or directory\n",
+        "iptables-restore: Couldn't load match `conntrack':Permission denied\n",
+        "iptables-restore: Couldn't load match `conntrack':Device or resource busy\n",
+        "iptables-restore: conntrack: Bad ctstate `REPLYY'\n",
+        "iptables-restore: --ctorigdstport requires an argument\n",
+        "iptables-restore: unknown option '--other'\n",
+        "iptables-restore: unknown option '--ctorigdstport-typo'\n",
+        "iptables-restore: unknown option '--ctdirection'\n",
+        "--ctorigdstport 53\niptables-restore: unknown option '--other'\n",
+        "Warning: Extension conntrack revision 3 not supported, missing kernel module?\n"
+        "iptables-restore: line 7 failed\n",
+    };
+    for (size_t i = 0; i < sizeof(unrelated) / sizeof(unrelated[0]); i++) {
+        ASSERT_FALSE(mt_ipt_restore_lacks_conntrack(NULL, 0, (const uint8_t *)unrelated[i], strlen(unrelated[i])));
+    }
+    PASS();
+}
+
+TEST optional_match_diagnostics_are_bounded_and_need_no_nul(void)
+{
+    const uint8_t missing[] = "unknown option '--ctorigdstport'";
+    ASSERT(mt_ipt_restore_lacks_conntrack(NULL, 0, missing, sizeof(missing) - 1));
+    ASSERT_FALSE(mt_ipt_restore_lacks_conntrack(NULL, 0, NULL, 0));
+    ASSERT_FALSE(mt_ipt_restore_lacks_conntrack(NULL, 0, missing, 0));
+    char oversized[5000]; memset(oversized, ' ', sizeof(oversized));
+    memcpy(oversized, missing, sizeof(missing) - 1);
+    ASSERT_FALSE(mt_ipt_restore_lacks_conntrack(NULL, 0, (const uint8_t *)oversized, sizeof(oversized)));
+    memset(oversized, '\n', sizeof(oversized));
+    memcpy(oversized + 4080, missing, sizeof(missing) - 1);
+    ASSERT_FALSE(mt_ipt_restore_lacks_conntrack(NULL, 0, (const uint8_t *)oversized, sizeof(oversized)));
+    PASS();
+}
+
+TEST missing_kernel_match_requires_exact_optional_rule_failure(void)
+{
+    const char *input = "*mangle\n:MT_DNSQ - [0:0]\n"
+                        "-A MT_DNSQ -p udp --sport 53 -j NFQUEUE --queue-num 3553 --queue-bypass\n"
+                        "-A MT_DNSQ -p udp -m conntrack --ctdir REPLY --ctorigdstport 53 -j NFQUEUE --queue-num 3553 --queue-bypass\n"
+                        "-A MT_DNSQ -p tcp -m conntrack --ctdir REPLY --ctorigdstport 53 -j NFQUEUE --queue-num 3553 --queue-bypass\n"
+                        "COMMIT\n";
+    const char *errors[] = {
+        "Warning: Extension conntrack revision 0 not supported, missing kernel module?\n"
+        "iptables-restore: line 4 failed\n",
+        "Warning: Extension conntrack revision 0 not supported, missing kernel module?\n"
+        "iptables-nft-restore: line 5: RULE_APPEND failed (No such file or directory): rule in chain MT_DNSQ\n",
+    };
+    for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); i++) {
+        ASSERT(mt_ipt_restore_lacks_conntrack((const uint8_t *)input, strlen(input),
+                                            (const uint8_t *)errors[i], strlen(errors[i])));
+    }
+    const char *unattributed[] = {
+        "iptables-restore: line 4 failed\n",
+        "Warning: Extension conntrack revision 0 not supported, missing kernel module?\n",
+        "Warning: Extension conntrack revision 0 not supported, missing kernel module?\n"
+        "iptables-restore: line 3 failed\n",
+        "Warning: Extension conntrack revision 0 not supported, missing kernel module?\n"
+        "iptables-restore: line 6 failed\n",
+        "Warning: Extension conntrack revision 3 not supported, missing kernel module?\n"
+        "iptables-restore: line 4 failed\n",
+        "Warning: Extension conntrack revision 0 not supported, missing kernel module?\n"
+        "iptables-restore: line 4: RULE_APPEND failed (Permission denied)\n",
+        "Warning: Extension conntrack revision 0 not supported, missing kernel module?\n"
+        "iptables-restore: line 4: RULE_APPEND failed (Operation not permitted)\n",
+        "Warning: Extension conntrack revision 0 not supported, missing kernel module?\n"
+        "iptables-restore: line 4 failed: holding the xtables lock\n",
+    };
+    for (size_t i = 0; i < sizeof(unattributed) / sizeof(unattributed[0]); i++) {
+        ASSERT_FALSE(mt_ipt_restore_lacks_conntrack((const uint8_t *)input, strlen(input),
+                                                  (const uint8_t *)unattributed[i], strlen(unattributed[i])));
+    }
+    const char *other_rule = "*mangle\n:MT_DNSQ - [0:0]\n-A MT_DNSQ -j RETURN\n"
+        "-A MT_OTHER -p udp -m conntrack --ctdir REPLY --ctorigdstport 53 -j NFQUEUE --queue-num 3553 --queue-bypass\nCOMMIT\n";
+    ASSERT_FALSE(mt_ipt_restore_lacks_conntrack((const uint8_t *)other_rule, strlen(other_rule),
+                                              (const uint8_t *)errors[0], strlen(errors[0])));
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 int main(int argc, char **argv)
 {
@@ -95,5 +190,8 @@ int main(int argc, char **argv)
     RUN_TEST(skips_invalid_or_unlocated_stderr);
     RUN_TEST(bounds_and_sanitizes_malformed_script_line);
     RUN_TEST(context_follows_current_table);
+    RUN_TEST(only_explicit_missing_conntrack_diagnostics_allow_fallback);
+    RUN_TEST(optional_match_diagnostics_are_bounded_and_need_no_nul);
+    RUN_TEST(missing_kernel_match_requires_exact_optional_rule_failure);
     GREATEST_MAIN_END();
 }

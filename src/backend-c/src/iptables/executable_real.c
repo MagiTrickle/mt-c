@@ -52,6 +52,7 @@ typedef struct exe_real {
     const char *save_cmd;
     const char *restore_cmd;
     mt_cancel_t *cancel; /* borrowed, nullable */
+    bool conntrack_unavailable;
 } exe_real_t;
 
 /* Messages iptables emits when the table changed under us: a chain we
@@ -373,6 +374,7 @@ static ssize_t restore_write_no_sigpipe(int fd, const uint8_t *data, size_t len)
 
 static mt_err_t real_restore(mt_ipt_executable_t *self, const uint8_t *data, size_t len) {
     exe_real_t *e = (exe_real_t *)self;
+    e->conntrack_unavailable = false;
     const char *argv[] = {e->restore_cmd, "--noflush", NULL};
 
     pid_t pid;
@@ -503,7 +505,12 @@ static mt_err_t real_restore(mt_ipt_executable_t *self, const uint8_t *data, siz
         err = MT_ERR_CANCELED;
     } else {
         mt_err_t wait_err = wait_child(pid, e->restore_cmd, &err_buf, data, len);
-        if (err == MT_OK) { err = wait_err; }
+        if (err == MT_OK) {
+            err = wait_err;
+            if (err != MT_OK) {
+                e->conntrack_unavailable = mt_ipt_restore_lacks_conntrack(data, len, err_buf.data, err_buf.len);
+            }
+        }
         /* A child can close stdin early yet exit successfully. Do not
          * report that incomplete netfilter transcript as committed. */
         if (err == MT_OK && written != len) {
@@ -521,6 +528,10 @@ static void real_set_cancel(mt_ipt_executable_t *self, mt_cancel_t *cancel) {
     ((exe_real_t *)self)->cancel = cancel;
 }
 
+static bool real_conntrack_unavailable(mt_ipt_executable_t *self) {
+    return ((exe_real_t *)self)->conntrack_unavailable;
+}
+
 static mt_ipt_proto_t real_proto(mt_ipt_executable_t *self) {
     return ((exe_real_t *)self)->proto;
 }
@@ -535,6 +546,7 @@ static const mt_ipt_executable_ops_t k_real_ops = {
     .proto = real_proto,
     .destroy = real_destroy,
     .set_cancel = real_set_cancel,
+    .conntrack_unavailable = real_conntrack_unavailable,
 };
 
 mt_ipt_executable_t *mt_ipt_executable_real_new(mt_ipt_proto_t proto) {

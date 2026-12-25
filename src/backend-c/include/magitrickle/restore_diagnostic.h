@@ -4,11 +4,18 @@
 #define MAGITRICKLE_RESTORE_DIAGNOSTIC_H
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 /* Logs the reported line and nearby context; returns without logging if
  * stderr lacks a valid 'line N' location. No allocations, all text bounded. */
 void mt_ipt_log_restore_context(const char *cmd, const uint8_t *input, size_t input_len,
                                 const uint8_t *stderr_data, size_t stderr_len);
+
+/* Recognizes explicit missing conntrack extension/options diagnostics, or a
+ * revision-0 warning with failure located on the optional DNS selector itself.
+ * Generic COMMIT failures cannot identify that rule. Bounded, no allocation. */
+bool mt_ipt_restore_lacks_conntrack(const uint8_t *input, size_t input_len,
+                                   const uint8_t *stderr_data, size_t stderr_len);
 
 #endif

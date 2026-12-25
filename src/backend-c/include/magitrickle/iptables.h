@@ -78,6 +78,10 @@ typedef struct mt_ipt_executable_ops {
      * child's pipes and kills the child when it is raised; backends with
      * nothing to interrupt (the test fake) leave this NULL. */
     void (*set_cancel)(mt_ipt_executable_t *self, mt_cancel_t *cancel);
+    /* Optional: the last restore failed because the conntrack match or
+     * its original-port/direction options were explicitly unavailable.
+     * Generic restore errors must return false. */
+    bool (*conntrack_unavailable)(mt_ipt_executable_t *self);
 } mt_ipt_executable_ops_t;
 
 struct mt_ipt_executable {
@@ -261,6 +265,10 @@ void mt_ipt_rules_snapshot_free(mt_ipt_rules_snapshot_t *snap);
  * else changed the table underneath us (see executable_real.c) -- both
  * mean "nothing durable happened, build it again", not "give up". */
 mt_err_t mt_ipt_commit(mt_ipt_t *ipt);
+/* True only for an explicitly unsupported conntrack selector in the last
+ * commit's restore error. Reset by every commit, including no-op/early failure.
+ * Allows an optional observer to retry without its conntrack-only rules. */
+bool mt_ipt_conntrack_unavailable(const mt_ipt_t *ipt);
 
 /* Full-graph rebuild only: first reset staged state and prepare ALL desired
  * chains/jumps. Remove obsolete owned-prefix chains and references using the

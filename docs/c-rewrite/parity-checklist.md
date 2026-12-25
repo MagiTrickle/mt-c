@@ -66,10 +66,20 @@ improvement, not a parity risk.
 
 ## 4. DNS proxy
 
+**Opt-in extension (2026-12-24):** `dnsProxy.interceptAll` adds external
+UDP/TCP port-53 interception on configured input interfaces. It defaults off;
+`interceptExclude` supplies canonical source IP/CIDR exclusions. These fields
+are preserved when dormant, survive YAML/JSON and legacy General-settings
+roundtrips, and follow the existing settings restart/rollback path. See the
+[contract](compatibility-contract.md#4-dns-proxy) and
+[operator notes](../dns-proxy-interception.md).
+
 **Documented opt-in extension (2026-12-03):** `dnsProxy.mode: nfqueue`
-uses the existing C DNS pipeline to observe unchanged UDP/53 responses.
-Default proxy behavior remains the historical contract. Different PTR/AAAA,
-TCP, interface scope, kernel requirements and failure guarantees are explicit
+uses the existing C DNS pipeline to observe unchanged DNS responses. The
+2026-12-23 extension adds UDP/TCP replies to redirected port-53 queries and
+bounded TCP stream observation. Default proxy behavior remains the historical
+contract. Different PTR/AAAA behavior, TCP observation limits, interface scope,
+kernel requirements and failure guarantees are explicit
 in [experimental-nfqueue.md](experimental-nfqueue.md), with transport, rules,
 settings and real-kernel CI coverage listed separately.
 
