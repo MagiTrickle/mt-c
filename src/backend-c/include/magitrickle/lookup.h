@@ -21,7 +21,7 @@ typedef struct mt_lookup_entry {
 typedef struct mt_lookup {
     mt_lookup_entry_t *entries;
     size_t len, cap;
-    struct mt_lookup_keys *keys;
+    struct mt_byte_block *keys;
 } mt_lookup_t;
 bool mt_lookup_get(const mt_lookup_t *map, const void *key, size_t len, size_t *value);
 /* Optional preallocation when an upper bound is known. */

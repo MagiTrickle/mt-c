@@ -362,6 +362,43 @@ static void mixed_rules_keep_their_semantics(void)
     CHECK(live_blocks == 0 && live_bytes == 0);
 }
 
+static void exact_growth_and_retry(void)
+{
+    size_t calls = 0;
+    for (size_t failure = 0; failure == 0 || failure <= calls; failure++) {
+        mt_matcher_t *m = compact_matcher_new();
+        CHECK(m != NULL);
+        allocation_calls = 0;
+        fail_at = failure;
+        for (unsigned i = 0; i < 513; i++) {
+            char name[64];
+            snprintf(name, sizeof(name), "host%u.example", i);
+            mt_id_t id = {{(uint8_t)i, (uint8_t)(i >> 8)}};
+            mt_err_t err = compact_matcher_add_rule(m, MT_RULE_DOMAIN, name, id);
+            if (err != MT_OK) {
+                CHECK(err == MT_ERR_NOMEM && fail_at != 0);
+                CHECK(!compact_matcher_match(m, name));
+                fail_at = 0;
+                CHECK(compact_matcher_add_rule(m, MT_RULE_DOMAIN, name, id) == MT_OK);
+            }
+            /* A duplicate, even at a growth threshold, needs no allocation. */
+            size_t before = allocation_calls;
+            CHECK(compact_matcher_add(m, MT_RULE_DOMAIN, name) == MT_OK);
+            CHECK(before == allocation_calls);
+        }
+        if (!failure) { calls = allocation_calls; }
+        CHECK(fail_at == 0);
+        for (unsigned i = 0; i < 513; i++) {
+            char name[64];
+            snprintf(name, sizeof(name), "host%u.example", i);
+            const mt_id_t *id = compact_matcher_find_rule(m, name);
+            CHECK(id && id->b[0] == (uint8_t)i && id->b[1] == i >> 8);
+        }
+        compact_matcher_free(m);
+        CHECK(live_blocks == 0 && live_bytes == 0);
+    }
+}
+
 static void scan_growth_and_retry(void)
 {
     /* Move every vector growth and fail each vector or wildcard allocation
@@ -427,8 +464,9 @@ int main(void)
     failure_sweep();
     checked_arithmetic();
     mixed_rules_keep_their_semantics();
+    exact_growth_and_retry();
     scan_growth_and_retry();
     compact_storage_bound();
-    printf("PASS: 10 compact matcher test groups, %zu checks\n", checks);
+    printf("PASS: 11 compact matcher test groups, %zu checks\n", checks);
     return 0;
 }

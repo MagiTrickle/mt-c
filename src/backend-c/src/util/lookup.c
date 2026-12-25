@@ -1,30 +1,7 @@
 #include "magitrickle/lookup.h"
+#include "magitrickle/byte_pool.h"
 #include <stdlib.h>
 #include <string.h>
-
-/* Long keys have the same lifetime. Pack them into stable blocks so a rehash
- * only moves slots and clearing an ID-only index never scans its capacity. */
-struct mt_lookup_keys {
-    struct mt_lookup_keys *next;
-    size_t remaining;
-    unsigned char data[];
-};
-
-static unsigned char *copy_key(mt_lookup_t *map, const void *key, size_t len) {
-    struct mt_lookup_keys *block = map->keys;
-    if (!block || block->remaining < len) {
-        size_t bytes = map->len < 32 ? 256 : 4096;
-        if (bytes < len) { bytes = len; }
-        if (bytes > SIZE_MAX - sizeof(*block)) { return NULL; }
-        block = malloc(sizeof(*block) + bytes);
-        if (!block) { return NULL; }
-        block->remaining = bytes;
-        block->next = map->keys;
-        map->keys = block;
-    }
-    block->remaining -= len;
-    return memcpy(block->data + block->remaining, key, len);
-}
 
 static uint32_t hash_bytes(const void *key, size_t len) {
     const unsigned char *p = key;
@@ -108,8 +85,9 @@ mt_err_t mt_lookup_get_or_put(mt_lookup_t *map, const void *key, size_t len, siz
     }
     mt_lookup_entry_t *entry = &map->entries[slot];
     if (len > sizeof(entry->small)) {
-        entry->key = copy_key(map, key, len);
+        entry->key = mt_byte_pool_alloc(&map->keys, len, map->len);
         if (!entry->key) { return MT_ERR_NOMEM; }
+        memcpy(entry->key, key, len);
     } else if (len) {
         memcpy(entry->small, key, len);
     }
@@ -122,11 +100,7 @@ mt_err_t mt_lookup_get_or_put(mt_lookup_t *map, const void *key, size_t len, siz
 }
 
 void mt_lookup_clear(mt_lookup_t *map) {
-    while (map->keys) {
-        struct mt_lookup_keys *block = map->keys;
-        map->keys = block->next;
-        free(block);
-    }
+    mt_byte_pool_clear(map->keys);
     free(map->entries);
     memset(map, 0, sizeof(*map));
 }
