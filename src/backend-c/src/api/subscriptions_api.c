@@ -8,56 +8,30 @@
 
 #include <cjson/cJSON.h>
 
-#include "magitrickle/id.h"
-#include "magitrickle/rules_json.h"
-#include "magitrickle/lookup.h"
+#include "magitrickle/id_pool.h"
 #include "magitrickle/log.h"
 #include "magitrickle/sub_fetch.h"
 #include "magitrickle/subparse.h"
 
-/* ---- small JSON request-parsing helpers (see groups.c for the same
- * pattern; duplicated rather than shared, matching how converters.go's
- * GroupFromReq/SubscriptionFromReq don't share helpers in Go either) --- */
-
-static mt_err_t parse_optional_id(const cJSON *obj, const char *key, mt_id_t *out, bool *out_present) {
-    *out_present = false;
-    cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
-    if (!item || cJSON_IsNull(item)) { return MT_OK; }
-    if (!cJSON_IsString(item) || mt_id_parse(item->valuestring, out) != MT_OK) { return MT_ERR_INVAL; }
-    *out_present = true;
-    return MT_OK;
-}
-
-static const char *get_string(const cJSON *obj, const char *key) {
-    cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
-    return cJSON_IsString(item) ? item->valuestring : "";
-}
-
-static void get_optional_bool(const cJSON *obj, const char *key, bool *out_val, bool *out_present) {
-    cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
-    *out_present = item && cJSON_IsBool(item);
-    if (*out_present) { *out_val = cJSON_IsTrue(item); }
-}
+#include "rule_request.h"
 
 /* ---- request body -> models (subscription_converters.go equivalents) ------- */
 
-static mt_sub_rule_t *sub_rule_from_req(const cJSON *req, const mt_lookup_t *baseline) {
-    mt_id_t id;
-    bool has_id;
-    bool found = false;
-    if (parse_optional_id(req, "id", &id, &has_id) == MT_OK && has_id) {
-        found = mt_lookup_get(baseline, id.b, sizeof(id.b), NULL);
-    }
+static mt_sub_rule_t *sub_rule_from_req(const cJSON *req, const mt_id_set_t *baseline) {
     mt_sub_rule_t *rule = mt_sub_rule_new();
     if (!rule) { return NULL; }
-    rule->id = found ? id : mt_id_random();
-    if (mt_strset(&rule->rule, get_string(req, "rule")) != MT_OK ||
-        mt_strset(&rule->type, get_string(req, "type")) != MT_OK) {
+    mt_id_t id;
+    bool has_id;
+    /* Assign new IDs together, after collecting all retained IDs. */
+    if (request_id(req, &id, &has_id) == MT_OK && has_id && mt_id_set_has(baseline, id)) {
+        rule->id = id;
+    }
+    if (mt_strset(&rule->rule, request_string(req, "rule")) != MT_OK ||
+        mt_strset(&rule->type, request_string(req, "type")) != MT_OK) {
         mt_sub_rule_free(rule);
         return NULL;
     }
-    cJSON *enable_j = cJSON_GetObjectItemCaseSensitive(req, "enable");
-    rule->enable = cJSON_IsBool(enable_j) && cJSON_IsTrue(enable_j);
+    rule->enable = request_enabled(req, false);
     return rule;
 }
 
@@ -94,7 +68,7 @@ static mt_err_t apply_rule_changes(const cJSON *changes, mt_subscription_t *sub,
         const cJSON *previous_type = cJSON_GetObjectItemCaseSensitive(change, "previousType");
         const cJSON *previous_enable = cJSON_GetObjectItemCaseSensitive(change, "previousEnable");
         const cJSON *pattern = cJSON_GetObjectItemCaseSensitive(change, "rule");
-        if (parse_optional_id(change, "id", &id, &present) != MT_OK || !present ||
+        if (request_id(change, &id, &present) != MT_OK || !present ||
             !cJSON_IsString(type) || !cJSON_IsBool(enable) || !cJSON_IsString(previous_type) ||
             !cJSON_IsBool(previous_enable) || !cJSON_IsString(pattern) ||
             mt_lookup_get(&seen, id.b, 4, NULL)) {
@@ -125,7 +99,7 @@ static mt_err_t apply_rule_changes(const cJSON *changes, mt_subscription_t *sub,
  * source patterns without turning an unchanged downloaded list into overrides. */
 static mt_err_t record_full_rule_changes(mt_subscription_t *sub, const mt_subscription_t *existing) {
     mt_lookup_t baseline = {0};
-    mt_err_t err = MT_OK;
+    mt_err_t err = mt_lookup_reserve(&baseline, existing ? existing->n_rules : 0);
     for (size_t i = 0; existing && err == MT_OK && i < existing->n_rules; i++) {
         const char *pattern = existing->rules[i]->rule;
         if (pattern) { err = mt_lookup_put(&baseline, pattern, strlen(pattern), i, NULL); }
@@ -156,7 +130,7 @@ static mt_err_t subscription_from_req(mt_app_t *app, const cJSON *req, const mt_
                                       mt_subscription_t **out, const char **err_msg) {
     mt_id_t req_id;
     bool has_req_id;
-    if (parse_optional_id(req, "id", &req_id, &has_req_id) != MT_OK) {
+    if (request_id(req, &req_id, &has_req_id) != MT_OK) {
         *err_msg = "invalid subscription id";
         return MT_ERR_INVAL;
     }
@@ -193,23 +167,21 @@ static mt_err_t subscription_from_req(mt_app_t *app, const cJSON *req, const mt_
         sub->id = has_req_id ? req_id : mt_id_random();
     }
 
-    mt_err_t err = mt_strset(&sub->name, get_string(req, "name"));
-    if (err == MT_OK) { err = mt_strset(&sub->iface, get_string(req, "interface")); }
+    mt_err_t err = mt_strset(&sub->name, request_string(req, "name"));
+    if (err == MT_OK) { err = mt_strset(&sub->iface, request_string(req, "interface")); }
     const cJSON *profile = cJSON_GetObjectItemCaseSensitive(req, "profile");
     if (profile && !cJSON_IsNull(profile) && !cJSON_IsString(profile)) { err = MT_ERR_INVAL; }
-    if (err == MT_OK) { err = mt_strset(&sub->profile, get_string(req, "profile")); }
+    if (err == MT_OK) { err = mt_strset(&sub->profile, request_string(req, "profile")); }
     if (err == MT_OK) { err = mt_app_normalize_route(app, sub->profile, &sub->iface); }
     if (err != MT_OK) { *err_msg = "invalid or missing routing profile"; }
-    if (err == MT_OK) { err = mt_strset(&sub->url, get_string(req, "url")); }
+    if (err == MT_OK) { err = mt_strset(&sub->url, request_string(req, "url")); }
     if (err == MT_OK) { err = mt_strset(&sub->fetch_iface, fetch_iface); }
     if (err != MT_OK) {
         mt_subscription_free(sub);
         return err;
     }
 
-    bool enable_present, enable_val;
-    get_optional_bool(req, "enable", &enable_val, &enable_present);
-    sub->enable = enable_present ? enable_val : true;
+    sub->enable = request_enabled(req, true);
 
     cJSON *interval_j = cJSON_GetObjectItemCaseSensitive(req, "interval");
     if (cJSON_IsNumber(interval_j)) { sub->interval = (uint32_t)interval_j->valuedouble; }
@@ -228,9 +200,11 @@ static mt_err_t subscription_from_req(mt_app_t *app, const cJSON *req, const mt_
         if ((size_t)cJSON_GetArraySize(rules_j) > MT_SUB_MAX_RULES) {
             mt_subscription_free(sub); *err_msg = "too many subscription rules"; return MT_ERR_LIMIT;
         }
-        mt_lookup_t baseline_ids = {0};
+        mt_id_set_t baseline_ids = {0};
+        err = mt_id_set_reserve(&baseline_ids, n_baseline);
         for (size_t i = 0; i < n_baseline && err == MT_OK; i++) {
-            err = mt_lookup_put(&baseline_ids, baseline[i]->id.b, 4, i, NULL);
+            err = mt_id_set_add(&baseline_ids, baseline[i]->id);
+            if (err == MT_ERR_EXIST) { err = MT_OK; }
         }
         const cJSON *item;
         cJSON_ArrayForEach(item, rules_j) {
@@ -239,7 +213,7 @@ static mt_err_t subscription_from_req(mt_app_t *app, const cJSON *req, const mt_
             err = r ? mt_subscription_add_rule(sub, r) : MT_ERR_NOMEM;
             if (err != MT_OK) { mt_sub_rule_free(r); }
         }
-        mt_lookup_clear(&baseline_ids);
+        mt_id_set_clear(&baseline_ids);
         if (err != MT_OK) { mt_subscription_free(sub); return err; }
     } else if (existing) {
         for (size_t i = 0; i < existing->n_rules; i++) {
@@ -282,33 +256,26 @@ static mt_err_t subscription_from_req(mt_app_t *app, const cJSON *req, const mt_
     return MT_OK;
 }
 
-/* Silent ID-uniqueness fixup -- matches Go's ensureUniqueSubscriptionIDs/
- * ensureUniqueSubscriptionRuleIDs exactly: despite the `error` return
- * type in Go, neither function can actually fail; a zero or duplicate id
- * (checked against every earlier entry only, same as Go's incrementally-
- * built `dup` map) is silently replaced with a fresh random one. Not a
- * validation step. */
-static void ensure_unique_subscription_ids(mt_subscription_t **subs, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        bool exists = mt_id_is_zero(subs[i]->id);
-        for (size_t j = 0; !exists && j < i; j++) {
-            if (mt_id_equal(subs[j]->id, subs[i]->id)) { exists = true; }
-        }
-        while (exists) {
-            subs[i]->id = mt_id_random();
-            exists = false;
-            for (size_t j = 0; j < i; j++) {
-                if (mt_id_equal(subs[j]->id, subs[i]->id)) {
-                    exists = true;
-                    break;
-                }
-            }
+/* Keep the first copy of each requested ID. Reserve all survivors before
+ * assigning missing and duplicate IDs so a new draw cannot displace one. */
+static mt_err_t fix_subscription_ids(mt_subscription_t **subs, size_t n) {
+    mt_id_pool_t pool = {0};
+    mt_err_t err = mt_id_set_reserve(&pool.used, n);
+    for (size_t i = 0; i < n && err == MT_OK; i++) {
+        if (mt_id_is_zero(subs[i]->id)) { continue; }
+        err = mt_id_set_add(&pool.used, subs[i]->id);
+        if (err == MT_ERR_EXIST) {
+            subs[i]->id = (mt_id_t){0};
+            err = MT_OK;
         }
     }
-}
-
-static mt_err_t ensure_unique_subscription_rule_ids(mt_subscription_t *sub) {
-    return mt_sub_rules_fix_ids(sub->rules, sub->n_rules);
+    for (size_t i = 0; i < n && err == MT_OK; i++) {
+        mt_subscription_t *s = subs[i];
+        if (mt_id_is_zero(s->id)) { err = mt_id_pool_unique(&pool, NULL, &s->id); }
+        if (err == MT_OK) { err = mt_sub_rules_fix_ids(s->rules, s->n_rules); }
+    }
+    mt_id_set_clear(&pool.used);
+    return err;
 }
 
 static cJSON *status_ok_json(void) {
@@ -390,45 +357,40 @@ static void handle_put_subscriptions(mt_http_req_t *req, mt_http_res_t *res, voi
         mt_http_res_write_error(res, 500, "out of memory");
         return;
     }
-    for (int i = 0; i < n; i++) {
-        cJSON *sub_req = cJSON_GetArrayItem(subs_j, i);
-        const char *url = get_string(sub_req, "url");
-        if (url[0] == '\0') {
-            cJSON_Delete(json);
-            for (int j = 0; j < i; j++) { mt_subscription_free(new_subs[j]); }
-            free(new_subs);
-            mt_http_res_write_error(res, 400, "subscription url is required");
-            return;
+    mt_lookup_t index = {0};
+    const char *message = "invalid subscription";
+    mt_err_t err = MT_OK;
+    int i = 0;
+    for (const cJSON *item = subs_j->child; item && i < n; item = item->next) {
+        if (!*request_string(item, "url")) {
+            message = "subscription url is required";
+            err = MT_ERR_INVAL;
+            break;
         }
-        mt_id_t wanted_id;
-        bool has_id;
-        const mt_subscription_t *existing = NULL;
-        if (parse_optional_id(sub_req, "id", &wanted_id, &has_id) == MT_OK && has_id) {
-            existing = mt_app_find_subscription_by_id(ctx->app, wanted_id);
-        }
-        const char *err_msg = "invalid subscription";
-        mt_err_t err = subscription_from_req(ctx->app, sub_req, existing, &new_subs[i], &err_msg);
-        if (err != MT_OK) {
-            cJSON_Delete(json);
-            for (int j = 0; j < i; j++) { mt_subscription_free(new_subs[j]); }
-            free(new_subs);
-            mt_http_res_write_error(res, err == MT_ERR_STATE ? 409 : err == MT_ERR_LIMIT ? 413 : 400, err_msg);
-            return;
-        }
+        size_t pos;
+        err = request_position(ctx->app, true, &index, item, (size_t)i, &pos);
+        if (err != MT_OK) { break; }
+        err = subscription_from_req(ctx->app, item, mt_app_subscription_at(ctx->app, pos),
+                                    &new_subs[i], &message);
+        if (err != MT_OK) { break; }
+        i++;
     }
+    mt_lookup_clear(&index);
     cJSON_Delete(json);
-
-    ensure_unique_subscription_ids(new_subs, (size_t)n);
-    for (int i = 0; i < n; i++) {
-        mt_err_t id_err = ensure_unique_subscription_rule_ids(new_subs[i]);
-        if (id_err != MT_OK) {
-            for (int j = 0; j < n; j++) { mt_subscription_free(new_subs[j]); }
-            free(new_subs);
-            mt_http_res_write_error(res, 500, mt_err_str(id_err)); return;
-        }
+    if (err == MT_OK && i != n) { err = MT_ERR_INVAL; }
+    int status = err == MT_ERR_STATE ? 409 : err == MT_ERR_LIMIT ? 413 : 400;
+    if (err == MT_OK) {
+        err = fix_subscription_ids(new_subs, (size_t)n);
+        if (err != MT_OK) { status = 500; message = mt_err_str(err); }
+    }
+    if (err != MT_OK) {
+        for (int j = 0; j < i; j++) { mt_subscription_free(new_subs[j]); }
+        free(new_subs);
+        mt_http_res_write_error(res, status, message);
+        return;
     }
 
-    mt_err_t err = mt_app_replace_subscriptions(ctx->app, new_subs, (size_t)n); /* always takes ownership */
+    err = mt_app_replace_subscriptions(ctx->app, new_subs, (size_t)n); /* always takes ownership */
     if (err != MT_OK) {
         mt_http_res_write_error(res, err == MT_ERR_EXIST ? 409 : 500, mt_err_str(err));
         return;
@@ -517,7 +479,7 @@ static void handle_create_subscription(mt_http_req_t *req, mt_http_res_t *res, v
         mt_http_res_write_error(res, 400, "failed to parse request");
         return;
     }
-    const char *url = get_string(json, "url");
+    const char *url = request_string(json, "url");
     if (url[0] == '\0') {
         cJSON_Delete(json);
         mt_http_res_write_error(res, 400, "subscription url is required");
@@ -539,7 +501,7 @@ static void handle_create_subscription(mt_http_req_t *req, mt_http_res_t *res, v
         return;
     }
     if (fetch_rules) { begin_create(ctx, sub, req, res); return; }
-    err = ensure_unique_subscription_rule_ids(sub);
+    err = mt_sub_rules_fix_ids(sub->rules, sub->n_rules);
     if (err != MT_OK) { mt_subscription_free(sub); mt_http_res_write_error(res, 500, mt_err_str(err)); return; }
 
     err = mt_app_add_subscription(ctx->app, sub); /* always takes ownership */
@@ -664,7 +626,7 @@ static void handle_sync_subscription(mt_http_req_t *req, mt_http_res_t *res, voi
             mt_http_res_write_error(res, 400, "failed to parse request");
             return;
         }
-        const char *url = get_string(json, "url");
+        const char *url = request_string(json, "url");
         if (url[0] != '\0') { url_override = url; }
         const cJSON *iface = cJSON_GetObjectItemCaseSensitive(json, "fetchInterface");
         if (iface && !cJSON_IsNull(iface)) {

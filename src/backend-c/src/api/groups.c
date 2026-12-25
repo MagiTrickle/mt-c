@@ -7,53 +7,20 @@
 
 #include <cjson/cJSON.h>
 
-#include "magitrickle/id.h"
 #include "magitrickle/id_pool.h"
-#include "magitrickle/lookup.h"
-#include "magitrickle/rules_json.h"
 #include "magitrickle/log.h"
 
-/* ---- small JSON request-parsing helpers ------------------------------------ */
-
-/* Optional "id" string field. *out_present is false when the key is absent
- * or JSON null (mirrors a Go *intID.ID decoding to a nil pointer in both
- * cases). Returns MT_ERR_INVAL when the key is present with some other
- * type, or a string that isn't exactly 8 hex chars (mirrors Go's
- * intID.ID.UnmarshalText failing at JSON-decode time, before any handler
- * logic runs). */
-static mt_err_t parse_optional_id(const cJSON *obj, const char *key, mt_id_t *out, bool *out_present) {
-    *out_present = false;
-    cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
-    if (!item || cJSON_IsNull(item)) { return MT_OK; }
-    if (!cJSON_IsString(item) || mt_id_parse(item->valuestring, out) != MT_OK) { return MT_ERR_INVAL; }
-    *out_present = true;
-    return MT_OK;
-}
-
-static const char *get_string(const cJSON *obj, const char *key) {
-    cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
-    return cJSON_IsString(item) ? item->valuestring : "";
-}
-
-/* Optional bool field (Go *bool semantics: *out_present false when
- * absent/null). Used only for GroupReq.Enable -- RuleReq.Enable is a plain
- * (non-pointer) bool in Go, handled separately in fill_rule_fields. */
-static void get_optional_bool(const cJSON *obj, const char *key, bool *out_val, bool *out_present) {
-    cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
-    *out_present = item && cJSON_IsBool(item);
-    if (*out_present) { *out_val = cJSON_IsTrue(item); }
-}
+#include "rule_request.h"
 
 /* ---- request body -> models (converters.go equivalents) -------------------- */
 
 static mt_err_t fill_rule_fields(mt_rule_t *rule, const cJSON *req) {
-    if (mt_strset(&rule->name, get_string(req, "name")) != MT_OK) { return MT_ERR_NOMEM; }
-    if (mt_strset(&rule->type, get_string(req, "type")) != MT_OK) { return MT_ERR_NOMEM; }
-    if (mt_strset(&rule->rule, get_string(req, "rule")) != MT_OK) { return MT_ERR_NOMEM; }
+    if (mt_strset(&rule->name, request_string(req, "name")) != MT_OK) { return MT_ERR_NOMEM; }
+    if (mt_strset(&rule->type, request_string(req, "type")) != MT_OK) { return MT_ERR_NOMEM; }
+    if (mt_strset(&rule->rule, request_string(req, "rule")) != MT_OK) { return MT_ERR_NOMEM; }
     /* RuleReq.Enable is a plain bool in Go -- absent/wrong-type/null all
      * decode to its zero value, false. */
-    cJSON *enable_j = cJSON_GetObjectItemCaseSensitive(req, "enable");
-    rule->enable = cJSON_IsBool(enable_j) && cJSON_IsTrue(enable_j);
+    rule->enable = request_enabled(req, false);
     return MT_OK;
 }
 
@@ -64,7 +31,7 @@ static mt_err_t rule_from_index(const cJSON *req, const mt_id_set_t *baseline,
                                  mt_id_pool_t *pool, bool strict, mt_rule_t **out) {
     *out = NULL;
     mt_id_t id; bool has_id;
-    mt_err_t err = parse_optional_id(req, "id", &id, &has_id);
+    mt_err_t err = request_id(req, &id, &has_id);
     if (strict && err != MT_OK) { return err; }
     bool found = err == MT_OK && has_id && mt_id_set_has(baseline, id);
     if (strict && has_id && !found) { return MT_ERR_NOENT; }
@@ -144,7 +111,7 @@ static mt_err_t apply_group_rule_changes(const cJSON *changes, mt_group_t *group
     if (count == 1) {
         const cJSON *only = changes->child;
         mt_id_t id; bool present;
-        if (parse_optional_id(only, "id", &id, &present) != MT_OK || !present) { return MT_ERR_STATE; }
+        if (request_id(only, &id, &present) != MT_OK || !present) { return MT_ERR_STATE; }
         size_t i = rule_index(group, id);
         if (i == group->n_rules) { return MT_ERR_STATE; }
         return apply_rule_change(&group->rules[i], only);
@@ -158,7 +125,7 @@ static mt_err_t apply_group_rule_changes(const cJSON *changes, mt_group_t *group
     cJSON_ArrayForEach(change, changes) {
         if (err != MT_OK) { break; }
         mt_id_t id; bool present, inserted;
-        if (parse_optional_id(change, "id", &id, &present) != MT_OK || !present) {
+        if (request_id(change, &id, &present) != MT_OK || !present) {
             err = MT_ERR_STATE;
             break;
         }
@@ -186,7 +153,7 @@ static mt_err_t group_from_req(mt_app_t *app, const cJSON *req, const mt_group_t
                                const char **err_msg) {
     mt_id_t req_id;
     bool has_req_id;
-    if (parse_optional_id(req, "id", &req_id, &has_req_id) != MT_OK) {
+    if (request_id(req, &req_id, &has_req_id) != MT_OK) {
         *err_msg = "invalid group id";
         return MT_ERR_INVAL;
     }
@@ -206,12 +173,12 @@ static mt_err_t group_from_req(mt_app_t *app, const cJSON *req, const mt_group_t
     group->id = existing ? existing->id : (has_req_id ? req_id : mt_id_random());
     group->priority = priority;
 
-    mt_err_t err = mt_strset(&group->name, get_string(req, "name"));
-    if (err == MT_OK) { err = mt_strset(&group->color, get_string(req, "color")); }
-    if (err == MT_OK) { err = mt_strset(&group->iface, get_string(req, "interface")); }
+    mt_err_t err = mt_strset(&group->name, request_string(req, "name"));
+    if (err == MT_OK) { err = mt_strset(&group->color, request_string(req, "color")); }
+    if (err == MT_OK) { err = mt_strset(&group->iface, request_string(req, "interface")); }
     const cJSON *profile = cJSON_GetObjectItemCaseSensitive(req, "profile");
     if (profile && !cJSON_IsNull(profile) && !cJSON_IsString(profile)) { err = MT_ERR_INVAL; }
-    if (err == MT_OK) { err = mt_strset(&group->profile, get_string(req, "profile")); }
+    if (err == MT_OK) { err = mt_strset(&group->profile, request_string(req, "profile")); }
     if (err == MT_OK) { err = mt_app_normalize_route(app, group->profile, &group->iface); }
     if (err != MT_OK) { *err_msg = "invalid or missing routing profile"; }
     if (err == MT_OK) { err = mt_group_normalize_color(group); }
@@ -220,9 +187,7 @@ static mt_err_t group_from_req(mt_app_t *app, const cJSON *req, const mt_group_t
         return err;
     }
 
-    bool enable_present, enable_val;
-    get_optional_bool(req, "enable", &enable_val, &enable_present);
-    group->enable = enable_present ? enable_val : true;
+    group->enable = request_enabled(req, true);
 
     cJSON *rules_j = cJSON_GetObjectItemCaseSensitive(req, "rules");
     if (rules_j && !cJSON_IsNull(rules_j)) {
@@ -371,27 +336,28 @@ static void handle_put_groups(mt_http_req_t *req, mt_http_res_t *res, void *ud) 
         mt_http_res_write_error(res, 500, "out of memory");
         return;
     }
+    mt_lookup_t index = {0};
     int i = 0;
-    /* Traverse once, bounded by the capacity validated above. */
-    for (cJSON *group_req = groups_j->child; group_req && i < n_req; group_req = group_req->next) {
-        mt_id_t wanted_id;
-        bool has_id;
-        const mt_group_t *existing = NULL;
-        if (parse_optional_id(group_req, "id", &wanted_id, &has_id) == MT_OK && has_id) {
-            mt_ruleset_t *rs = mt_app_find_group_by_id(ctx->app, wanted_id);
-            if (rs) { existing = mt_ruleset_group(rs); }
+    for (const cJSON *item = groups_j->child; item && i < n_req; item = item->next) {
+        size_t pos;
+        mt_err_t err = request_position(ctx->app, false, &index, item, (size_t)i, &pos);
+        const char *message = "invalid group";
+        if (err == MT_OK) {
+            mt_ruleset_t *rs = mt_app_user_group_at(ctx->app, pos);
+            err = group_from_req(ctx->app, item, rs ? mt_ruleset_group(rs) : NULL,
+                                 &new_groups[i], &message);
         }
-        const char *err_msg = "invalid group";
-        mt_err_t err = group_from_req(ctx->app, group_req, existing, &new_groups[i], &err_msg);
         if (err != MT_OK) {
+            mt_lookup_clear(&index);
             cJSON_Delete(json);
             for (int j = 0; j < i; j++) { mt_group_free(new_groups[j]); }
             free(new_groups);
-            mt_http_res_write_error(res, err == MT_ERR_STATE ? 409 : 400, err_msg);
+            mt_http_res_write_error(res, err == MT_ERR_STATE ? 409 : 400, message);
             return;
         }
         i++;
     }
+    mt_lookup_clear(&index);
     cJSON_Delete(json);
 
     mt_err_t err = mt_app_replace_groups(ctx->app, new_groups, (size_t)n_req);
