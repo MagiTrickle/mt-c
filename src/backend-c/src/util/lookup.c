@@ -2,7 +2,31 @@
 #include <stdlib.h>
 #include <string.h>
 
-static uint64_t hash_bytes(const void *key, size_t len) {
+/* Long keys have the same lifetime. Pack them into stable blocks so a rehash
+ * only moves slots and clearing an ID-only index never scans its capacity. */
+struct mt_lookup_keys {
+    struct mt_lookup_keys *next;
+    size_t remaining;
+    unsigned char data[];
+};
+
+static unsigned char *copy_key(mt_lookup_t *map, const void *key, size_t len) {
+    struct mt_lookup_keys *block = map->keys;
+    if (!block || block->remaining < len) {
+        size_t bytes = map->len < 32 ? 256 : 4096;
+        if (bytes < len) { bytes = len; }
+        if (bytes > SIZE_MAX - sizeof(*block)) { return NULL; }
+        block = malloc(sizeof(*block) + bytes);
+        if (!block) { return NULL; }
+        block->remaining = bytes;
+        block->next = map->keys;
+        map->keys = block;
+    }
+    block->remaining -= len;
+    return memcpy(block->data + block->remaining, key, len);
+}
+
+static uint32_t hash_bytes(const void *key, size_t len) {
     const unsigned char *p = key;
     uint64_t h = UINT64_C(14695981039346656037);
     for (size_t i = 0; i < len; i++) {
@@ -13,10 +37,10 @@ static uint64_t hash_bytes(const void *key, size_t len) {
     h ^= h >> 33;
     h *= UINT64_C(0xff51afd7ed558ccd);
     h ^= h >> 33;
-    return h ? h : 1;
+    return (uint32_t)h ? (uint32_t)h : 1;
 }
 
-static size_t find_slot(const mt_lookup_t *map, const void *key, size_t len, uint64_t hash) {
+static size_t find_slot(const mt_lookup_t *map, const void *key, size_t len, uint32_t hash) {
     size_t i = (size_t)hash & (map->cap - 1);
     while (map->entries[i].hash) {
         const mt_lookup_entry_t *e = &map->entries[i];
@@ -30,7 +54,7 @@ static size_t find_slot(const mt_lookup_t *map, const void *key, size_t len, uin
 }
 
 bool mt_lookup_get(const mt_lookup_t *map, const void *key, size_t len, size_t *value) {
-    if (!map->cap) { return false; }
+    if (!map->cap || len > UINT32_MAX) { return false; }
     const mt_lookup_entry_t *e = &map->entries[find_slot(map, key, len, hash_bytes(key, len))];
     if (!e->hash) { return false; }
     if (value) { *value = e->value; }
@@ -62,7 +86,8 @@ mt_err_t mt_lookup_reserve(mt_lookup_t *map, size_t count) {
 mt_err_t mt_lookup_put(mt_lookup_t *map, const void *key, size_t len, size_t value,
                        bool *inserted) {
     if (inserted) { *inserted = false; }
-    uint64_t hash = hash_bytes(key, len);
+    if (len > UINT32_MAX) { return MT_ERR_NOMEM; }
+    uint32_t hash = hash_bytes(key, len);
     size_t slot = 0;
     if (map->cap) {
         slot = find_slot(map, key, len, hash);
@@ -75,13 +100,12 @@ mt_err_t mt_lookup_put(mt_lookup_t *map, const void *key, size_t len, size_t val
     }
     mt_lookup_entry_t *entry = &map->entries[slot];
     if (len > sizeof(entry->small)) {
-        entry->key = malloc(len);
+        entry->key = copy_key(map, key, len);
         if (!entry->key) { return MT_ERR_NOMEM; }
-        memcpy(entry->key, key, len);
     } else if (len) {
         memcpy(entry->small, key, len);
     }
-    entry->key_len = len;
+    entry->key_len = (uint32_t)len;
     entry->value = value;
     entry->hash = hash;
     map->len++;
@@ -90,9 +114,10 @@ mt_err_t mt_lookup_put(mt_lookup_t *map, const void *key, size_t len, size_t val
 }
 
 void mt_lookup_clear(mt_lookup_t *map) {
-    for (size_t i = 0; i < map->cap; i++) {
-        mt_lookup_entry_t *e = &map->entries[i];
-        if (e->key_len > sizeof(e->small)) { free(e->key); }
+    while (map->keys) {
+        struct mt_lookup_keys *block = map->keys;
+        map->keys = block->next;
+        free(block);
     }
     free(map->entries);
     memset(map, 0, sizeof(*map));

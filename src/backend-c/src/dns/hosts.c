@@ -190,23 +190,24 @@ static mt_err_t append_record(parse_state_t *state, const char *domain, const ch
     memcpy(key, domain, dn);
     key[dn] = '|';
     memcpy(key + dn + 1, address, an);
-    if (mt_lookup_get(&state->seen, key, dn + 1 + an, NULL)) { return MT_OK; }
-    if (state->count >= MT_HOSTS_MAX_RECORDS) { return MT_ERR_LIMIT; }
+    if (state->count >= MT_HOSTS_MAX_RECORDS) {
+        return mt_lookup_get(&state->seen, key, dn + 1 + an, NULL) ? MT_OK : MT_ERR_LIMIT;
+    }
+    bool inserted;
+    mt_err_t err = mt_lookup_put(&state->seen, key, dn + 1 + an, state->count, &inserted);
+    if (err != MT_OK || !inserted) { return err; }
     mt_hosts_record_t *record = calloc(1, sizeof(*record));
     if (!record) { return MT_ERR_NOMEM; }
     record->rule = strdup(domain);
     record->address = strdup(address);
     record->enable = true;
-    mt_err_t err = record->rule && record->address ? MT_OK : MT_ERR_NOMEM;
+    if (!record->rule || !record->address) { err = MT_ERR_NOMEM; }
     if (err == MT_OK) { err = mt_id_pool_unique(&state->ids, &state->pool, &record->id); }
     if (err == MT_OK && state->count == state->capacity) {
         size_t next = state->capacity ? state->capacity * 2 : 32;
         mt_hosts_record_t **grown = realloc(state->records, next * sizeof(*grown));
         if (!grown) { err = MT_ERR_NOMEM; }
         else { state->records = grown; state->capacity = next; }
-    }
-    if (err == MT_OK) {
-        err = mt_lookup_put(&state->seen, key, dn + 1 + an, state->count, NULL);
     }
     if (err != MT_OK) { mt_hosts_record_free(record); return err; }
     state->records[state->count++] = record;

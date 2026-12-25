@@ -491,10 +491,12 @@ static mt_err_t append_parsed_rule(parse_state_t *state, const char *text, const
 {
     size_t len = strlen(text);
     if (len > MT_SUB_MAX_LINE_BYTES) { return MT_ERR_LIMIT; }
-    if (mt_lookup_get(&state->seen, text, len, NULL)) { return MT_OK; }
-    if (state->n == MT_SUB_MAX_RULES) { return MT_ERR_LIMIT; }
-    mt_err_t err = mt_lookup_put(&state->seen, text, len, state->n, NULL);
-    if (err != MT_OK) { return err; }
+    if (state->n == MT_SUB_MAX_RULES) {
+        return mt_lookup_get(&state->seen, text, len, NULL) ? MT_OK : MT_ERR_LIMIT;
+    }
+    bool inserted;
+    mt_err_t err = mt_lookup_put(&state->seen, text, len, state->n, &inserted);
+    if (err != MT_OK || !inserted) { return err; }
     mt_sub_rule_t *rule = mt_sub_rule_new();
     if (!rule) { return MT_ERR_NOMEM; }
     rule->enable = true;
@@ -624,14 +626,13 @@ mt_err_t mt_sub_parse_rules(const char *list, mt_sub_rule_t ***out_rules, size_t
 
 mt_err_t mt_sub_rules_fix_ids(mt_sub_rule_t **rules, size_t n) {
     mt_lookup_t used = {0}; mt_id_pool_t pool = {0};
-    mt_err_t err = MT_OK;
-    for (size_t i = 0; i < n; i++) {
+    mt_err_t err = mt_lookup_reserve(&used, n);
+    for (size_t i = 0; i < n && err == MT_OK; i++) {
         if (!rules[i]) { continue; }
         mt_id_t *id = &rules[i]->id;
-        if (mt_id_is_zero(*id) || mt_lookup_get(&used, id->b, sizeof(id->b), NULL)) {
-            err = mt_id_pool_unique(&used, &pool, id);
-        } else { err = mt_lookup_put(&used, id->b, sizeof(id->b), i, NULL); }
-        if (err != MT_OK) { break; }
+        bool inserted = false;
+        if (!mt_id_is_zero(*id)) { err = mt_lookup_put(&used, id->b, sizeof(id->b), i, &inserted); }
+        if (err == MT_OK && !inserted) { err = mt_id_pool_unique(&used, &pool, id); }
     }
     mt_lookup_clear(&used);
     return err;

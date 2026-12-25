@@ -14,10 +14,11 @@ static inline mt_err_t mt_id_pool_unique(mt_lookup_t *used, mt_id_pool_t *pool, 
             pool->available = sizeof(pool->ids) / sizeof(pool->ids[0]);
         }
         mt_id_t id = pool->ids[pool->next++];
-        if (mt_id_is_zero(id) || mt_lookup_get(used, id.b, sizeof(id.b), NULL)) { continue; }
-        mt_err_t err = mt_lookup_put(used, id.b, sizeof(id.b), 0, NULL);
-        if (err == MT_OK) { *out = id; }
-        return err;
+        if (mt_id_is_zero(id)) { continue; }
+        bool inserted;
+        mt_err_t err = mt_lookup_put(used, id.b, sizeof(id.b), 0, &inserted);
+        if (err != MT_OK) { return err; }
+        if (inserted) { *out = id; return MT_OK; }
     }
     return MT_ERR_SYS;
 }

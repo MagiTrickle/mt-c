@@ -83,11 +83,35 @@ TEST mixed_key_lengths_survive_reserve_and_rehash(void) {
     PASS();
 }
 
+TEST long_binary_keys_survive_caller_reuse_and_table_growth(void) {
+    mt_lookup_t map = {0};
+    unsigned char key[8193] = {0};
+    for (size_t i = 0; i < 48; i++) {
+        key[sizeof(key) - 1] = (unsigned char)i;
+        ASSERT_EQ(MT_OK, mt_lookup_put(&map, key, sizeof(key), i, NULL));
+    }
+    ASSERT_EQ(MT_OK, mt_lookup_reserve(&map, 4096));
+    for (size_t i = 0; i < 48; i++) {
+        key[sizeof(key) - 1] = (unsigned char)i;
+        bool inserted;
+        size_t value;
+        ASSERT_EQ(MT_OK, mt_lookup_put(&map, key, sizeof(key), 99, &inserted));
+        ASSERT_FALSE(inserted);
+        ASSERT(mt_lookup_get(&map, key, sizeof(key), &value));
+        ASSERT_EQ(i, value);
+    }
+    mt_lookup_clear(&map);
+    ASSERT_EQ(MT_OK, mt_lookup_put(&map, key, sizeof(key), 42, NULL));
+    mt_lookup_clear(&map);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(copied_keys_survive_growth_and_duplicate_insertion);
     RUN_TEST(binary_empty_keys_and_reuse);
     RUN_TEST(mixed_key_lengths_survive_reserve_and_rehash);
+    RUN_TEST(long_binary_keys_survive_caller_reuse_and_table_growth);
     GREATEST_MAIN_END();
 }

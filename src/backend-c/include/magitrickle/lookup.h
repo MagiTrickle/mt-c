@@ -14,13 +14,14 @@ typedef struct mt_lookup_entry {
         unsigned char *key;
         unsigned char small[8];
     };
-    size_t key_len;
     size_t value;
-    uint64_t hash; /* zero marks an empty slot, including for empty keys */
+    uint32_t key_len;
+    uint32_t hash; /* zero marks an empty slot, including for empty keys */
 } mt_lookup_entry_t;
 typedef struct mt_lookup {
     mt_lookup_entry_t *entries;
     size_t len, cap;
+    struct mt_lookup_keys *keys;
 } mt_lookup_t;
 bool mt_lookup_get(const mt_lookup_t *map, const void *key, size_t len, size_t *value);
 /* Optional preallocation when an upper bound is known. */
