@@ -50,7 +50,7 @@ typedef struct emitter_ctx {
     bool failed;
     bool json;
     cJSON *root;
-    struct { cJSON *node, *key; } stack[8];
+    struct { cJSON *node; const char *key; } stack[8];
     size_t depth;
 } emitter_ctx_t;
 
@@ -66,19 +66,19 @@ static void json_value(emitter_ctx_t *ctx, cJSON *value)
     }
     size_t i = ctx->depth - 1;
     cJSON *parent = ctx->stack[i].node;
-    if (cJSON_IsObject(parent) && !ctx->stack[i].key) {
-        if (!cJSON_IsString(value)) { cJSON_Delete(value); ctx->failed = true; }
-        else { ctx->stack[i].key = value; }
-        return;
-    }
     bool ok = false;
     if (cJSON_IsArray(parent)) { ok = cJSON_AddItemToArray(parent, value); }
-    else if (cJSON_IsObject(parent) && ctx->stack[i].key &&
-             cJSON_IsString(ctx->stack[i].key) && ctx->stack[i].key->valuestring) {
-        ok = cJSON_AddItemToObject(parent, ctx->stack[i].key->valuestring, value);
+    else if (ctx->stack[i].key) {
+        ok = cJSON_AddItemToObjectCS(parent, ctx->stack[i].key, value);
+        ctx->stack[i].key = NULL;
     }
-    cJSON_Delete(ctx->stack[i].key); ctx->stack[i].key = NULL;
     if (!ok) { cJSON_Delete(value); ctx->failed = true; }
+}
+
+static cJSON *json_finish(emitter_ctx_t *ctx)
+{
+    if (ctx->failed || ctx->depth) { cJSON_Delete(ctx->root); return NULL; }
+    return ctx->root;
 }
 
 static void json_start(emitter_ctx_t *ctx, bool array)
@@ -112,7 +112,7 @@ static void emit_event(emitter_ctx_t *ctx, yaml_event_t *ev)
 static void emit_scalar_styled(emitter_ctx_t *ctx, const char *value,
                                yaml_scalar_style_t style)
 {
-    if (ctx->json) { json_value(ctx, cJSON_CreateString(value)); return; }
+    if (ctx->failed) { return; }
     yaml_event_t ev;
     if (!yaml_scalar_event_initialize(&ev, NULL, NULL,
                                       (yaml_char_t *)value,
@@ -126,6 +126,8 @@ static void emit_scalar_styled(emitter_ctx_t *ctx, const char *value,
 /* String value with yaml.v2 stringv style selection. */
 static void emit_string(emitter_ctx_t *ctx, const char *value)
 {
+    if (!value || ctx->failed) { ctx->failed = true; return; }
+    if (ctx->json) { json_value(ctx, cJSON_CreateString(value)); return; }
     yaml_scalar_style_t style = YAML_PLAIN_SCALAR_STYLE;
     if (strchr(value, '\n') != NULL) {
         style = YAML_LITERAL_SCALAR_STYLE;
@@ -135,30 +137,36 @@ static void emit_string(emitter_ctx_t *ctx, const char *value)
     emit_scalar_styled(ctx, value, style);
 }
 
-static void emit_plain(emitter_ctx_t *ctx, const char *value)
+/* Schema keys are literals. JSON objects can borrow them for their lifetime. */
+static void emit_key(emitter_ctx_t *ctx, const char *key)
 {
-    emit_scalar_styled(ctx, value, YAML_PLAIN_SCALAR_STYLE);
+    if (ctx->failed) { return; }
+    if (!ctx->json) { emit_scalar_styled(ctx, key, YAML_PLAIN_SCALAR_STYLE); return; }
+    if (!ctx->depth || ctx->stack[ctx->depth - 1].key ||
+        !cJSON_IsObject(ctx->stack[ctx->depth - 1].node)) {
+        ctx->failed = true;
+        return;
+    }
+    ctx->stack[ctx->depth - 1].key = key;
 }
 
 static void emit_bool(emitter_ctx_t *ctx, bool v)
 {
     if (ctx->json) { json_value(ctx, cJSON_CreateBool(v)); return; }
-    emit_plain(ctx, v ? "true" : "false");
+    emit_scalar_styled(ctx, v ? "true" : "false", YAML_PLAIN_SCALAR_STYLE);
 }
 
 static void emit_u64(emitter_ctx_t *ctx, uint64_t v)
 {
-    char buf[24];
-    snprintf(buf, sizeof(buf), "%" PRIu64, v);
-    if (ctx->json) {
-        /* cJSON stores numbers as doubles. Mirror the former YAML->JSON
-         * conversion: decimals with 16+ digits are strings, not rounded
-         * numbers. In particular this preserves every uint64_t value. */
-        json_value(ctx, strlen(buf) < 16 ? cJSON_CreateNumber((double)v)
-                                         : cJSON_CreateString(buf));
+    if (ctx->json && v < UINT64_C(1000000000000000)) {
+        json_value(ctx, cJSON_CreateNumber((double)v));
         return;
     }
-    emit_plain(ctx, buf);
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%" PRIu64, v);
+    /* Preserve all 16+ digit integers as strings in JSON. */
+    if (ctx->json) { json_value(ctx, cJSON_CreateString(buf)); }
+    else { emit_scalar_styled(ctx, buf, YAML_PLAIN_SCALAR_STYLE); }
 }
 
 static void emit_duration(emitter_ctx_t *ctx, mt_duration_t d)
@@ -166,7 +174,8 @@ static void emit_duration(emitter_ctx_t *ctx, mt_duration_t d)
     char buf[40];
     mt_duration_format(d, buf, sizeof(buf));
     /* Go duration strings never resolve as numbers/bools -> plain */
-    emit_plain(ctx, buf);
+    if (ctx->json) { json_value(ctx, cJSON_CreateString(buf)); }
+    else { emit_scalar_styled(ctx, buf, YAML_PLAIN_SCALAR_STYLE); }
 }
 
 static void emit_id(emitter_ctx_t *ctx, mt_id_t id)
@@ -226,15 +235,15 @@ static void seq_end(emitter_ctx_t *ctx)
 static void emit_rule(emitter_ctx_t *ctx, const mt_rule_t *r)
 {
     map_start(ctx);
-    emit_plain(ctx, "id");
+    emit_key(ctx, "id");
     emit_id(ctx, r->id);
-    emit_plain(ctx, "name");
+    emit_key(ctx, "name");
     emit_string(ctx, r->name != NULL ? r->name : "");
-    emit_plain(ctx, "type");
+    emit_key(ctx, "type");
     emit_string(ctx, r->type != NULL ? r->type : "");
-    emit_plain(ctx, "rule");
+    emit_key(ctx, "rule");
     emit_string(ctx, r->rule != NULL ? r->rule : "");
-    emit_plain(ctx, "enable");
+    emit_key(ctx, "enable");
     emit_bool(ctx, r->enable);
     map_end(ctx);
 }
@@ -242,27 +251,27 @@ static void emit_rule(emitter_ctx_t *ctx, const mt_rule_t *r)
 static void emit_group(emitter_ctx_t *ctx, const mt_config_t *cfg, const mt_group_t *g)
 {
     map_start(ctx);
-    emit_plain(ctx, "id");
+    emit_key(ctx, "id");
     emit_id(ctx, g->id);
-    emit_plain(ctx, "name");
+    emit_key(ctx, "name");
     emit_string(ctx, g->name != NULL ? g->name : "");
-    emit_plain(ctx, "color");
+    emit_key(ctx, "color");
     emit_string(ctx, g->color != NULL ? g->color : "");
-    emit_plain(ctx, "interface");
+    emit_key(ctx, "interface");
     const char *primary = g->iface ? g->iface : "";
     (void)mt_route_primary(cfg, g->profile, g->iface, &primary); /* validated before emitting */
     emit_string(ctx, primary);
     if (g->profile && *g->profile) {
-        emit_plain(ctx, "profile");
+        emit_key(ctx, "profile");
         emit_string(ctx, g->profile);
     }
-    emit_plain(ctx, "enable");
+    emit_key(ctx, "enable");
     emit_bool(ctx, g->enable);
-    emit_plain(ctx, "priority");
+    emit_key(ctx, "priority");
     emit_u64(ctx, g->priority);
-    emit_plain(ctx, "rules");
+    emit_key(ctx, "rules");
     seq_start(ctx, g->n_rules == 0);
-    for (size_t i = 0; i < g->n_rules; i++) {
+    for (size_t i = 0; i < g->n_rules && !ctx->failed; i++) {
         emit_rule(ctx, g->rules[i]);
     }
     seq_end(ctx);
@@ -272,13 +281,13 @@ static void emit_group(emitter_ctx_t *ctx, const mt_config_t *cfg, const mt_grou
 static void emit_sub_rule(emitter_ctx_t *ctx, const mt_sub_rule_t *r)
 {
     map_start(ctx);
-    emit_plain(ctx, "id");
+    emit_key(ctx, "id");
     emit_id(ctx, r->id);
-    emit_plain(ctx, "rule");
+    emit_key(ctx, "rule");
     emit_string(ctx, r->rule != NULL ? r->rule : "");
-    emit_plain(ctx, "type");
+    emit_key(ctx, "type");
     emit_string(ctx, r->type != NULL ? r->type : "");
-    emit_plain(ctx, "enable");
+    emit_key(ctx, "enable");
     emit_bool(ctx, r->enable);
     map_end(ctx);
 }
@@ -286,70 +295,179 @@ static void emit_sub_rule(emitter_ctx_t *ctx, const mt_sub_rule_t *r)
 static void emit_subscription(emitter_ctx_t *ctx, const mt_config_t *cfg, const mt_subscription_t *s)
 {
     map_start(ctx);
-    emit_plain(ctx, "id");
+    emit_key(ctx, "id");
     emit_id(ctx, s->id);
-    emit_plain(ctx, "name");
+    emit_key(ctx, "name");
     emit_string(ctx, s->name != NULL ? s->name : "");
-    emit_plain(ctx, "interface");
+    emit_key(ctx, "interface");
     const char *primary = s->iface ? s->iface : "";
     (void)mt_route_primary(cfg, s->profile, s->iface, &primary);
     emit_string(ctx, primary);
     if (s->profile && *s->profile) {
-        emit_plain(ctx, "profile");
+        emit_key(ctx, "profile");
         emit_string(ctx, s->profile);
     }
     if (s->fetch_iface && *s->fetch_iface) {
-        emit_plain(ctx, "fetch_interface");
+        emit_key(ctx, "fetch_interface");
         emit_string(ctx, s->fetch_iface);
     }
-    emit_plain(ctx, "enable");
+    emit_key(ctx, "enable");
     emit_bool(ctx, s->enable);
-    emit_plain(ctx, "priority");
+    emit_key(ctx, "priority");
     emit_u64(ctx, s->priority);
-    emit_plain(ctx, "url");
+    emit_key(ctx, "url");
     emit_string(ctx, s->url != NULL ? s->url : "");
-    emit_plain(ctx, "interval");
+    emit_key(ctx, "interval");
     emit_u64(ctx, s->interval);
-    emit_plain(ctx, "last_update");
+    emit_key(ctx, "last_update");
     emit_u64(ctx, s->last_update);
     if (s->overrides_present || s->n_overrides > 0) {
-        emit_plain(ctx, "overrides");
+        emit_key(ctx, "overrides");
         seq_start(ctx, s->n_overrides == 0);
-        for (size_t i = 0; i < s->n_overrides; i++) {
+        for (size_t i = 0; i < s->n_overrides && !ctx->failed; i++) {
             const mt_sub_override_t *o = s->overrides[i];
             map_start(ctx);
-            emit_plain(ctx, "rule"); emit_string(ctx, o->rule);
-            if (o->type) { emit_plain(ctx, "type"); emit_string(ctx, o->type); }
-            if (o->enable >= 0) { emit_plain(ctx, "enable"); emit_bool(ctx, o->enable != 0); }
+            emit_key(ctx, "rule"); emit_string(ctx, o->rule);
+            if (o->type) { emit_key(ctx, "type"); emit_string(ctx, o->type); }
+            if (o->enable >= 0) { emit_key(ctx, "enable"); emit_bool(ctx, o->enable != 0); }
             map_end(ctx);
         }
         seq_end(ctx);
     }
-    emit_plain(ctx, "rules");
+    emit_key(ctx, "rules");
     seq_start(ctx, s->n_rules == 0);
-    for (size_t i = 0; i < s->n_rules; i++) {
+    for (size_t i = 0; i < s->n_rules && !ctx->failed; i++) {
         emit_sub_rule(ctx, s->rules[i]);
     }
     seq_end(ctx);
     map_end(ctx);
 }
 
-static void emit_hosts_value(emitter_ctx_t *ctx, const cJSON *value)
+static void emit_hosts_groups(emitter_ctx_t *ctx, const mt_hosts_config_t *hosts)
 {
-    if (cJSON_IsObject(value)) {
+    seq_start(ctx, !hosts->n_groups);
+    for (size_t i = 0; i < hosts->n_groups && !ctx->failed; i++) {
+        const mt_hosts_group_t *g = hosts->groups[i];
         map_start(ctx);
-        for (const cJSON *item = value->child; item; item = item->next) {
-            emit_plain(ctx, item->string); emit_hosts_value(ctx, item);
+        emit_key(ctx, "rules");
+        seq_start(ctx, !g->n_rules);
+        for (size_t j = 0; j < g->n_rules && !ctx->failed; j++) {
+            const mt_hosts_rule_t *r = g->rules[j];
+            map_start(ctx);
+            emit_key(ctx, "id"); emit_id(ctx, r->id);
+            emit_key(ctx, "address"); emit_string(ctx, r->address);
+            emit_key(ctx, "type"); emit_string(ctx, r->type ? r->type : MT_RULE_DOMAIN);
+            emit_key(ctx, "rule"); emit_string(ctx, r->rule);
+            emit_key(ctx, "enable"); emit_bool(ctx, r->enable);
+            map_end(ctx);
         }
-        map_end(ctx);
-    } else if (cJSON_IsArray(value)) {
-        seq_start(ctx, value->child == NULL);
-        for (const cJSON *item = value->child; item; item = item->next) { emit_hosts_value(ctx, item); }
         seq_end(ctx);
-    } else if (cJSON_IsString(value)) { emit_string(ctx, value->valuestring); }
-    else if (cJSON_IsBool(value)) { emit_bool(ctx, cJSON_IsTrue(value)); }
-    else if (cJSON_IsNumber(value)) { emit_u64(ctx, (uint64_t)value->valuedouble); }
-    else { ctx->failed = true; }
+        emit_key(ctx, "id"); emit_id(ctx, g->id);
+        emit_key(ctx, "name"); emit_string(ctx, g->name);
+        emit_key(ctx, "color"); emit_string(ctx, g->color);
+        emit_key(ctx, "enable"); emit_bool(ctx, g->enable);
+        emit_key(ctx, "priority"); emit_u64(ctx, g->priority);
+        map_end(ctx);
+    }
+    seq_end(ctx);
+}
+
+static void emit_hosts_records(emitter_ctx_t *ctx, mt_hosts_record_t *const *records, size_t count)
+{
+    seq_start(ctx, !count);
+    for (size_t i = 0; i < count && !ctx->failed; i++) {
+        const mt_hosts_record_t *r = records[i];
+        map_start(ctx);
+        emit_key(ctx, "id"); emit_id(ctx, r->id);
+        emit_key(ctx, "rule"); emit_string(ctx, r->rule);
+        emit_key(ctx, "address"); emit_string(ctx, r->address);
+        emit_key(ctx, "enable"); emit_bool(ctx, r->enable);
+        map_end(ctx);
+    }
+    seq_end(ctx);
+}
+
+static void emit_hosts_subscription(emitter_ctx_t *ctx, const mt_hosts_subscription_t *s,
+                                    bool persisted)
+{
+    map_start(ctx);
+    emit_key(ctx, "rules"); emit_hosts_records(ctx, s->rules, s->n_rules);
+    emit_key(ctx, "id"); emit_id(ctx, s->id);
+    emit_key(ctx, "name"); emit_string(ctx, s->name);
+    emit_key(ctx, "url"); emit_string(ctx, s->url);
+    emit_key(ctx, "enable"); emit_bool(ctx, s->enable);
+    emit_key(ctx, "priority"); emit_u64(ctx, s->priority);
+    emit_key(ctx, "interval"); emit_u64(ctx, s->interval);
+    emit_key(ctx, persisted ? "last_update" : "lastUpdate"); emit_u64(ctx, s->last_update);
+    if (s->fetch_iface && *s->fetch_iface) {
+        emit_key(ctx, persisted ? "fetch_interface" : "fetchInterface");
+        emit_string(ctx, s->fetch_iface);
+    }
+    emit_key(ctx, "overrides");
+    seq_start(ctx, !s->n_overrides);
+    for (size_t i = 0; i < s->n_overrides && !ctx->failed; i++) {
+        const mt_hosts_override_t *o = s->overrides[i];
+        map_start(ctx);
+        emit_key(ctx, "rule"); emit_string(ctx, o->rule);
+        emit_key(ctx, "address"); emit_string(ctx, o->address);
+        emit_key(ctx, "enable"); emit_bool(ctx, o->enable);
+        map_end(ctx);
+    }
+    seq_end(ctx);
+    map_end(ctx);
+}
+
+static void emit_hosts_subscriptions(emitter_ctx_t *ctx, const mt_hosts_config_t *hosts,
+                                     bool persisted)
+{
+    seq_start(ctx, !hosts->n_subscriptions);
+    for (size_t i = 0; i < hosts->n_subscriptions && !ctx->failed; i++) {
+        emit_hosts_subscription(ctx, hosts->subscriptions[i], persisted);
+    }
+    seq_end(ctx);
+}
+
+static void emit_hosts_config(emitter_ctx_t *ctx, const mt_hosts_config_t *hosts, bool persisted)
+{
+    map_start(ctx);
+    emit_key(ctx, "groups"); emit_hosts_groups(ctx, hosts);
+    emit_key(ctx, "subscriptions"); emit_hosts_subscriptions(ctx, hosts, persisted);
+    map_end(ctx);
+}
+
+cJSON *mt_hosts_records_json(mt_hosts_record_t *const *records, size_t count)
+{
+    emitter_ctx_t ctx = {.json = true};
+    emit_hosts_records(&ctx, records, count);
+    return json_finish(&ctx);
+}
+
+cJSON *mt_hosts_subscription_json(const mt_hosts_subscription_t *sub, bool persisted)
+{
+    emitter_ctx_t ctx = {.json = true};
+    emit_hosts_subscription(&ctx, sub, persisted);
+    return json_finish(&ctx);
+}
+
+cJSON *mt_hosts_groups_json(const mt_hosts_config_t *hosts)
+{
+    emitter_ctx_t ctx = {.json = true};
+    emit_hosts_groups(&ctx, hosts);
+    return json_finish(&ctx);
+}
+
+cJSON *mt_hosts_subscriptions_json(const mt_hosts_config_t *hosts, bool persisted)
+{
+    emitter_ctx_t ctx = {.json = true};
+    emit_hosts_subscriptions(&ctx, hosts, persisted);
+    return json_finish(&ctx);
+}
+
+cJSON *mt_hosts_config_json(const mt_hosts_config_t *hosts, bool persisted)
+{
+    emitter_ctx_t ctx = {.json = true};
+    emit_hosts_config(&ctx, hosts, persisted);
+    return json_finish(&ctx);
 }
 
 static void emit_config(emitter_ctx_t *ctx, const mt_config_t *cfg, const char *version)
@@ -357,167 +475,165 @@ static void emit_config(emitter_ctx_t *ctx, const mt_config_t *cfg, const char *
     const mt_app_config_t *a = &cfg->app;
 
     map_start(ctx);
-    emit_plain(ctx, "configVersion");
+    emit_key(ctx, "configVersion");
     emit_string(ctx, version);
 
-    emit_plain(ctx, "app");
+    emit_key(ctx, "app");
     map_start(ctx);
 
-    emit_plain(ctx, "httpWeb");
+    emit_key(ctx, "httpWeb");
     map_start(ctx);
-    emit_plain(ctx, "enabled");
+    emit_key(ctx, "enabled");
     emit_bool(ctx, a->http_web.enabled);
-    emit_plain(ctx, "auth");
+    emit_key(ctx, "auth");
     map_start(ctx);
-    emit_plain(ctx, "enabled");
+    emit_key(ctx, "enabled");
     emit_bool(ctx, a->http_web.auth.enabled);
     map_end(ctx);
-    emit_plain(ctx, "host");
+    emit_key(ctx, "host");
     map_start(ctx);
-    emit_plain(ctx, "address");
+    emit_key(ctx, "address");
     emit_string(ctx, a->http_web.host.address);
-    emit_plain(ctx, "port");
+    emit_key(ctx, "port");
     emit_u64(ctx, a->http_web.host.port);
     map_end(ctx);
-    emit_plain(ctx, "skin");
+    emit_key(ctx, "skin");
     emit_string(ctx, a->http_web.skin);
     map_end(ctx);
 
-    emit_plain(ctx, "dnsProxy");
+    emit_key(ctx, "dnsProxy");
     map_start(ctx);
     /* Preserve legacy canonical YAML for the default proxy configuration. */
     if (a->dns_proxy.mode != MT_DNS_MODE_PROXY) {
-        emit_plain(ctx, "mode");
-        emit_plain(ctx, "nfqueue");
+        emit_key(ctx, "mode");
+        emit_key(ctx, "nfqueue");
     }
     if (a->dns_proxy.mode == MT_DNS_MODE_NFQUEUE ||
         a->dns_proxy.nfqueue.queue_num != MT_DNS_NFQUEUE_DEFAULT_QUEUE) {
-        emit_plain(ctx, "nfqueue");
+        emit_key(ctx, "nfqueue");
         map_start(ctx);
-        emit_plain(ctx, "queueNum");
+        emit_key(ctx, "queueNum");
         emit_u64(ctx, a->dns_proxy.nfqueue.queue_num);
         map_end(ctx);
     }
-    emit_plain(ctx, "host");
+    emit_key(ctx, "host");
     map_start(ctx);
-    emit_plain(ctx, "address");
+    emit_key(ctx, "address");
     emit_string(ctx, a->dns_proxy.host.address);
-    emit_plain(ctx, "port");
+    emit_key(ctx, "port");
     emit_u64(ctx, a->dns_proxy.host.port);
     map_end(ctx);
-    emit_plain(ctx, "upstream");
+    emit_key(ctx, "upstream");
     map_start(ctx);
-    emit_plain(ctx, "address");
+    emit_key(ctx, "address");
     emit_string(ctx, a->dns_proxy.upstream.address);
-    emit_plain(ctx, "port");
+    emit_key(ctx, "port");
     emit_u64(ctx, a->dns_proxy.upstream.port);
     map_end(ctx);
-    emit_plain(ctx, "disableRemap53");
+    emit_key(ctx, "disableRemap53");
     emit_bool(ctx, a->dns_proxy.disable_remap53);
     /* Omit new default values to preserve legacy canonical snapshots. */
     if (a->dns_proxy.intercept_all) {
-        emit_plain(ctx, "interceptAll");
+        emit_key(ctx, "interceptAll");
         emit_bool(ctx, true);
     }
     if (a->dns_proxy.n_intercept_exclude) {
-        emit_plain(ctx, "interceptExclude");
+        emit_key(ctx, "interceptExclude");
         seq_start(ctx, false);
-        for (size_t i = 0; i < a->dns_proxy.n_intercept_exclude; i++) {
+        for (size_t i = 0; i < a->dns_proxy.n_intercept_exclude && !ctx->failed; i++) {
             emit_string(ctx, a->dns_proxy.intercept_exclude[i]);
         }
         seq_end(ctx);
     }
-    emit_plain(ctx, "disableFakePTR");
+    emit_key(ctx, "disableFakePTR");
     emit_bool(ctx, a->dns_proxy.disable_fake_ptr);
-    emit_plain(ctx, "disableDropAAAA");
+    emit_key(ctx, "disableDropAAAA");
     emit_bool(ctx, a->dns_proxy.disable_drop_aaaa);
-    emit_plain(ctx, "maxIdleConns");
+    emit_key(ctx, "maxIdleConns");
     emit_u64(ctx, a->dns_proxy.max_idle_conns);
-    emit_plain(ctx, "maxConcurrent");
+    emit_key(ctx, "maxConcurrent");
     emit_u64(ctx, a->dns_proxy.max_concurrent);
-    emit_plain(ctx, "timeout");
+    emit_key(ctx, "timeout");
     emit_duration(ctx, a->dns_proxy.timeout);
     map_end(ctx);
 
-    emit_plain(ctx, "netfilter");
+    emit_key(ctx, "netfilter");
     map_start(ctx);
-    emit_plain(ctx, "iptables");
+    emit_key(ctx, "iptables");
     map_start(ctx);
-    emit_plain(ctx, "chainPrefix");
+    emit_key(ctx, "chainPrefix");
     emit_string(ctx, a->netfilter.iptables.chain_prefix);
     map_end(ctx);
-    emit_plain(ctx, "ipset");
+    emit_key(ctx, "ipset");
     map_start(ctx);
-    emit_plain(ctx, "tablePrefix");
+    emit_key(ctx, "tablePrefix");
     emit_string(ctx, a->netfilter.ipset.table_prefix);
-    emit_plain(ctx, "additionalTTL");
+    emit_key(ctx, "additionalTTL");
     emit_duration(ctx, a->netfilter.ipset.additional_ttl);
     map_end(ctx);
-    emit_plain(ctx, "disableIPv4");
+    emit_key(ctx, "disableIPv4");
     emit_bool(ctx, a->netfilter.disable_ipv4);
-    emit_plain(ctx, "disableIPv6");
+    emit_key(ctx, "disableIPv6");
     emit_bool(ctx, a->netfilter.disable_ipv6);
-    emit_plain(ctx, "startMarkTableIndex");
+    emit_key(ctx, "startMarkTableIndex");
     emit_u64(ctx, a->netfilter.start_mark_table_index);
     map_end(ctx);
 
 #ifdef MT_ENTWARE_KN
-    emit_plain(ctx, "keeneticPolicy");
+    emit_key(ctx, "keeneticPolicy");
     map_start(ctx);
-    emit_plain(ctx, "enabled"); emit_bool(ctx, a->keenetic_policy.enabled);
-    emit_plain(ctx, "policyId"); emit_string(ctx, a->keenetic_policy.policy_id);
-    emit_plain(ctx, "mode");
+    emit_key(ctx, "enabled"); emit_bool(ctx, a->keenetic_policy.enabled);
+    emit_key(ctx, "policyId"); emit_string(ctx, a->keenetic_policy.policy_id);
+    emit_key(ctx, "mode");
     emit_string(ctx, a->keenetic_policy.mode == MT_KN_POLICY_EXCLUDE ? "exclude" : "include");
     map_end(ctx);
 #endif
-    emit_plain(ctx, "link");
+    emit_key(ctx, "link");
     seq_start(ctx, a->n_link == 0);
-    for (size_t i = 0; i < a->n_link; i++) {
+    for (size_t i = 0; i < a->n_link && !ctx->failed; i++) {
         emit_string(ctx, a->link[i]);
     }
     seq_end(ctx);
-    emit_plain(ctx, "showAllInterfaces");
+    emit_key(ctx, "showAllInterfaces");
     emit_bool(ctx, a->show_all_interfaces);
-    emit_plain(ctx, "logLevel");
+    emit_key(ctx, "logLevel");
     emit_string(ctx, a->log_level);
     map_end(ctx); /* app */
 
     if (cfg->n_profiles) {
-        emit_plain(ctx, "profiles");
+        emit_key(ctx, "profiles");
         seq_start(ctx, false);
-        for (size_t i = 0; i < cfg->n_profiles; i++) {
+        for (size_t i = 0; i < cfg->n_profiles && !ctx->failed; i++) {
             const mt_profile_t *p = cfg->profiles[i];
             map_start(ctx);
-            emit_plain(ctx, "id"); emit_string(ctx, p->id);
-            emit_plain(ctx, "name"); emit_string(ctx, p->name);
-            emit_plain(ctx, "interfaces"); seq_start(ctx, false);
-            for (size_t j = 0; j < p->n_interfaces; j++) { emit_string(ctx, p->interfaces[j]); }
+            emit_key(ctx, "id"); emit_string(ctx, p->id);
+            emit_key(ctx, "name"); emit_string(ctx, p->name);
+            emit_key(ctx, "interfaces"); seq_start(ctx, false);
+            for (size_t j = 0; j < p->n_interfaces && !ctx->failed; j++) { emit_string(ctx, p->interfaces[j]); }
             seq_end(ctx);
-            emit_plain(ctx, "on_unavailable"); emit_string(ctx, MT_PROFILE_TERMINAL);
+            emit_key(ctx, "on_unavailable"); emit_string(ctx, MT_PROFILE_TERMINAL);
             map_end(ctx);
         }
         seq_end(ctx);
     }
 
-    emit_plain(ctx, "groups");
+    emit_key(ctx, "groups");
     seq_start(ctx, cfg->n_groups == 0);
-    for (size_t i = 0; i < cfg->n_groups; i++) {
+    for (size_t i = 0; i < cfg->n_groups && !ctx->failed; i++) {
         emit_group(ctx, cfg, cfg->groups[i]);
     }
     seq_end(ctx);
 
-    emit_plain(ctx, "subscriptions");
+    emit_key(ctx, "subscriptions");
     seq_start(ctx, cfg->n_subscriptions == 0);
-    for (size_t i = 0; i < cfg->n_subscriptions; i++) {
+    for (size_t i = 0; i < cfg->n_subscriptions && !ctx->failed; i++) {
         emit_subscription(ctx, cfg, cfg->subscriptions[i]);
     }
     seq_end(ctx);
 
     if (cfg->hosts.present || cfg->hosts.n_groups || cfg->hosts.n_subscriptions) {
-        cJSON *hosts = mt_hosts_config_json(&cfg->hosts, true);
-        if (!hosts) { ctx->failed = true; }
-        else { emit_plain(ctx, "hosts"); emit_hosts_value(ctx, hosts); }
-        cJSON_Delete(hosts);
+        emit_key(ctx, "hosts");
+        emit_hosts_config(ctx, &cfg->hosts, true);
     }
 
     map_end(ctx);
@@ -532,12 +648,8 @@ mt_err_t mt_config_save_json(const mt_config_t *cfg, const char *version, cJSON 
     if (err != MT_OK) { return err; }
     emitter_ctx_t ctx = {.json = true};
     emit_config(&ctx, cfg, version);
-    for (size_t i = 0; i < sizeof(ctx.stack) / sizeof(ctx.stack[0]); i++) {
-        cJSON_Delete(ctx.stack[i].key);
-    }
-    if (ctx.failed || ctx.depth || !ctx.root) { cJSON_Delete(ctx.root); return MT_ERR_NOMEM; }
-    *out = ctx.root;
-    return MT_OK;
+    *out = json_finish(&ctx);
+    return *out ? MT_OK : MT_ERR_NOMEM;
 }
 
 static mt_err_t emit_yaml(const mt_config_t *cfg, const char *version,
