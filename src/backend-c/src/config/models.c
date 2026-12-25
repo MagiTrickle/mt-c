@@ -138,6 +138,24 @@ mt_err_t mt_group_share_rules(mt_group_t *dst, const mt_group_t *source)
     return MT_OK;
 }
 
+mt_err_t mt_group_collect_rule_ids(const mt_group_t *group, mt_id_set_t *ids, bool unique)
+{
+    mt_err_t err = mt_id_set_reserve(ids, group->n_rules);
+    for (size_t i = 0; err == MT_OK && i < group->n_rules; i++) {
+        err = mt_id_set_add(ids, group->rules[i]->id);
+        if (err == MT_ERR_EXIST && !unique) { err = MT_OK; }
+    }
+    return err;
+}
+
+mt_err_t mt_group_check_rule_ids(const mt_group_t *group)
+{
+    mt_id_set_t ids = {0};
+    mt_err_t err = mt_group_collect_rule_ids(group, &ids, true);
+    mt_id_set_clear(&ids);
+    return err;
+}
+
 /* ---- subscription ---- */
 
 mt_sub_rule_t *mt_sub_rule_new(void)
@@ -629,19 +647,23 @@ void mt_config_clear(mt_config_t *c)
 mt_err_t mt_config_check_route_id_collisions(const mt_config_t *c)
 {
     if (c->n_groups == 0 || c->n_subscriptions == 0) { return MT_OK; }
-    mt_lookup_t ids = {0};
-    mt_err_t err = MT_OK;
-    for (size_t i = 0; i < c->n_groups && err == MT_OK; i++) {
-        const mt_id_t *id = &c->groups[i]->id;
-        err = mt_lookup_put(&ids, id->b, sizeof(id->b), i, NULL);
+    mt_id_set_t ids = {0};
+    mt_err_t err = mt_id_set_reserve(&ids, c->n_groups);
+    for (size_t i = 0; err == MT_OK && i < c->n_groups; i++) {
+        err = mt_id_set_add(&ids, c->groups[i]->id);
+        if (err == MT_ERR_EXIST) { err = MT_OK; }
     }
-    for (size_t i = 0; i < c->n_subscriptions && err == MT_OK; i++) {
-        const mt_id_t *id = &c->subscriptions[i]->id;
-        size_t index;
-        if (mt_lookup_get(&ids, id->b, sizeof(id->b), &index)) { err = MT_ERR_EXIST; }
-    }
-    mt_lookup_clear(&ids);
+    if (err == MT_OK) { err = mt_config_check_subscription_ids(c, &ids); }
+    mt_id_set_clear(&ids);
     return err;
+}
+
+mt_err_t mt_config_check_subscription_ids(const mt_config_t *c, const mt_id_set_t *group_ids)
+{
+    for (size_t i = 0; i < c->n_subscriptions; i++) {
+        if (mt_id_set_has(group_ids, c->subscriptions[i]->id)) { return MT_ERR_EXIST; }
+    }
+    return MT_OK;
 }
 
 mt_err_t mt_config_add_group(mt_config_t *c, mt_group_t *g)

@@ -4,7 +4,6 @@
 #include "magitrickle/id_pool.h"
 
 #include "magitrickle/lookup.h"
-#include "magitrickle/rand.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -483,7 +482,7 @@ static mt_err_t canonical_typed_record(char *line, char *out, size_t out_size,
 typedef struct parse_state {
     mt_sub_rule_t **rules;
     size_t n, cap;
-    mt_lookup_t seen, used;
+    mt_lookup_t seen;
     mt_id_pool_t pool;
 } parse_state_t;
 
@@ -500,7 +499,7 @@ static mt_err_t append_parsed_rule(parse_state_t *state, const char *text, const
     mt_sub_rule_t *rule = mt_sub_rule_new();
     if (!rule) { return MT_ERR_NOMEM; }
     rule->enable = true;
-    err = mt_id_pool_unique(&state->used, &state->pool, &rule->id);
+    err = mt_id_pool_unique(&state->pool, NULL, &rule->id);
     if (err == MT_OK) { err = mt_strset(&rule->rule, text); }
     if (err == MT_OK) { err = mt_strset(&rule->type, type ? type : mt_sub_detect_type(text)); }
     if (err != MT_OK) { mt_sub_rule_free(rule); return err; }
@@ -614,7 +613,7 @@ mt_err_t mt_sub_parse_rules_cancel(const char *list, mt_sub_rule_t ***out_rules,
         line = next;
     }
     if (err == MT_OK && canceled(cancel)) { err = MT_ERR_CANCELED; }
-    mt_lookup_clear(&state.seen); mt_lookup_clear(&state.used); free(copy);
+    mt_lookup_clear(&state.seen); mt_id_set_clear(&state.pool.used); free(copy);
     if (err != MT_OK) { mt_sub_rules_free(state.rules, state.n); return err; }
     *out_rules = state.rules; *out_n = state.n;
     return MT_OK;
@@ -627,35 +626,34 @@ mt_err_t mt_sub_parse_rules(const char *list, mt_sub_rule_t ***out_rules, size_t
 /* Reserve surviving IDs first. A new row may already have drawn the ID of a
  * later survivor, and a repaired legacy ID must not displace a valid one. */
 static mt_err_t fix_ids(mt_sub_rule_t **rules, size_t n, const bool *new_rows, bool *changed) {
-    mt_lookup_t used = {0};
-    mt_err_t err = mt_lookup_reserve(&used, n);
+    mt_id_pool_t pool = {0};
+    mt_err_t err = mt_id_set_reserve(&pool.used, n);
     bool repair = false;
     for (size_t i = 0; i < n && err == MT_OK; i++) {
         if (!rules[i] || (new_rows && new_rows[i])) { continue; }
         mt_id_t *id = &rules[i]->id;
-        bool inserted = false;
-        if (!mt_id_is_zero(*id)) { err = mt_lookup_put(&used, id->b, sizeof(id->b), i, &inserted); }
-        if (err == MT_OK && !inserted) {
-            *id = (mt_id_t){0};
-            repair = true;
+        if (!mt_id_is_zero(*id)) {
+            err = mt_id_set_add(&pool.used, *id);
+            if (err != MT_ERR_EXIST) { continue; }
+            err = MT_OK;
         }
+        *id = (mt_id_t){0};
+        repair = true;
     }
     if (repair && changed) { *changed = true; }
     if (repair || new_rows) {
-        mt_id_pool_t pool = {0};
         for (size_t i = 0; i < n && err == MT_OK; i++) {
             if (!rules[i]) { continue; }
             mt_id_t *id = &rules[i]->id;
             if (!mt_id_is_zero(*id)) {
                 if (!new_rows || !new_rows[i]) { continue; }
-                bool inserted;
-                err = mt_lookup_put(&used, id->b, sizeof(id->b), i, &inserted);
-                if (err != MT_OK || inserted) { continue; }
+                err = mt_id_set_add(&pool.used, *id);
+                if (err != MT_ERR_EXIST) { continue; }
             }
-            err = mt_id_pool_unique(&used, &pool, id);
+            err = mt_id_pool_unique(&pool, NULL, id);
         }
     }
-    mt_lookup_clear(&used);
+    mt_id_set_clear(&pool.used);
     return err;
 }
 
@@ -711,11 +709,11 @@ static mt_err_t reconcile_rules(mt_sub_rule_t **parsed, size_t n,
         r->id = old->id;
         if (preserve_effective) {
             r->enable = old->enable;
-            if (old->type && *old->type && (!r->type || strcmp(r->type, old->type))) {
+            if (old->type && *old->type && (!r->type || strcmp(r->type, old->type) != 0)) {
                 err = mt_strset(&r->type, old->type);
             }
         } else if (!*changed && (r->enable != old->enable ||
-                                 strcmp(effective_type(r), effective_type(old)))) {
+                                 strcmp(effective_type(r), effective_type(old)) != 0)) {
             *changed = true;
         }
     }

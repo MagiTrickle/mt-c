@@ -192,7 +192,7 @@ static char *next_word(char **cursor)
 typedef struct parse_state {
     mt_hosts_record_t **records;
     size_t count, capacity;
-    mt_lookup_t seen, ids;
+    mt_lookup_t seen;
     mt_id_pool_t pool;
 } parse_state_t;
 
@@ -215,7 +215,7 @@ static mt_err_t append_record(parse_state_t *state, const char *domain, const ch
     record->address = strdup(address);
     record->enable = true;
     if (!record->rule || !record->address) { err = MT_ERR_NOMEM; }
-    if (err == MT_OK) { err = mt_id_pool_unique(&state->ids, &state->pool, &record->id); }
+    if (err == MT_OK) { err = mt_id_pool_unique(&state->pool, NULL, &record->id); }
     if (err == MT_OK && state->count == state->capacity) {
         size_t next = state->capacity ? state->capacity * 2 : 32;
         mt_hosts_record_t **grown = realloc(state->records, next * sizeof(*grown));
@@ -271,7 +271,7 @@ mt_err_t mt_hosts_parse(const char *text, mt_hosts_record_t ***records,
     if (err == MT_OK && cancel && atomic_load(cancel)) { err = MT_ERR_CANCELED; }
     free(copy);
     mt_lookup_clear(&state.seen);
-    mt_lookup_clear(&state.ids);
+    mt_id_set_clear(&state.pool.used);
     if (err != MT_OK) { mt_hosts_records_free(state.records, state.count); return err; }
     *records = state.records;
     *count = state.count;

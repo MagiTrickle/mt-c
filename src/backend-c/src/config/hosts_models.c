@@ -2,7 +2,6 @@
 #include "magitrickle/models.h"
 #include "magitrickle/lookup.h"
 #include "magitrickle/id_pool.h"
-#include "magitrickle/rand.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -79,18 +78,11 @@ static mt_err_t number_value(const cJSON *j, const char *key, uint32_t *out,
     *out = (uint32_t)v->valuedouble;
     return MT_OK;
 }
-static mt_err_t id_value(const cJSON *j, mt_id_t *id, mt_lookup_t *used) {
+static mt_err_t id_value(const cJSON *j, mt_id_t *id, mt_id_pool_t *pool) {
     const cJSON *v = field(j, "id");
-    if (v && (!cJSON_IsString(v) || mt_id_parse(v->valuestring, id) != MT_OK)) { return MT_ERR_INVAL; }
-    if (!v) {
-        do {
-            mt_err_t err = mt_random_bytes(id->b, sizeof(id->b));
-            if (err != MT_OK) { return err; }
-        } while (mt_lookup_get(used, id->b, sizeof(id->b), NULL));
-    }
-    bool inserted = false;
-    mt_err_t err = mt_lookup_put(used, id->b, sizeof(id->b), 0, &inserted);
-    return err != MT_OK ? err : inserted ? MT_OK : MT_ERR_EXIST;
+    if (!v) { return mt_id_pool_unique(pool, NULL, id); }
+    if (!cJSON_IsString(v) || mt_id_parse(v->valuestring, id) != MT_OK) { return MT_ERR_INVAL; }
+    return mt_id_set_add(&pool->used, *id);
 }
 static bool object_valid(const cJSON *j) {
     if (!cJSON_IsObject(j)) { return false; }
@@ -139,7 +131,7 @@ static mt_err_t append_manual_rule(mt_hosts_group_t *group, mt_hosts_rule_t *rul
     return err;
 }
 
-static mt_err_t parse_group(const cJSON *j, mt_hosts_group_t **out, mt_lookup_t *ids) {
+static mt_err_t parse_group(const cJSON *j, mt_hosts_group_t **out, mt_id_pool_t *ids) {
     *out = NULL;
     if (!object_valid(j)) { return MT_ERR_INVAL; }
     mt_hosts_group_t *g = calloc(1, sizeof(*g));
@@ -180,7 +172,7 @@ static mt_err_t parse_group(const cJSON *j, mt_hosts_group_t **out, mt_lookup_t 
     *out = g; return MT_OK;
 }
 
-static mt_err_t parse_record(const cJSON *j, mt_hosts_record_t **out, mt_lookup_t *ids, mt_lookup_t *pairs) {
+static mt_err_t parse_record(const cJSON *j, mt_hosts_record_t **out, mt_id_pool_t *ids, mt_lookup_t *pairs) {
     *out = NULL;
     if (!object_valid(j)) { return MT_ERR_INVAL; }
     mt_hosts_record_t *r = calloc(1, sizeof(*r));
@@ -199,7 +191,7 @@ static mt_err_t parse_record(const cJSON *j, mt_hosts_record_t **out, mt_lookup_
     *out = r; return MT_OK;
 }
 
-static mt_err_t parse_subscription(const cJSON *j, mt_hosts_subscription_t **out, mt_lookup_t *ids, bool persisted) {
+static mt_err_t parse_subscription(const cJSON *j, mt_hosts_subscription_t **out, mt_id_pool_t *ids, bool persisted) {
     *out = NULL;
     if (!object_valid(j)) { return MT_ERR_INVAL; }
     mt_hosts_subscription_t *s = calloc(1, sizeof(*s));
@@ -263,7 +255,7 @@ mt_err_t mt_hosts_config_parse_json(const cJSON *j, mt_hosts_config_t *out,
     if (err == MT_OK) { err = array_size(subs, &ns); }
     if (err == MT_OK && ng && !(out->groups = calloc(ng, sizeof(*out->groups)))) { err = MT_ERR_NOMEM; }
     if (err == MT_OK && ns && !(out->subscriptions = calloc(ns, sizeof(*out->subscriptions)))) { err = MT_ERR_NOMEM; }
-    mt_lookup_t ids = {0}; size_t records = 0;
+    mt_id_pool_t ids = {0}; size_t records = 0;
     cJSON_ArrayForEach(item, groups) {
         if (err != MT_OK) { break; }
         mt_hosts_group_t *g = NULL;
@@ -271,7 +263,7 @@ mt_err_t mt_hosts_config_parse_json(const cJSON *j, mt_hosts_config_t *out,
         if (err == MT_OK) { out->groups[out->n_groups++] = g; records += g->n_rules; }
         if (records > MT_HOSTS_MAX_RECORDS) { err = MT_ERR_LIMIT; }
     }
-    mt_lookup_clear(&ids); /* Editor IDs are global within each collection. */
+    mt_id_set_clear(&ids.used); /* Editor IDs are global within each collection. */
     cJSON_ArrayForEach(item, subs) {
         if (err != MT_OK) { break; }
         mt_hosts_subscription_t *s = NULL;
@@ -279,8 +271,7 @@ mt_err_t mt_hosts_config_parse_json(const cJSON *j, mt_hosts_config_t *out,
         if (err == MT_OK) { out->subscriptions[out->n_subscriptions++] = s; records += s->n_rules; }
         if (records > MT_HOSTS_MAX_RECORDS) { err = MT_ERR_LIMIT; }
     }
-    mt_lookup_clear(&ids);
-    if (err == MT_OK) { err = mt_hosts_config_check_limits(out); }
+    mt_id_set_clear(&ids.used);
     if (err != MT_OK) {
         if (message && size) { snprintf(message, size, "Invalid domain addresses: check IDs, names, rule types/patterns, IPv4/IPv6 addresses, download interfaces and duplicate records"); }
         mt_hosts_config_clear(out); return err;
@@ -442,22 +433,17 @@ mt_err_t mt_hosts_sub_merge_overrides(mt_hosts_subscription_t *next, const mt_ho
     }
     return err;
 }
-static mt_err_t reserve_id(mt_lookup_t *ids, mt_id_t id) {
-    bool inserted = false;
-    mt_err_t err = mt_lookup_put(ids, id.b, sizeof(id.b), 0, &inserted);
-    return err != MT_OK ? err : inserted ? MT_OK : MT_ERR_EXIST;
-}
 mt_err_t mt_hosts_sub_reconcile(const mt_hosts_subscription_t *s, mt_hosts_record_t **rules,
                                 size_t count, const mt_hosts_config_t *existing) {
-    mt_lookup_t previous = {0}, overrides = {0}, ids = {0};
+    mt_lookup_t previous = {0}, overrides = {0};
     pair_key_t key;
     mt_id_pool_t pool = {0};
-    mt_err_t err = mt_lookup_reserve(&ids, s->n_rules);
+    mt_err_t err = mt_id_set_reserve(&pool.used, s->n_rules);
     for (size_t i = 0; err == MT_OK && i < existing->n_subscriptions; i++) {
         const mt_hosts_subscription_t *source = existing->subscriptions[i];
-        err = reserve_id(&ids, source->id);
+        err = mt_id_set_add(&pool.used, source->id);
         for (size_t k = 0; err == MT_OK && k < source->n_rules; k++) {
-            err = reserve_id(&ids, source->rules[k]->id);
+            err = mt_id_set_add(&pool.used, source->rules[k]->id);
         }
     }
     if (err == MT_OK) { err = mt_lookup_reserve(&previous, s->n_rules); }
@@ -480,14 +466,14 @@ mt_err_t mt_hosts_sub_reconcile(const mt_hosts_subscription_t *s, mt_hosts_recor
         } else {
             /* Every previous row and source ID is already reserved, including
              * survivors that appear later in the new list. */
-            err = reserve_id(&ids, rules[i]->id);
-            if (err == MT_ERR_EXIST) { err = mt_id_pool_unique(&ids, &pool, &rules[i]->id); }
+            err = mt_id_set_add(&pool.used, rules[i]->id);
+            if (err == MT_ERR_EXIST) { err = mt_id_pool_unique(&pool, NULL, &rules[i]->id); }
         }
         if (mt_lookup_get(&overrides, key.bytes, key.len, &found)) {
             rules[i]->enable = s->overrides[found]->enable;
         }
     }
-    mt_lookup_clear(&previous); mt_lookup_clear(&overrides); mt_lookup_clear(&ids);
+    mt_lookup_clear(&previous); mt_lookup_clear(&overrides); mt_id_set_clear(&pool.used);
     return err;
 }
 
@@ -510,7 +496,7 @@ mt_err_t mt_hosts_config_check_limits(const mt_hosts_config_t *c) {
     }
     mt_err_t err = MT_OK; size_t count = 0;
     for (size_t kind = 0; kind < 2 && err == MT_OK; kind++) {
-        mt_lookup_t ids = {0};
+        mt_id_set_t ids = {0};
         size_t n = kind ? c->n_subscriptions : c->n_groups;
         if (n > MT_HOSTS_MAX_RECORDS) { err = MT_ERR_LIMIT; break; }
         for (size_t i = 0; i < n; i++) {
@@ -527,17 +513,17 @@ mt_err_t mt_hosts_config_check_limits(const mt_hosts_config_t *c) {
             size_t rules = kind ? sub->n_rules : group->n_rules;
             if (rules > MT_HOSTS_MAX_RECORDS - count) { err = MT_ERR_LIMIT; break; }
             count += rules;
-            err = reserve_id(&ids, *id);
+            err = mt_id_set_add(&ids, *id);
             for (size_t r = 0; err == MT_OK && r < rules; r++) {
                 if ((kind && !sub->rules[r]) || (!kind && !group->rules[r])) {
                     err = MT_ERR_INVAL; break;
                 }
                 mt_id_t row = kind ? sub->rules[r]->id : group->rules[r]->id;
-                err = reserve_id(&ids, row);
+                err = mt_id_set_add(&ids, row);
             }
             if (err != MT_OK) { break; }
         }
-        mt_lookup_clear(&ids);
+        mt_id_set_clear(&ids);
     }
     return err;
 }

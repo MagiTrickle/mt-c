@@ -207,6 +207,8 @@ void mt_group_clear_rules(mt_group_t *g);
  * replace a changed row before releasing the previous reference. */
 mt_err_t mt_group_share_rules(mt_group_t *dst, const mt_group_t *source);
 mt_err_t mt_group_add_rule(mt_group_t *g, mt_rule_t *r); /* takes ownership */
+mt_err_t mt_group_collect_rule_ids(const mt_group_t *group, mt_id_set_t *ids, bool unique);
+mt_err_t mt_group_check_rule_ids(const mt_group_t *group);
 
 mt_sub_rule_t *mt_sub_rule_new(void);
 void mt_sub_rule_free(mt_sub_rule_t *r);
@@ -256,6 +258,7 @@ void mt_config_clear(mt_config_t *c);
  * same chain/ipset names, so their ordered jumps collapse into one.
  * Checks cross-source IDs only; returns MT_ERR_EXIST on a collision. */
 mt_err_t mt_config_check_route_id_collisions(const mt_config_t *c);
+mt_err_t mt_config_check_subscription_ids(const mt_config_t *c, const mt_id_set_t *group_ids);
 mt_err_t mt_config_add_group(mt_config_t *c, mt_group_t *g);
 /* Frees c->groups[idx] and shifts the remaining pointers down (idx must
  * be < c->n_groups). */

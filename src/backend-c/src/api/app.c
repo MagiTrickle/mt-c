@@ -469,13 +469,8 @@ mt_ruleset_t *mt_app_find_group_by_id(const mt_app_t *app, mt_id_t id) {
 }
 
 static mt_err_t validate_group_rule_ids(const mt_group_t *group) {
-    mt_lookup_t ids = {0}; mt_err_t err = MT_OK;
-    for (size_t i = 0; i < group->n_rules; i++) {
-        bool inserted;
-        err = mt_lookup_put(&ids, group->rules[i]->id.b, sizeof(group->rules[i]->id.b), i, &inserted);
-        if (err != MT_OK || !inserted) { if (err == MT_OK) { err = MT_ERR_INVAL; } break; }
-    }
-    mt_lookup_clear(&ids); return err;
+    mt_err_t err = mt_group_check_rule_ids(group);
+    return err == MT_ERR_EXIST ? MT_ERR_INVAL : err;
 }
 
 /* Validate/stage the whole request before altering live state. A single
@@ -488,7 +483,7 @@ mt_err_t mt_app_replace_groups(mt_app_t *app, mt_group_t **groups, size_t n) {
     app_nf_enter(app);
     mt_err_t err = MT_OK;
     mt_config_t replacement = {0};
-    mt_lookup_t ids = {0};
+    mt_id_set_t ids = {0};
     mt_ruleset_t **next = n ? calloc(n, sizeof(*next)) : NULL;
     bool *reused = n ? calloc(n, sizeof(*reused)) : NULL;
     bool *rebound = n ? calloc(n, sizeof(*rebound)) : NULL;
@@ -502,9 +497,7 @@ mt_err_t mt_app_replace_groups(mt_app_t *app, mt_group_t **groups, size_t n) {
         same_order = mt_id_equal(groups[i]->id, app->cfg->groups[i]->id);
     }
     for (size_t i = 0; i < n; i++) {
-        bool inserted;
-        err = mt_lookup_put(&ids, groups[i]->id.b, sizeof(groups[i]->id.b), i, &inserted);
-        if (err == MT_OK && !inserted) { err = MT_ERR_EXIST; }
+        err = mt_id_set_add(&ids, groups[i]->id);
         if (err == MT_OK) { err = validate_group_rule_ids(groups[i]); }
         if (err == MT_OK) { err = mt_route_normalize(app->cfg, groups[i]->profile, &groups[i]->iface); }
         if (err != MT_OK) { goto done; }
@@ -525,10 +518,7 @@ mt_err_t mt_app_replace_groups(mt_app_t *app, mt_group_t **groups, size_t n) {
     }
     /* The full candidate must not reuse a subscription's netfilter ID.
      * Detect conflicts before disabling or replacing any live group. */
-    mt_config_t cross_view = *app->cfg;
-    cross_view.groups = replacement.groups;
-    cross_view.n_groups = n;
-    err = mt_config_check_route_id_collisions(&cross_view);
+    err = mt_config_check_subscription_ids(app->cfg, &ids);
     if (err != MT_OK) { goto done; }
     if (app->pipeline) {
         mt_config_t view = *app->cfg;
@@ -600,7 +590,7 @@ done:
     free(replacement.groups);
     for (size_t i = 0; i < n; i++) { mt_group_free(groups[i]); }
     free(groups); free(reused); free(rebound); free(was_enabled);
-    mt_lookup_clear(&ids); mt_ruleset_snapshot_free(snapshot);
+    mt_id_set_clear(&ids); mt_ruleset_snapshot_free(snapshot);
     app_nf_leave(app); return err;
 }
 

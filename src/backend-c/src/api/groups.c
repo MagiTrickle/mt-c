@@ -9,6 +9,7 @@
 
 #include "magitrickle/id.h"
 #include "magitrickle/id_pool.h"
+#include "magitrickle/lookup.h"
 #include "magitrickle/rules_json.h"
 #include "magitrickle/log.h"
 
@@ -56,31 +57,19 @@ static mt_err_t fill_rule_fields(mt_rule_t *rule, const cJSON *req) {
     return MT_OK;
 }
 
-/* Lenient reuse, matches Go's RuleFromReq: an "id" that matches one of
- * baseline_rules keeps that identity; any other case (absent id, or an id
- * that matches nothing in baseline) silently gets a fresh random id -- Go
- * does not treat an unmatched id here as an error. Used for CreateRule,
- * PutRule's body-less fields (id ignored entirely there, see below), and
- * GroupReq's nested "rules" array. Returns NULL on OOM. */
-static mt_err_t index_rules(mt_lookup_t *index, mt_rule_t **rules, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        mt_err_t err = mt_lookup_put(index, rules[i]->id.b, sizeof(rules[i]->id.b), i, NULL);
-        if (err != MT_OK) { return err; }
-    }
-    return MT_OK;
-}
-
-static mt_err_t rule_from_index(const cJSON *req, const mt_lookup_t *baseline,
-                                 mt_lookup_t *used, mt_id_pool_t *pool, bool strict,
-                                 mt_rule_t **out) {
+/* Strict bulk rule PUT rejects unknown IDs. Nested group bodies and
+ * single creates assign a new ID instead. Neither can reuse a fresh draw
+ * as if it had been part of the original group. */
+static mt_err_t rule_from_index(const cJSON *req, const mt_id_set_t *baseline,
+                                 mt_id_pool_t *pool, bool strict, mt_rule_t **out) {
     *out = NULL;
     mt_id_t id; bool has_id;
     mt_err_t err = parse_optional_id(req, "id", &id, &has_id);
     if (strict && err != MT_OK) { return err; }
-    bool found = err == MT_OK && has_id && mt_lookup_get(baseline, id.b, sizeof(id.b), NULL);
+    bool found = err == MT_OK && has_id && mt_id_set_has(baseline, id);
     if (strict && has_id && !found) { return MT_ERR_NOENT; }
     if (!found) {
-        err = mt_id_pool_unique(used, pool, &id);
+        err = mt_id_pool_unique(pool, baseline, &id);
         if (err != MT_OK) { return err; }
     }
     mt_rule_t *rule = mt_rule_new();
@@ -90,6 +79,24 @@ static mt_err_t rule_from_index(const cJSON *req, const mt_lookup_t *baseline,
     if (err != MT_OK) { mt_rule_free(rule); return err; }
     *out = rule;
     return MT_OK;
+}
+
+static mt_err_t build_rules(const cJSON *array, const mt_group_t *existing, bool strict,
+                            mt_group_t *out) {
+    mt_id_set_t baseline = {0};
+    mt_id_pool_t pool = {0};
+    mt_err_t err = existing ? mt_group_collect_rule_ids(existing, &baseline, false) : MT_OK;
+    const cJSON *item;
+    cJSON_ArrayForEach(item, array) {
+        if (err != MT_OK) { break; }
+        mt_rule_t *rule = NULL;
+        err = rule_from_index(item, &baseline, &pool, strict, &rule);
+        if (err == MT_OK) { err = mt_group_add_rule(out, rule); }
+        if (err != MT_OK) { mt_rule_free(rule); break; }
+    }
+    mt_id_set_clear(&baseline);
+    mt_id_set_clear(&pool.used);
+    return err;
 }
 
 static mt_err_t replace_rule_fields(mt_rule_t **slot, const cJSON *req) {
@@ -209,18 +216,7 @@ static mt_err_t group_from_req(mt_app_t *app, const cJSON *req, const mt_group_t
             *err_msg = "invalid rules";
             return MT_ERR_INVAL;
         }
-        mt_lookup_t baseline = {0}, used = {0}; mt_id_pool_t pool = {0};
-        err = existing ? index_rules(&baseline, existing->rules, existing->n_rules) : MT_OK;
-        if (err == MT_OK && existing) { err = index_rules(&used, existing->rules, existing->n_rules); }
-        const cJSON *item;
-        cJSON_ArrayForEach(item, rules_j) {
-            if (err != MT_OK) { break; }
-            mt_rule_t *r = NULL;
-            err = rule_from_index(item, &baseline, &used, &pool, false, &r);
-            if (err == MT_OK) { err = mt_group_add_rule(group, r); }
-            if (err != MT_OK) { mt_rule_free(r); break; }
-        }
-        mt_lookup_clear(&baseline); mt_lookup_clear(&used);
+        err = build_rules(rules_j, existing, false, group);
         if (err != MT_OK) { mt_group_free(group); return err; }
     } else if (existing) {
         err = mt_group_share_rules(group, existing);
@@ -536,18 +532,8 @@ static void handle_put_rules(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
 
     mt_group_t *group = mt_ruleset_group_mut(rs);
     mt_group_t built = {0};
-    mt_lookup_t baseline = {0}, used = {0}; mt_id_pool_t pool = {0};
-    mt_err_t err = index_rules(&baseline, group->rules, group->n_rules);
-    if (err == MT_OK) { err = index_rules(&used, group->rules, group->n_rules); }
-    const cJSON *item;
-    cJSON_ArrayForEach(item, rules_j) {
-        if (err != MT_OK) { break; }
-        mt_rule_t *rule = NULL;
-        err = rule_from_index(item, &baseline, &used, &pool, true, &rule);
-        if (err == MT_OK) { err = mt_group_add_rule(&built, rule); }
-        if (err != MT_OK) { mt_rule_free(rule); break; }
-    }
-    mt_lookup_clear(&baseline); mt_lookup_clear(&used); cJSON_Delete(json);
+    mt_err_t err = build_rules(rules_j, group, true, &built);
+    cJSON_Delete(json);
     if (err != MT_OK) {
         mt_group_clear_rules(&built);
         mt_http_res_write_error(res, err == MT_ERR_NOENT ? 404 : 400,
@@ -572,12 +558,14 @@ static void handle_create_rule(mt_http_req_t *req, mt_http_res_t *res, void *ud)
         return;
     }
     mt_group_t *group = mt_ruleset_group_mut(rs);
-    mt_lookup_t baseline = {0}, used = {0}; mt_id_pool_t pool = {0};
+    mt_id_set_t baseline = {0};
+    mt_id_pool_t pool = {0};
     mt_rule_t *rule = NULL;
-    mt_err_t build_err = index_rules(&baseline, group->rules, group->n_rules);
-    if (build_err == MT_OK) { build_err = index_rules(&used, group->rules, group->n_rules); }
-    if (build_err == MT_OK) { build_err = rule_from_index(json, &baseline, &used, &pool, false, &rule); }
-    mt_lookup_clear(&baseline); mt_lookup_clear(&used); cJSON_Delete(json);
+    mt_err_t build_err = mt_group_collect_rule_ids(group, &baseline, false);
+    if (build_err == MT_OK) { build_err = rule_from_index(json, &baseline, &pool, false, &rule); }
+    mt_id_set_clear(&baseline);
+    mt_id_set_clear(&pool.used);
+    cJSON_Delete(json);
     if (build_err != MT_OK) {
         mt_http_res_write_error(res, 500, "out of memory");
         return;
