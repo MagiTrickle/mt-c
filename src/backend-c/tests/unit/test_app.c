@@ -149,6 +149,43 @@ TEST app_single_and_bulk_mutations_reject_cross_source_ids(void) {
     PASS();
 }
 
+static mt_err_t reload_text(mt_app_t *app, const char *yaml) {
+    char path[] = "/tmp/mt-app-reload-XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) { return MT_ERR_IO; }
+    bool ok = write(fd, yaml, strlen(yaml)) == (ssize_t)strlen(yaml);
+    close(fd);
+    mt_err_t err = ok ? mt_app_reload_config(app, path) : MT_ERR_IO;
+    unlink(path);
+    return err;
+}
+
+TEST reload_distinguishes_absent_and_empty_hosts(void) {
+    mt_config_t cfg;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    mt_cache_t *cache = mt_cache_create(0);
+    mt_app_deps_t deps = {.cfg = &cfg, .cache = cache};
+    mt_app_t *app = mt_app_create(&deps);
+    ASSERT(app);
+    ASSERT_EQ(MT_OK, reload_text(app, "configVersion: 0.8\nhosts:\n"
+        "  subscriptions: [{id: aabbccdd, name: Feed, enable: true, url: 'https://example.test/hosts', rules: []}]\n"));
+    ASSERT_EQ(1u, cfg.hosts.n_subscriptions);
+    cfg.hosts.subscriptions[0]->last_check = 123;
+    ASSERT_EQ(MT_OK, reload_text(app, "configVersion: 0.8\n"));
+    ASSERT_EQ(1u, cfg.hosts.n_subscriptions);
+    ASSERT_STR_EQ("Feed", cfg.hosts.subscriptions[0]->name);
+    ASSERT_EQ(123u, cfg.hosts.subscriptions[0]->last_check);
+    ASSERT_EQ(MT_ERR_INVAL, reload_text(app, "configVersion: 0.8\napp: {dnsProxy: {mode: nfqueue}}\n"));
+    ASSERT_EQ(1u, cfg.hosts.n_subscriptions);
+    ASSERT_EQ(123u, cfg.hosts.subscriptions[0]->last_check);
+    ASSERT_EQ(MT_OK, reload_text(app, "configVersion: 0.8\nhosts: {groups: [], subscriptions: []}\n"));
+    ASSERT_EQ(0u, cfg.hosts.n_subscriptions);
+    mt_app_destroy(app);
+    mt_cache_destroy(cache);
+    mt_config_clear(&cfg);
+    PASS();
+}
+
 TEST reload_rejects_collision_with_preserved_group(void) {
     mt_config_t cfg;
     ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
@@ -166,17 +203,11 @@ TEST reload_rejects_collision_with_preserved_group(void) {
                        "subscriptions:\n"
                        "  - id: aabbccdd\n"
                        "    priority: 300\n";
-    char path[] = "/tmp/mt-cross-route-reload-XXXXXX";
-    int fd = mkstemp(path);
-    ASSERT(fd >= 0);
-    ASSERT_EQ((ssize_t)strlen(yaml), write(fd, yaml, strlen(yaml)));
-    close(fd);
-    ASSERT_EQ(MT_ERR_EXIST, mt_app_reload_config(app, path));
+    ASSERT_EQ(MT_ERR_EXIST, reload_text(app, yaml));
     ASSERT_EQ(1u, mt_app_user_group_count(app));
     ASSERT_STR_EQ("retained", mt_ruleset_group(mt_app_user_group_at(app, 0))->name);
     ASSERT_EQ(0u, mt_app_subscription_count(app));
     ASSERT_EQ(MT_OK, mt_config_check_route_id_collisions(&cfg));
-    unlink(path);
 
     mt_app_destroy(app);
     mt_cache_destroy(cache);
@@ -397,6 +428,7 @@ int main(int argc, char **argv) {
     RUN_TEST(add_group_rejects_duplicate_id);
     RUN_TEST(cross_source_ids_rejected_in_app_create);
     RUN_TEST(app_single_and_bulk_mutations_reject_cross_source_ids);
+    RUN_TEST(reload_distinguishes_absent_and_empty_hosts);
     RUN_TEST(reload_rejects_collision_with_preserved_group);
     RUN_TEST(add_group_rejects_duplicate_rule_id);
     RUN_TEST(add_group_while_not_running_does_not_touch_netfilter);

@@ -1316,8 +1316,14 @@ mt_err_t mt_app_reload_config(mt_app_t *app, const char *path) {
     mt_config_t next = {0};
     mt_err_t err = mt_app_config_clone(&next.app, &app->cfg->app);
     if (err == MT_OK) { err = mt_config_clone_profiles(&next, app->cfg); }
-    if (err == MT_OK) { err = mt_hosts_config_clone(&next.hosts, &app->cfg->hosts); }
     if (err == MT_OK) { err = mt_config_load_file(&next, path); }
+    if (err == MT_OK && !next.hosts.present) {
+        if (next.app.dns_proxy.mode == MT_DNS_MODE_NFQUEUE && mt_hosts_config_active(&app->cfg->hosts)) {
+            err = MT_ERR_INVAL;
+        } else {
+            err = mt_hosts_config_clone(&next.hosts, &app->cfg->hosts);
+        }
+    }
     if (err != MT_OK) { mt_config_clear(&next); return err; }
     if (!next.groups_present) {
         for (size_t i = 0; err == MT_OK && i < app->cfg->n_groups; i++) {

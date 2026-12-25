@@ -364,15 +364,22 @@ mt_err_t mt_hosts_config_clone(mt_hosts_config_t *out, const mt_hosts_config_t *
     cJSON *j = mt_hosts_config_json(source, true);
     if (!j) { return MT_ERR_NOMEM; }
     mt_err_t err = mt_hosts_config_parse_json(j, out, true, NULL, 0); cJSON_Delete(j);
-    if (err == MT_OK) {
-        out->present = source->present;
-        for (size_t i = 0; i < out->n_subscriptions; i++) {
-            out->subscriptions[i]->revision = source->subscriptions[i]->revision;
-            out->subscriptions[i]->last_check = source->subscriptions[i]->last_check;
-            out->subscriptions[i]->sync_pending = source->subscriptions[i]->sync_pending;
-        }
+    if (err != MT_OK) { return err; }
+    if (out->n_subscriptions != source->n_subscriptions) {
+        mt_hosts_config_clear(out); return MT_ERR_STATE;
     }
-    return err;
+    out->present = source->present;
+    for (size_t i = 0; i < out->n_subscriptions; i++) {
+        mt_hosts_subscription_t *dst = out->subscriptions[i];
+        const mt_hosts_subscription_t *src = source->subscriptions[i];
+        if (!dst || !src || !mt_id_equal(dst->id, src->id)) {
+            mt_hosts_config_clear(out); return MT_ERR_STATE;
+        }
+        dst->revision = src->revision;
+        dst->last_check = src->last_check;
+        dst->sync_pending = src->sync_pending;
+    }
+    return MT_OK;
 }
 
 static mt_err_t override_set(mt_hosts_subscription_t *s, mt_lookup_t *index, size_t *capacity,
