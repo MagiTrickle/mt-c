@@ -143,6 +143,28 @@ TEST failed_group_fill_keeps_old_model_and_sets(void) {
     fixture_clear(&f); PASS();
 }
 
+TEST reordered_subscription_only_advances_last_check(void) {
+    fixture_t f; ASSERT(fixture_init(&f));
+    mt_subscription_t *sub = f.cfg.subscriptions[0];
+    mt_sub_rule_t **live = sub->rules;
+    sub->last_update = 1000;
+    size_t before, after; (void)mt_fake_ipset_nl_calls(f.sub, &before);
+    runtime_builds = 0;
+    const char *body = "IP-CIDR6,2001:db8::1/128\nIP-CIDR,192.0.2.1/32\n";
+    bool changed;
+    ASSERT_EQ(MT_OK, apply_subscription_body(f.app, sub, 2000, sub->url, body, &changed));
+    ASSERT_FALSE(changed);
+    ASSERT_EQ(2000u, sub->last_check);
+    ASSERT_EQ(1000u, sub->last_update);
+    ASSERT_EQ(MT_OK, apply_subscription_body(f.app, sub, 3000, "https://new.test", body, &changed));
+    ASSERT(changed); ASSERT_STR_EQ("https://new.test", sub->url);
+    ASSERT_EQ(3000u, sub->last_check);
+    ASSERT_EQ(1000u, sub->last_update);
+    ASSERT(live == sub->rules); ASSERT_EQ(0u, runtime_builds);
+    (void)mt_fake_ipset_nl_calls(f.sub, &after); ASSERT_EQ(before, after);
+    fixture_clear(&f); PASS();
+}
+
 TEST fetched_subscription_changes_only_its_contents_and_keeps_unrelated_set(void) {
     fixture_t f; ASSERT(fixture_init(&f));
     mt_ruleset_t *old = mt_app_subscription_ruleset_at(f.app, 0);
@@ -154,7 +176,7 @@ TEST fetched_subscription_changes_only_its_contents_and_keeps_unrelated_set(void
     mt_sub_rule_t **fresh; size_t n;
     ASSERT_EQ(MT_OK, mt_sub_parse_rules("IP-CIDR,192.0.2.2/32\nIP-CIDR6,2001:db8::2/128\n", &fresh, &n));
     bool changed = false;
-    ASSERT_EQ(MT_OK, apply_subscription_rules(f.app, f.cfg.subscriptions[0]->id, 2000,
+    ASSERT_EQ(MT_OK, apply_subscription_rules(f.app, f.cfg.subscriptions[0], 2000,
                                               f.cfg.subscriptions[0]->url, fresh, n, &changed));
     ASSERT(changed); ASSERT(old == mt_app_subscription_ruleset_at(f.app, 0));
     ASSERT(other == mt_app_subscription_ruleset_at(f.app, 1));
@@ -175,11 +197,39 @@ TEST failed_subscription_fill_preserves_live_model_and_old_rules(void) {
     ASSERT_EQ(MT_OK, mt_sub_parse_rules("IP-CIDR,192.0.2.2/32\nIP-CIDR6,2001:db8::2/128\n", &fresh, &n));
     mt_fake_ipset_nl_fail_after(f.sub, FAKE_IPSET_CALL_ADD, 1, MT_ERR_IO);
     bool changed;
-    ASSERT_EQ(MT_ERR_IO, apply_subscription_rules(f.app, f.cfg.subscriptions[0]->id, 2000,
-                                                  f.cfg.subscriptions[0]->url, fresh, n, &changed));
+    ASSERT_EQ(MT_ERR_IO, apply_subscription_rules(f.app, f.cfg.subscriptions[0], 2000,
+                                                  "https://new.test", fresh, n, &changed));
+    ASSERT_STR_EQ("https://example.test/list", f.cfg.subscriptions[0]->url);
+    ASSERT_EQ(0u, f.cfg.subscriptions[0]->last_check);
     ASSERT(old_rules == f.cfg.subscriptions[0]->rules); ASSERT(model == mt_ruleset_group(rs));
     ASSERT_EQ(0u, f.cfg.subscriptions[0]->last_update); CHECK_CALL(expect_address(rs, 1));
     ASSERT_EQ(2u, mt_fake_ipset_nl_set_count(f.sub));
+    fixture_clear(&f); PASS();
+}
+
+TEST failed_batch_restores_rules_and_timestamps_for_all_subscriptions(void) {
+    fixture_t f; ASSERT(fixture_init(&f));
+    const char *body[] = {"IP-CIDR,192.0.2.2/32", "IP-CIDR,192.0.2.8/32"};
+    mt_sub_rule_t **original[2];
+    sub_update_t updates[2];
+    for (size_t i = 0; i < 2; i++) {
+        mt_subscription_t *sub = f.cfg.subscriptions[i];
+        original[i] = sub->rules;
+        sub->last_check = 1000; sub->last_update = 500;
+        mt_sub_rule_t **fresh; size_t n;
+        ASSERT_EQ(MT_OK, mt_sub_parse_rules(body[i], &fresh, &n));
+        ASSERT_EQ(MT_OK, prepare_update(&updates[i], sub, fresh, n));
+        ASSERT(updates[i].changed);
+    }
+    mt_fake_ipset_nl_fail_next(f.unchanged, FAKE_IPSET_CALL_ADD, MT_ERR_IO);
+    bool changed;
+    ASSERT_EQ(MT_ERR_IO, apply_updates(f.app, updates, 2, 2000, &changed));
+    for (size_t i = 0; i < 2; i++) {
+        mt_subscription_t *sub = f.cfg.subscriptions[i];
+        ASSERT(original[i] == sub->rules);
+        ASSERT_EQ(1000u, sub->last_check); ASSERT_EQ(500u, sub->last_update);
+        CHECK_CALL(expect_address(mt_app_subscription_ruleset_at(f.app, i), i ? 9 : 1));
+    }
     fixture_clear(&f); PASS();
 }
 
@@ -223,17 +273,33 @@ TEST subscription_snapshot_failure_happens_before_kernel_or_model_apply(void) {
     ASSERT_EQ(MT_OK, mt_sub_parse_rules("IP-CIDR,192.0.2.2/32\nIP-CIDR6,2001:db8::2/128\n", &fresh, &n));
     (void)mt_fake_ipset_nl_calls(f.sub, &before);
     bool changed; fail_snapshot = true;
-    ASSERT_EQ(MT_ERR_NOMEM, apply_subscription_rules(f.app, f.cfg.subscriptions[0]->id, 2000,
+    ASSERT_EQ(MT_ERR_NOMEM, apply_subscription_rules(f.app, f.cfg.subscriptions[0], 2000,
                                                      f.cfg.subscriptions[0]->url, fresh, n, &changed));
     fail_snapshot = false;
     (void)mt_fake_ipset_nl_calls(f.sub, &after); ASSERT_EQ(before, after);
     ASSERT_EQ(0u, published_snapshots); ASSERT(model == mt_ruleset_group(rs));
     ASSERT(old_rules == f.cfg.subscriptions[0]->rules); CHECK_CALL(expect_address(rs, 1));
     ASSERT_EQ(MT_OK, mt_sub_parse_rules("IP-CIDR,192.0.2.2/32\nIP-CIDR6,2001:db8::2/128\n", &fresh, &n));
-    ASSERT_EQ(MT_OK, apply_subscription_rules(f.app, f.cfg.subscriptions[0]->id, 2000,
+    ASSERT_EQ(MT_OK, apply_subscription_rules(f.app, f.cfg.subscriptions[0], 2000,
                                               f.cfg.subscriptions[0]->url, fresh, n, &changed));
     ASSERT_EQ(1u, published_snapshots); CHECK_CALL(expect_address(rs, 2));
     f.app->pipeline = NULL; mt_dns_pipeline_destroy(pipeline); fixture_clear(&f); PASS();
+}
+
+TEST failed_removal_restores_the_original_subscription_order(void) {
+    fixture_t f; ASSERT(fixture_init(&f));
+    mt_subscription_t *first = f.cfg.subscriptions[0], *last = f.cfg.subscriptions[1];
+    f.app->pipeline = mt_dns_pipeline_create(f.cache, 0, NULL, NULL); ASSERT(f.app->pipeline);
+    fail_snapshot = true;
+    for (size_t i = 0; i < 2; i++) {
+        bool found;
+        ASSERT_EQ(MT_ERR_NOMEM, mt_app_remove_subscription_by_id(f.app, i ? last->id : first->id, &found));
+        ASSERT(found); ASSERT_EQ(2u, f.cfg.n_subscriptions);
+        ASSERT(first == f.cfg.subscriptions[0] && last == f.cfg.subscriptions[1]);
+    }
+    fail_snapshot = false;
+    mt_dns_pipeline_destroy(f.app->pipeline); f.app->pipeline = NULL;
+    fixture_clear(&f); PASS();
 }
 
 typedef struct reader_probe { mt_app_t *app; bool excluded; unsigned observed; } reader_probe_t;
@@ -291,11 +357,14 @@ GREATEST_MAIN_DEFS();
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(subscription_snapshot_failure_happens_before_kernel_or_model_apply);
+    RUN_TEST(failed_removal_restores_the_original_subscription_order);
     RUN_TEST(content_apply_holds_app_mutex_and_publishes_only_after_success);
     RUN_TEST(bulk_group_contents_keep_live_ruleset_and_route);
     RUN_TEST(failed_group_fill_keeps_old_model_and_sets);
+    RUN_TEST(reordered_subscription_only_advances_last_check);
     RUN_TEST(fetched_subscription_changes_only_its_contents_and_keeps_unrelated_set);
     RUN_TEST(failed_subscription_fill_preserves_live_model_and_old_rules);
+    RUN_TEST(failed_batch_restores_rules_and_timestamps_for_all_subscriptions);
     RUN_TEST(batch_retry_preserves_the_unchanged_middle_subscription);
     GREATEST_MAIN_END();
 }
