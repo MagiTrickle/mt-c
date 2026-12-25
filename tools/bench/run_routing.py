@@ -34,7 +34,7 @@ CASES = {
     "a": 1_500_000, "miss": 1_500_000, "multi": 300_000,
     "multiglob": 4000, "multiregex": 700, "chain": 100_000, "rotate": 32_768, "fanin": 1200,
     "cache": 5, "aliases": 4, "snapshot": 15, "domains": 15, "json": 4,
-    "groups": 400_000, "journal": 600_000, "groupedit": 4, "groupfull": 3,
+    "groups": 400_000, "journal": 600_000, "groupedit": 4, "groupfull": 3, "subedit": 4,
     "regex": 1500, "wildcard": 5000, "manual": 5000, "keyword": 5000,
     "refresh": 4, "reordered": 4, "hosts": 2, "hostsedit": 2, "hostsbuild": 5,
     "sync": 6, "exact": 10, "static": 25,
@@ -52,23 +52,25 @@ def build(tree, binary, journal):
     if journal:
         flags.append("-DHAVE_JOURNAL_MATCH")
     inputs = ["src/netfilter/ruleset.c", "tests/unit/fake_ipset_nl.h",
-              "src/api/app.c", "src/api/hosts_app.inc"]
+              "src/api/app.c", "src/api/hosts_app.inc", "src/api/subscriptions_api.c"]
+    adapters = []
     if "mt_sub_prepare_refresh(" not in (tree / "include/magitrickle/subparse.h").read_text():
         flags.append("-DLEGACY_SUB_REFRESH")
     if (tree / "src/api/rules_json.c").exists():
         sources.append("src/api/rules_json.c")
         inputs.append("src/api/groups.c")
+        adapters.append(str(HARNESS.with_name("subscription_request.c")))
     else:
         flags.append("-DLEGACY_RULES_JSON")
-        inputs.append("src/api/subscriptions_api.c")
-    if (tree / "src/netfilter/subnet.h").exists():
-        inputs.append("src/netfilter/subnet.h")
+    for header in ("src/netfilter/subnet.h", "src/api/rule_request.h"):
+        if (tree / header).exists():
+            inputs.append(header)
     inputs.extend(sources)
     inputs.extend(str(file.relative_to(tree)) for file in (tree / "include").rglob("*.h"))
     digest = hashlib.sha256()
     for path in sorted(inputs):
         digest.update(path.encode() + b"\0" + hashlib.sha256((tree / path).read_bytes()).digest())
-    base = ["gcc", *flags, str(HARNESS), *sources, "-lpcre2-8", "-lcjson", "-lpthread", "-lm"]
+    base = ["gcc", *flags, str(HARNESS), *adapters, *sources, "-lpcre2-8", "-lcjson", "-lpthread", "-lm"]
     subprocess.run([*base, "-o", binary], check=True, cwd=tree)
     wrap = ["-Wl,--wrap=" + f for f in ("malloc", "calloc", "realloc", "strdup")]
     subprocess.run([*base, "-DCOUNT_ALLOCATIONS", *wrap, "-o", str(binary) + "-count"],
@@ -89,7 +91,7 @@ def run(args, directory):
                   for tree in trees.values())
     unsupported = set() if journal else {"journal"}
     if not all((tree / "src/api/rules_json.c").exists() for tree in trees.values()):
-        unsupported.update(("groupedit", "groupfull"))
+        unsupported.update(("groupedit", "groupfull", "subedit"))
     if args.cases and unsupported.intersection(args.cases):
         raise SystemExit("baseline does not support: " + ", ".join(sorted(unsupported.intersection(args.cases))))
     hashes = {key: build(tree, directory / key, journal) for key, tree in trees.items()}
@@ -102,6 +104,7 @@ def run(args, directory):
         "cpu": args.cpu, "pairs": args.pairs, "libc": platform.libc_ver(),
         "compiler": subprocess.check_output(["gcc", "--version"], text=True).splitlines()[0],
         "harness_sha256": hashlib.sha256(HARNESS.read_bytes()).hexdigest(),
+        "request_adapter_sha256": hashlib.sha256(HARNESS.with_name("subscription_request.c").read_bytes()).hexdigest(),
         "allocation_header_sha256": hashlib.sha256(HARNESS.with_name("bench_allocations.h").read_bytes()).hexdigest(),
         "backend_inputs_sha256": hashes,
         "scope": "Linux host, process CPU, VmHWM including setup, fake netfilter transport",

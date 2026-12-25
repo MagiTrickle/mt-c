@@ -422,29 +422,69 @@ static void subscription(size_t iterations, const char *mode)
 
 /* Time the loop-owned part of a refresh after the worker parsed 100k rows.
  * Both paths restore IDs and apply one explicit exception per 100 rules. */
-static void refresh(size_t iterations, bool reverse)
+static mt_subscription_t *subscription_fixture(size_t n, mt_sub_rule_t **fresh, bool reverse)
 {
-    const size_t n = 100000;
     mt_subscription_t *sub = mt_subscription_new();
-    mt_sub_rule_t **fresh = calloc(n, sizeof(*fresh));
-    CHECK(sub && fresh);
+    CHECK(sub);
     for (size_t i = 0; i < n; i++) {
         char text[64];
         snprintf(text, sizeof(text), "host%zu.example.org", i);
-        mt_sub_rule_t *old = mt_sub_rule_new(), *row = mt_sub_rule_new();
-        CHECK(old && row && mt_subscription_add_rule(sub, old) == MT_OK);
-        fresh[reverse ? n - 1 - i : i] = row;
-        CHECK(mt_strset(&old->rule, text) == MT_OK && mt_strset(&row->rule, text) == MT_OK);
-        CHECK(mt_strset(&old->type, MT_RULE_NAMESPACE) == MT_OK);
-        CHECK(mt_strset(&row->type, MT_RULE_NAMESPACE) == MT_OK);
+        mt_sub_rule_t *old = mt_sub_rule_new();
+        CHECK(old && mt_subscription_add_rule(sub, old) == MT_OK);
+        CHECK(mt_strset(&old->rule, text) == MT_OK && mt_strset(&old->type, MT_RULE_NAMESPACE) == MT_OK);
         uint32_t id = (uint32_t)i + 1;
         memcpy(old->id.b, &id, sizeof(id));
-        id += (uint32_t)n;
-        memcpy(row->id.b, &id, sizeof(id));
-        row->enable = true;
         old->enable = i % 100 != 0;
         if (!old->enable) { CHECK(mt_subscription_override_set(sub, text, NULL, 0) == MT_OK); }
+        if (fresh) {
+            mt_sub_rule_t *row = mt_sub_rule_new();
+            CHECK(row && mt_strset(&row->rule, text) == MT_OK && mt_strset(&row->type, MT_RULE_NAMESPACE) == MT_OK);
+            fresh[reverse ? n - 1 - i : i] = row;
+            id += (uint32_t)n;
+            memcpy(row->id.b, &id, sizeof(id));
+            row->enable = true;
+        }
     }
+    return sub;
+}
+
+#ifndef LEGACY_RULES_JSON
+mt_err_t bench_subscription_request(mt_app_t *, const cJSON *, const mt_subscription_t *, mt_subscription_t **);
+
+static void subscription_edit(size_t iterations)
+{
+    mt_config_t cfg = {0};
+    mt_app_t app = {.cfg = &cfg};
+    mt_subscription_t *sub = subscription_fixture(100000, NULL, false);
+    const size_t last = sub->n_rules - 1;
+    char id[MT_ID_STR_LEN], text[512];
+    mt_id_format(sub->rules[last]->id, id);
+    snprintf(text, sizeof(text), "{\"interface\":\"blackhole\",\"url\":\"https://example.org/list\","
+        "\"ruleChanges\":[{\"id\":\"%s\",\"rule\":\"%s\",\"type\":\"namespace\",\"enable\":false,"
+        "\"previousType\":\"namespace\",\"previousEnable\":true}]}", id, sub->rules[last]->rule);
+    cJSON *body = cJSON_Parse(text);
+    CHECK(body);
+    begin();
+    for (size_t i = 0; i < iterations; i++) {
+        mt_subscription_t *next = NULL;
+        CHECK(bench_subscription_request(&app, body, sub, &next) == MT_OK);
+        CHECK(next && next->n_rules == sub->n_rules && next->n_overrides == 1001);
+        CHECK(!next->rules[last]->enable && sub->rules[last]->enable && sub->n_overrides == 1000);
+        CHECK(mt_id_equal(next->rules[last]->id, sub->rules[last]->id));
+        mt_subscription_free(next);
+    }
+    end();
+    cJSON_Delete(body);
+    mt_subscription_free(sub);
+}
+#endif
+
+static void refresh(size_t iterations, bool reverse)
+{
+    const size_t n = 100000;
+    mt_sub_rule_t **fresh = calloc(n, sizeof(*fresh));
+    CHECK(fresh);
+    mt_subscription_t *sub = subscription_fixture(n, fresh, reverse);
     begin();
     for (size_t k = 0; k < iterations; k++) {
         bool changed;
@@ -636,6 +676,8 @@ int main(int argc, char **argv)
     } else if (!strcmp(mode, "hosts") || !strcmp(mode, "hostsedit") || !strcmp(mode, "hostsbuild")) {
         hosts(iterations, mode);
 #ifndef LEGACY_RULES_JSON
+    } else if (!strcmp(mode, "subedit")) {
+        subscription_edit(iterations);
     } else if (!strcmp(mode, "groupedit") || !strcmp(mode, "groupfull")) {
         group_body(iterations, !strcmp(mode, "groupedit"));
 #endif

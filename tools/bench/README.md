@@ -25,7 +25,8 @@ For recent workloads use
 `python3 tools/bench/run_routing.py --baseline 216466b --cpu 2 --pairs 7 --output /tmp/backend.json`.
 Use `--cases` to select workloads. At 100,000 rows, `groupedit` and `groupfull`
 stage and validate a compact edit or full group from parsed JSON, without
-kernel writes or persistence. `refresh` and `reordered` reconcile parsed
+kernel writes or persistence. `subedit` stages a compact edit of the last
+subscription rule. `refresh` and `reordered` reconcile parsed
 subscriptions with 1,000 overrides. `hosts` and `hostsedit` parse and apply
 unchanged or changed Hosts downloads without network I/O. `hostsbuild`
 isolates snapshot construction. `groups` and `journal` match across 16 groups.
