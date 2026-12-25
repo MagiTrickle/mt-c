@@ -330,6 +330,37 @@ TEST regex_workspace_preserves_captures_between_different_rules(void)
     PASS();
 }
 
+TEST indexed_rule_ids_follow_the_lookup_that_matched(void)
+{
+    mt_matcher_t *m = mt_matcher_new();
+    ASSERT(m);
+    const mt_id_t exact = {{1}}, suffix = {{2}}, glob = {{3}}, regex = {{4}}, other = {{5}};
+    ASSERT_EQ(MT_OK, mt_matcher_add_rule(m, "namespace", "example.org", suffix));
+    ASSERT_EQ(MT_OK, mt_matcher_add_rule(m, "domain", "api.example.org", exact));
+    ASSERT_EQ(MT_OK, mt_matcher_add_rule(m, "domain", "api.example.org", other));
+    ASSERT_EQ(MT_OK, mt_matcher_add_rule(m, "namespace", "example.org", other));
+    ASSERT_EQ(MT_OK, mt_matcher_add_rule(m, "wildcard", "@mtc:*news*", glob));
+    ASSERT_EQ(MT_OK, mt_matcher_add_rule(m, "regex", "^cdn[0-9]+\\.", regex));
+    /* Exercise growth of both indexes before reading their stored IDs. */
+    for (unsigned i = 0; i < 64; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "test%u.net", i);
+        ASSERT_EQ(MT_OK, mt_matcher_add_rule(m, "domain", name, other));
+        ASSERT_EQ(MT_OK, mt_matcher_add_rule(m, "namespace", name, other));
+    }
+    const mt_id_t *id = mt_matcher_find_rule(m, "api.example.org");
+    ASSERT(id && mt_id_equal(*id, exact));
+    id = mt_matcher_find_rule(m, "news.example.org");
+    ASSERT(id && mt_id_equal(*id, suffix));
+    id = mt_matcher_find_rule(m, "NEWS.example.net");
+    ASSERT(id && mt_id_equal(*id, glob));
+    id = mt_matcher_find_rule(m, "cdn42.example.net");
+    ASSERT(id && mt_id_equal(*id, regex));
+    ASSERT(!mt_matcher_find_rule(m, "none.example.net"));
+    mt_matcher_free(m);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -347,5 +378,6 @@ int main(int argc, char **argv)
     RUN_TEST(invalid_regex_never_matches);
     RUN_TEST(subnet_types_never_match);
     RUN_TEST(group_index_matches_like_rules);
+    RUN_TEST(indexed_rule_ids_follow_the_lookup_that_matched);
     GREATEST_MAIN_END();
 }

@@ -23,6 +23,7 @@ typedef struct mt_system_ctx {
     mt_app_t *app;
     mt_settings_t *settings; /* controller survives runtime reconstruction */
     mt_dns_query_log_t *query_log; /* nullable in system API tests */
+    const mt_dns_pipeline_t *dns_pipeline; /* borrowed while serving the journal */
     mt_dns_clients_t *dns_clients; /* optional loop-owned device label cache */
     /* Same meaning as mt_groups_ctx_t's fields (groups.h): used for
      * SaveConfig; NULL config_path makes the handler a no-op write

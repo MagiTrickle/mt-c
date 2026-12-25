@@ -64,14 +64,6 @@ static void *moving_realloc(void *ptr, size_t size)
     return next;
 }
 
-static char *moving_strdup(const char *s)
-{
-    size_t n = strlen(s) + 1;
-    char *copy = moving_malloc(n);
-    if (copy) { memcpy(copy, s, n); }
-    return copy;
-}
-
 /* Rename public definitions so the normal make test library can be linked
  * unchanged. Header prototypes are renamed too, before its first inclusion. */
 #define mt_rule_matcher_new compact_rule_new
@@ -82,16 +74,16 @@ static char *moving_strdup(const char *s)
 #define mt_matcher_free compact_matcher_free
 #define mt_matcher_add compact_matcher_add
 #define mt_matcher_match compact_matcher_match
+#define mt_matcher_add_rule compact_matcher_add_rule
+#define mt_matcher_find_rule compact_matcher_find_rule
 #define malloc moving_malloc
 #define calloc moving_calloc
 #define realloc moving_realloc
-#define strdup moving_strdup
 #define free moving_free
 #include "../../src/rules/match.c"
 #undef malloc
 #undef calloc
 #undef realloc
-#undef strdup
 #undef free
 #undef mt_rule_matcher_new
 #undef mt_rule_matcher_free
@@ -101,6 +93,8 @@ static char *moving_strdup(const char *s)
 #undef mt_matcher_free
 #undef mt_matcher_add
 #undef mt_matcher_match
+#undef mt_matcher_add_rule
+#undef mt_matcher_find_rule
 
 #define trie_node legacy_trie_node
 #define trie_node_t legacy_trie_node_t
@@ -133,7 +127,7 @@ static void same_match(const ns_trie_t *current, const legacy_ns_trie_t *old,
                          const char *name)
 {
     bool want = legacy_ns_match(old, name);
-    bool got = ns_trie_match(current, name);
+    bool got = ns_trie_find(current, name);
     if (got != want) { fprintf(stderr, "namespace mismatch for '%s'\n", name); }
     CHECK(got == want);
 }
@@ -155,10 +149,10 @@ static void exhaustive_small_names(void)
         ns_trie_t current = {0}; legacy_ns_trie_t old = {0};
         char pattern[32], name[32];
         word(r, pattern);
-        CHECK(ns_trie_insert(&current, pattern) == MT_OK);
+        CHECK(ns_trie_insert(&current, pattern, (mt_id_t){0}) == MT_OK);
         CHECK(legacy_ns_insert(&old, pattern) == MT_OK);
         size_t calls = allocation_calls;
-        CHECK(ns_trie_insert(&current, pattern) == MT_OK);
+        CHECK(ns_trie_insert(&current, pattern, (mt_id_t){0}) == MT_OK);
         CHECK(allocation_calls == calls); /* duplicates need no allocation */
         for (size_t q = 0; q < 1093; q++) { /* every word of length <=6 */
             word(q, name);
@@ -195,7 +189,7 @@ static void random_sets_and_order(void)
         for (size_t i = 0; i < 64; i++) { random_name(patterns[i], sizeof(patterns[i])); }
         for (size_t j = 0; j < 64; j++) {
             size_t i = run % 2 ? 63 - j : j;
-            CHECK(ns_trie_insert(&current, patterns[i]) == MT_OK);
+            CHECK(ns_trie_insert(&current, patterns[i], (mt_id_t){0}) == MT_OK);
             CHECK(legacy_ns_insert(&old, patterns[i]) == MT_OK);
             same_match(&current, &old, patterns[i]);
             snprintf(query, sizeof(query), "sub.%s", patterns[i]);
@@ -215,20 +209,20 @@ static void every_large_rule_survives_growth(void)
     char pattern[96], query[128];
     for (size_t i = 0; i < 20000; i++) {
         snprintf(pattern, sizeof(pattern), "host%zu.site%zu.tld%zu", i, i / 8, i % 31);
-        CHECK(ns_trie_insert(&current, pattern) == MT_OK);
+        CHECK(ns_trie_insert(&current, pattern, (mt_id_t){0}) == MT_OK);
         CHECK(legacy_ns_insert(&old, pattern) == MT_OK);
         memset(pattern, 'X', sizeof(pattern)); /* index owns its label bytes */
     }
     size_t calls = allocation_calls;
     for (size_t i = 0; i < 20000; i++) {
         snprintf(pattern, sizeof(pattern), "host%zu.site%zu.tld%zu", i, i / 8, i % 31);
-        CHECK(ns_trie_match(&current, pattern));
+        CHECK(ns_trie_find(&current, pattern));
         same_match(&current, &old, pattern);
         snprintf(query, sizeof(query), "child.%s", pattern);
-        CHECK(ns_trie_match(&current, query));
+        CHECK(ns_trie_find(&current, query));
         same_match(&current, &old, query);
         snprintf(query, sizeof(query), "host%zu.site%zu.tld%zu", i, i / 8, (i + 1) % 31);
-        CHECK(!ns_trie_match(&current, query));
+        CHECK(!ns_trie_find(&current, query));
         same_match(&current, &old, query);
     }
     CHECK(allocation_calls == calls); /* no query-path allocation */
@@ -243,18 +237,18 @@ static void hash_collisions_are_not_matches(void)
     for (size_t i = 0; i < 10; i++) {
         char filler[32];
         snprintf(filler, sizeof(filler), "filler%zu", i);
-        CHECK(ns_trie_insert(&current, filler) == MT_OK);
+        CHECK(ns_trie_insert(&current, filler, (mt_id_t){0}) == MT_OK);
     }
     CHECK(current.child_count == 9); /* exercise hashing, not the small fanout path */
-    CHECK(ns_trie_insert(&current, one) == MT_OK);
-    CHECK(ns_trie_match(&current, one));
-    CHECK(!ns_trie_match(&current, two));
-    CHECK(ns_trie_insert(&current, two) == MT_OK);
-    CHECK(ns_trie_match(&current, one) && ns_trie_match(&current, two));
-    CHECK(ns_trie_insert(&current, "shared.first") == MT_OK);
-    CHECK(ns_trie_insert(&current, "other.second") == MT_OK);
-    CHECK(!ns_trie_match(&current, "shared.second"));
-    CHECK(!ns_trie_match(&current, "other.first"));
+    CHECK(ns_trie_insert(&current, one, (mt_id_t){0}) == MT_OK);
+    CHECK(ns_trie_find(&current, one));
+    CHECK(!ns_trie_find(&current, two));
+    CHECK(ns_trie_insert(&current, two, (mt_id_t){0}) == MT_OK);
+    CHECK(ns_trie_find(&current, one) && ns_trie_find(&current, two));
+    CHECK(ns_trie_insert(&current, "shared.first", (mt_id_t){0}) == MT_OK);
+    CHECK(ns_trie_insert(&current, "other.second", (mt_id_t){0}) == MT_OK);
+    CHECK(!ns_trie_find(&current, "shared.second"));
+    CHECK(!ns_trie_find(&current, "other.first"));
     ns_trie_clear(&current);
     CHECK(live_blocks == 0);
 }
@@ -265,18 +259,18 @@ static void long_labels_and_deep_names(void)
     char *long_name = malloc(70001);
     CHECK(long_name != NULL);
     memset(long_name, 'x', 70000); long_name[70000] = '\0';
-    CHECK(ns_trie_insert(&current, long_name) == MT_OK);
+    CHECK(ns_trie_insert(&current, long_name, (mt_id_t){0}) == MT_OK);
     CHECK(legacy_ns_insert(&old, long_name) == MT_OK);
-    CHECK(ns_trie_match(&current, long_name));
+    CHECK(ns_trie_find(&current, long_name));
     same_match(&current, &old, long_name);
     long_name[69999] = 'y';
-    CHECK(!ns_trie_match(&current, long_name));
+    CHECK(!ns_trie_find(&current, long_name));
     same_match(&current, &old, long_name);
     clear_pair(&current, &old);
     /* Destruction is iterative in the compact representation. */
     for (size_t i = 0; i < 70000; i++) { long_name[i] = i % 2 ? '.' : 'a'; }
-    CHECK(ns_trie_insert(&current, long_name) == MT_OK);
-    CHECK(ns_trie_match(&current, long_name));
+    CHECK(ns_trie_insert(&current, long_name, (mt_id_t){0}) == MT_OK);
+    CHECK(ns_trie_find(&current, long_name));
     ns_trie_clear(&current);
     free(long_name);
     CHECK(live_blocks == 0 && live_bytes == 0);
@@ -412,7 +406,7 @@ static void compact_storage_bound(void)
     char name[64];
     for (size_t i = 0; i < 100000; i++) {
         snprintf(name, sizeof(name), "host%zu.bench.example.com", i);
-        CHECK(ns_trie_insert(&current, name) == MT_OK);
+        CHECK(ns_trie_insert(&current, name, (mt_id_t){0}) == MT_OK);
     }
     CHECK(current.n_nodes == 100003);
     /* Counts requested payload bytes, not RSS or allocator metadata. */

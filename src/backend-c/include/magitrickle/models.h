@@ -68,8 +68,11 @@ typedef struct mt_group {
  * in the iptables compiler. Both initial enable and rebuild use this key. */
 _Static_assert(MT_PRIORITY_MAX <= (UINT16_MAX - 1u) / 2u,
                "routing priority key must fit in uint16_t");
+static inline uint16_t mt_routing_order(uint16_t priority, bool from_subscription) {
+    return (uint16_t)(2u * priority + (from_subscription ? 0u : 1u));
+}
 static inline uint16_t mt_group_routing_order(const mt_group_t *g) {
-    return (uint16_t)(2u * g->priority + (g->from_subscription ? 0u : 1u));
+    return mt_routing_order(g->priority, g->from_subscription);
 }
 
 typedef struct mt_sub_rule {
