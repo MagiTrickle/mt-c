@@ -705,13 +705,15 @@ mt_err_t mt_config_add_subscription(mt_config_t *c, mt_subscription_t *s)
     return MT_OK;
 }
 
-void mt_config_remove_subscription_by_index(mt_config_t *c, size_t idx)
+mt_subscription_t *mt_config_detach_subscription(mt_config_t *c, size_t idx)
 {
-    mt_subscription_free(c->subscriptions[idx]);
-    for (size_t i = idx; i + 1 < c->n_subscriptions; i++) {
-        c->subscriptions[i] = c->subscriptions[i + 1];
-    }
+    mt_subscription_t *removed = c->subscriptions[idx];
     c->n_subscriptions--;
+    if (idx < c->n_subscriptions) {
+        memmove(c->subscriptions + idx, c->subscriptions + idx + 1,
+                (c->n_subscriptions - idx) * sizeof(*c->subscriptions));
+    }
+    return removed;
 }
 
 void mt_config_clear_subscriptions(mt_config_t *c)

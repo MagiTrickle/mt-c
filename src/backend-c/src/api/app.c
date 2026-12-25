@@ -825,7 +825,7 @@ static mt_err_t mt_app_add_subscription_unlocked(mt_app_t *app, mt_subscription_
 
     err = rebuild_subscription_rulesets(app, NULL);
     if (err != MT_OK) {
-        mt_config_remove_subscription_by_index(app->cfg, idx);
+        mt_subscription_free(mt_config_detach_subscription(app->cfg, idx));
         mt_err_t rollback_err = rebuild_subscription_rulesets(app, NULL);
         if (rollback_err != MT_OK) {
             MT_ERROR("failed to rollback subscription rulesets: %s", mt_err_str(rollback_err));
@@ -907,22 +907,20 @@ mt_err_t mt_app_replace_subscriptions(mt_app_t *app, mt_subscription_t **subs, s
 
 static mt_err_t mt_app_remove_subscription_by_id_unlocked(mt_app_t *app, mt_id_t id, bool *out_found) {
     size_t idx = subscription_index(app, id);
-    if (idx == app->cfg->n_subscriptions) {
+    if (idx >= app->cfg->n_subscriptions) {
         *out_found = false;
         return MT_OK;
     }
     *out_found = true;
 
-    mt_subscription_t **slot = &app->cfg->subscriptions[idx];
-    mt_subscription_t *removed = *slot;
-    size_t tail = (app->cfg->n_subscriptions - idx - 1) * sizeof(*slot);
-    memmove(slot, slot + 1, tail);
-    app->cfg->n_subscriptions--;
+    mt_subscription_t *removed = mt_config_detach_subscription(app->cfg, idx);
 
     mt_err_t err = rebuild_subscription_rulesets(app, NULL);
     if (err != MT_OK) {
         /* Removing an entry kept the original capacity. Restore in place. */
-        memmove(slot + 1, slot, tail);
+        mt_subscription_t **slot = app->cfg->subscriptions + idx;
+        size_t tail = app->cfg->n_subscriptions - idx;
+        if (tail) { memmove(slot + 1, slot, tail * sizeof(*slot)); }
         *slot = removed;
         app->cfg->n_subscriptions++;
         mt_err_t rollback_err = rebuild_subscription_rulesets(app, NULL);
