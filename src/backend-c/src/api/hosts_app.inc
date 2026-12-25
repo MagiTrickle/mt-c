@@ -2,11 +2,17 @@
  * and their immutable index before publishing; no kernel rebuild is needed. */
 const mt_hosts_config_t *mt_app_hosts_config(const mt_app_t *app) { return &app->cfg->hosts; }
 
-const mt_hosts_subscription_t *mt_app_hosts_subscription(const mt_app_t *app, mt_id_t id) {
-    for (size_t i = 0; i < app->cfg->hosts.n_subscriptions; i++) {
-        if (mt_id_equal(app->cfg->hosts.subscriptions[i]->id, id)) { return app->cfg->hosts.subscriptions[i]; }
+static size_t hosts_subscription_index(const mt_hosts_config_t *config, mt_id_t id) {
+    for (size_t i = 0; i < config->n_subscriptions; i++) {
+        if (mt_id_equal(config->subscriptions[i]->id, id)) { return i; }
     }
-    return NULL;
+    return config->n_subscriptions;
+}
+
+const mt_hosts_subscription_t *mt_app_hosts_subscription(const mt_app_t *app, mt_id_t id) {
+    const mt_hosts_config_t *config = &app->cfg->hosts;
+    size_t i = hosts_subscription_index(config, id);
+    return i < config->n_subscriptions ? config->subscriptions[i] : NULL;
 }
 
 mt_err_t mt_app_hosts_answer(const mt_dns_msg_t *request, mt_dns_msg_t **reply, void *userdata) {
@@ -14,14 +20,29 @@ mt_err_t mt_app_hosts_answer(const mt_dns_msg_t *request, mt_dns_msg_t **reply, 
     return mt_hosts_answer(app->hosts_snapshot, request, reply);
 }
 
+/* Downloads supply fresh IDs. Editor saves must keep the cached IDs but
+ * may reorder rows and change enable flags. */
+static bool same_hosts_rows(const mt_hosts_subscription_t *a, const mt_hosts_subscription_t *b,
+                            bool check_ids) {
+    if (a->n_rules != b->n_rules) { return false; }
+    for (size_t i = 0; i < a->n_rules; i++) {
+        const mt_hosts_record_t *x = a->rules[i], *y = b->rules[i];
+        if ((check_ids && !mt_id_equal(x->id, y->id)) ||
+            strcmp(x->rule, y->rule) || strcmp(x->address, y->address)) { return false; }
+    }
+    return true;
+}
+
 static mt_err_t hosts_cache_is_current(const mt_hosts_subscription_t *previous,
                                        const mt_hosts_subscription_t *incoming) {
     if (previous->last_update != incoming->last_update || previous->n_rules != incoming->n_rules) {
         return MT_ERR_AGAIN;
     }
+    if (same_hosts_rows(previous, incoming, true)) { return MT_OK; }
     /* Timestamps have one-second precision. Compare the source-owned cache
      * too, while allowing editor ordering and enable-only changes. */
-    mt_lookup_t ids = {0}; mt_err_t err = MT_OK;
+    mt_lookup_t ids = {0};
+    mt_err_t err = mt_lookup_reserve(&ids, previous->n_rules);
     for (size_t i = 0; err == MT_OK && i < previous->n_rules; i++) {
         const mt_hosts_record_t *row = previous->rules[i];
         err = mt_lookup_put(&ids, row->id.b, sizeof(row->id.b), i, NULL);
@@ -42,15 +63,15 @@ mt_err_t mt_app_hosts_replace(mt_app_t *app, mt_hosts_config_t *incoming, bool s
         for (size_t i = 0; i < candidate.n_subscriptions; i++) {
             mt_hosts_subscription_t *sub = candidate.subscriptions[i];
             const mt_hosts_subscription_t *previous = mt_app_hosts_subscription(app, sub->id);
-            if (previous && !strcmp(previous->url, sub->url)) {
+            if (previous && strcmp(previous->url, sub->url)) { previous = NULL; }
+            if (previous) {
                 mt_err_t current = hosts_cache_is_current(previous, sub);
                 if (current != MT_OK) { return current; }
             }
-            mt_err_t err = mt_hosts_sub_merge_overrides(sub,
-                previous && !strcmp(previous->url, sub->url) ? previous : NULL);
+            mt_err_t err = mt_hosts_sub_merge_overrides(sub, previous);
             if (err != MT_OK) { return err; }
             sub->revision = app->next_hosts_revision + i + 1;
-            sub->last_check = previous && !strcmp(previous->url, sub->url) ? previous->last_check : 0;
+            sub->last_check = previous ? previous->last_check : 0;
             sub->sync_pending = false;
         }
     } else { candidate.groups = incoming->groups; candidate.n_groups = incoming->n_groups; }
@@ -83,74 +104,86 @@ typedef struct hosts_sync_job {
     void *ud;
 } hosts_sync_job_t;
 
-static void hosts_sync_finished(void *userdata, mt_err_t err, mt_hosts_record_t **rules, size_t count) {
-    hosts_sync_job_t *job = userdata;
-    mt_hosts_subscription_t *current = (mt_hosts_subscription_t *)mt_app_hosts_subscription(job->app, job->id);
-    bool changed = false;
-    if (!current) { err = MT_ERR_NOENT; }
-    else if (current->revision != job->revision) { err = MT_ERR_STATE; }
-    else {
-        current->sync_pending = false;
-        if (err == MT_OK) {
-            mt_hosts_config_t next = {0};
-            /* Clone just this source; other subscriptions remain borrowed and
-             * edits during the download are protected by its revision. */
-            mt_hosts_config_t one = {.subscriptions = &current, .n_subscriptions = 1};
-            err = mt_hosts_config_clone(&next, &one);
-            mt_hosts_subscription_t *replacement = err == MT_OK ? next.subscriptions[0] : NULL;
-            if (err == MT_OK) {
-                err = mt_hosts_sub_refresh_reserved(replacement, rules, count, &job->app->cfg->hosts);
-                if (err == MT_OK) { rules = NULL; count = 0; }
-            }
-            mt_hosts_snapshot_t *snapshot = NULL;
-            mt_hosts_subscription_t **items = NULL;
-            mt_hosts_config_t candidate = job->app->cfg->hosts;
-            if (err == MT_OK) {
-                items = malloc(candidate.n_subscriptions * sizeof(*items));
-                if (!items) { err = MT_ERR_NOMEM; }
-            }
-            size_t position = 0;
-            if (err == MT_OK) {
-                memcpy(items, candidate.subscriptions, candidate.n_subscriptions * sizeof(*items));
-                while (position < candidate.n_subscriptions && items[position] != current) { position++; }
-                if (position == candidate.n_subscriptions) { err = MT_ERR_STATE; }
-                else {
-                    replacement->last_check = replacement->last_update = (uint32_t)job->now;
-                    replacement->sync_pending = false;
-                    items[position] = replacement; candidate.subscriptions = items;
-                    err = mt_hosts_config_check_limits(&candidate);
-                    if (err == MT_OK) { err = mt_hosts_snapshot_build(&candidate, &snapshot); }
-                }
-            }
-            if (err == MT_OK) {
-                job->app->cfg->hosts.subscriptions[position] = replacement;
-                next.subscriptions[0] = NULL; next.n_subscriptions = 0;
-                mt_hosts_subscription_free(current);
-                mt_hosts_snapshot_free(job->app->hosts_snapshot); job->app->hosts_snapshot = snapshot; snapshot = NULL;
-                changed = true;
-            }
-            free(items); mt_hosts_snapshot_free(snapshot); mt_hosts_config_clear(&next);
-        }
+/* Only the row array changes. Borrow subscriptions and metadata until the
+ * detached snapshot is complete, then publish both together on the loop. */
+static mt_err_t apply_hosts_rows(mt_app_t *app, size_t position, mt_hosts_record_t **rows, size_t n) {
+    mt_hosts_config_t candidate = app->cfg->hosts;
+    mt_hosts_subscription_t *current = candidate.subscriptions[position];
+    mt_hosts_subscription_t next = *current;
+    next.rules = rows;
+    next.n_rules = n;
+    if (same_hosts_rows(current, &next, false)) {
+        mt_hosts_records_free(rows, n);
+        return MT_OK;
     }
-    mt_hosts_records_free(rules, count);
-    job->done(job->ud, job->id, err, changed); free(job);
+
+    mt_err_t err = mt_hosts_sub_reconcile(current, rows, n, &candidate);
+    if (err != MT_OK) { return err; }
+    size_t bytes = candidate.n_subscriptions * sizeof(*candidate.subscriptions);
+    mt_hosts_subscription_t **items = malloc(bytes);
+    if (!items) { return MT_ERR_NOMEM; }
+    memcpy(items, candidate.subscriptions, bytes);
+    items[position] = &next;
+    candidate.subscriptions = items;
+    mt_hosts_snapshot_t *snapshot = NULL;
+    err = mt_hosts_config_check_limits(&candidate);
+    if (err == MT_OK) { err = mt_hosts_snapshot_build(&candidate, &snapshot); }
+    free(items);
+    if (err != MT_OK) { return err; }
+
+    mt_hosts_records_free(current->rules, current->n_rules);
+    current->rules = rows;
+    current->n_rules = n;
+    mt_hosts_snapshot_free(app->hosts_snapshot);
+    app->hosts_snapshot = snapshot;
+    return MT_OK;
 }
 
-mt_err_t mt_app_hosts_sync(mt_app_t *app, mt_sub_fetcher_t *fetcher, mt_id_t id,
-                          int64_t now, const char *fetch_iface_override,
-                          mt_app_sync_done_fn done, void *ud) {
+static void hosts_sync_finished(void *userdata, mt_err_t err, mt_hosts_record_t **rules, size_t count) {
+    hosts_sync_job_t *job = userdata;
+    mt_hosts_config_t *config = &job->app->cfg->hosts;
+    size_t pos = hosts_subscription_index(config, job->id);
+    if (pos == config->n_subscriptions) { err = MT_ERR_NOENT; }
+    else if (config->subscriptions[pos]->revision != job->revision) { err = MT_ERR_STATE; }
+    else {
+        mt_hosts_subscription_t *current = config->subscriptions[pos];
+        current->sync_pending = false;
+        if (err == MT_OK) {
+            err = apply_hosts_rows(job->app, pos, rules, count);
+            if (err == MT_OK) {
+                current->last_check = current->last_update = (uint32_t)job->now;
+                current->overrides_present = true;
+            }
+        }
+    }
+    if (err != MT_OK) { mt_hosts_records_free(rules, count); }
+    job->done(job->ud, job->id, err, err == MT_OK);
+    free(job);
+}
+
+static mt_err_t submit_hosts_sync(mt_app_t *app, mt_sub_fetcher_t *fetcher, mt_hosts_subscription_t *sub,
+                                  int64_t now, const char *fetch_iface_override,
+                                  mt_app_sync_done_fn done, void *ud) {
     if (!done || !fetcher || now < 0 || (uint64_t)now > UINT32_MAX) { return MT_ERR_INVAL; }
-    mt_hosts_subscription_t *sub = (mt_hosts_subscription_t *)mt_app_hosts_subscription(app, id);
     if (!sub) { return MT_ERR_NOENT; }
     if (sub->sync_pending) { return MT_ERR_STATE; }
     hosts_sync_job_t *job = calloc(1, sizeof(*job));
     if (!job) { return MT_ERR_NOMEM; }
-    *job = (hosts_sync_job_t){.app = app, .id = id, .revision = sub->revision, .now = now, .done = done, .ud = ud};
+    *job = (hosts_sync_job_t){.app = app, .id = sub->id, .revision = sub->revision, .now = now, .done = done, .ud = ud};
     const char *iface = fetch_iface_override ? fetch_iface_override : sub->fetch_iface;
     mt_err_t err = mt_sub_fetcher_submit_hosts(fetcher, sub->url, iface, hosts_sync_finished, job);
     if (err != MT_OK) { free(job); return err; }
     sub->sync_pending = true; sub->last_check = (uint32_t)now;
     return MT_OK;
+}
+
+mt_err_t mt_app_hosts_sync(mt_app_t *app, mt_sub_fetcher_t *fetcher, mt_id_t id,
+                          int64_t now, const char *fetch_iface_override,
+                          mt_app_sync_done_fn done, void *ud) {
+    mt_hosts_config_t *config = &app->cfg->hosts;
+    size_t i = hosts_subscription_index(config, id);
+    mt_hosts_subscription_t *sub = i < config->n_subscriptions ? config->subscriptions[i] : NULL;
+    return submit_hosts_sync(app, fetcher, sub, now, fetch_iface_override, done, ud);
 }
 
 mt_err_t mt_app_hosts_sync_due(mt_app_t *app, mt_sub_fetcher_t *fetcher,
@@ -165,7 +198,7 @@ mt_err_t mt_app_hosts_sync_due(mt_app_t *app, mt_sub_fetcher_t *fetcher,
         if (!sub->enable || !sub->interval || sub->sync_pending) { continue; }
         uint32_t checked = sub->last_check > sub->last_update ? sub->last_check : sub->last_update;
         if (checked && (now < checked || (uint64_t)(now - checked) < sub->interval)) { continue; }
-        mt_err_t err = mt_app_hosts_sync(app, fetcher, sub->id, now, NULL, done, ud);
+        mt_err_t err = submit_hosts_sync(app, fetcher, sub, now, NULL, done, ud);
         if (err != MT_OK) {
             if (result == MT_OK) { result = err; }
             if (err == MT_ERR_LIMIT) { app->next_hosts_due_index = index; return err; }

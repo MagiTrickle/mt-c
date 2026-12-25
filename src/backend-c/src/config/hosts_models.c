@@ -1,6 +1,7 @@
 #include "magitrickle/hosts_json.h"
 #include "magitrickle/models.h"
 #include "magitrickle/lookup.h"
+#include "magitrickle/id_pool.h"
 #include "magitrickle/rand.h"
 
 #include <arpa/inet.h>
@@ -101,9 +102,18 @@ static bool object_valid(const cJSON *j) {
     }
     return true;
 }
-static mt_err_t pair_key(const char *domain, const char *address, char key[320]) {
-    int n = snprintf(key, 320, "%s|%s", domain, address);
-    return n < 0 || n >= 320 ? MT_ERR_LIMIT : MT_OK;
+typedef struct pair_key {
+    unsigned char bytes[320];
+    size_t len;
+} pair_key_t;
+
+static mt_err_t pair_key(const char *domain, const char *address, pair_key_t *key) {
+    size_t dn = strlen(domain) + 1, an = strlen(address);
+    if (dn >= sizeof(key->bytes) || an >= sizeof(key->bytes) - dn) { return MT_ERR_LIMIT; }
+    memcpy(key->bytes, domain, dn);
+    memcpy(key->bytes + dn, address, an);
+    key->len = dn + an;
+    return MT_OK;
 }
 static mt_err_t array_size(const cJSON *j, size_t *n) {
     if (!j) { *n = 0; return MT_OK; }
@@ -181,9 +191,9 @@ static mt_err_t parse_record(const cJSON *j, mt_hosts_record_t **out, mt_lookup_
     if (err == MT_OK) { err = mt_hosts_normalize_domain(&r->rule); }
     if (err == MT_OK) { err = mt_hosts_normalize_address(&r->address, AF_UNSPEC, false); }
     if (err == MT_OK) { err = boolean_value(j, "enable", &r->enable, true); }
-    char key[320]; bool inserted = false;
-    if (err == MT_OK) { err = pair_key(r->rule, r->address, key); }
-    if (err == MT_OK) { err = mt_lookup_put(pairs, key, strlen(key), 0, &inserted); }
+    pair_key_t key; bool inserted = false;
+    if (err == MT_OK) { err = pair_key(r->rule, r->address, &key); }
+    if (err == MT_OK) { err = mt_lookup_put(pairs, key.bytes, key.len, 0, &inserted); }
     if (err == MT_OK && !inserted) { err = MT_ERR_EXIST; }
     if (err != MT_OK) { mt_hosts_record_free(r); return err; }
     *out = r; return MT_OK;
@@ -374,44 +384,51 @@ mt_err_t mt_hosts_config_clone(mt_hosts_config_t *out, const mt_hosts_config_t *
     return err;
 }
 
-static mt_err_t override_set(mt_hosts_subscription_t *s, mt_lookup_t *index,
+static mt_err_t override_set(mt_hosts_subscription_t *s, mt_lookup_t *index, size_t *capacity,
                               const char *domain, const char *address, bool enable) {
-    char key[320]; mt_err_t err = pair_key(domain, address, key);
+    if (enable && !index->len) { return MT_OK; }
+    pair_key_t key; mt_err_t err = pair_key(domain, address, &key);
     size_t found;
     if (err != MT_OK) { return err; }
-    if (mt_lookup_get(index, key, strlen(key), &found)) { s->overrides[found]->enable = enable; return MT_OK; }
+    if (mt_lookup_get(index, key.bytes, key.len, &found)) { s->overrides[found]->enable = enable; return MT_OK; }
     if (enable) { return MT_OK; } /* enabled is the source default, not an exception */
     if (s->n_overrides >= MT_HOSTS_MAX_RECORDS) { return MT_ERR_LIMIT; }
     mt_hosts_override_t *o = calloc(1, sizeof(*o));
     if (!o) { return MT_ERR_NOMEM; }
     err = mt_strset(&o->rule, domain);
     if (err == MT_OK) { err = mt_strset(&o->address, address); }
-    mt_hosts_override_t **items = err == MT_OK ? realloc(s->overrides, (s->n_overrides + 1) * sizeof(*items)) : NULL;
-    if (err == MT_OK && !items) { err = MT_ERR_NOMEM; }
+    if (err == MT_OK && s->n_overrides == *capacity) {
+        size_t cap = *capacity ? *capacity * 2 : 8;
+        if (cap > MT_HOSTS_MAX_RECORDS) { cap = MT_HOSTS_MAX_RECORDS; }
+        mt_hosts_override_t **items = realloc(s->overrides, cap * sizeof(*items));
+        if (!items) { err = MT_ERR_NOMEM; }
+        else { s->overrides = items; *capacity = cap; }
+    }
     if (err != MT_OK) { free(o->rule); free(o->address); free(o); return err; }
-    s->overrides = items; o->enable = enable;
-    err = mt_lookup_put(index, key, strlen(key), s->n_overrides, NULL);
+    o->enable = enable;
+    err = mt_lookup_put(index, key.bytes, key.len, s->n_overrides, NULL);
     if (err != MT_OK) { free(o->rule); free(o->address); free(o); return err; }
     s->overrides[s->n_overrides++] = o; return MT_OK;
 }
 mt_err_t mt_hosts_sub_merge_overrides(mt_hosts_subscription_t *next, const mt_hosts_subscription_t *old) {
     mt_lookup_t index = {0}; mt_err_t err = MT_OK;
-    char key[320];
+    size_t capacity = next->n_overrides;
+    pair_key_t key;
     for (size_t i = 0; err == MT_OK && i < next->n_overrides; i++) {
-        err = pair_key(next->overrides[i]->rule, next->overrides[i]->address, key);
+        err = pair_key(next->overrides[i]->rule, next->overrides[i]->address, &key);
         bool inserted = false;
-        if (err == MT_OK) { err = mt_lookup_put(&index, key, strlen(key), i, &inserted); }
+        if (err == MT_OK) { err = mt_lookup_put(&index, key.bytes, key.len, i, &inserted); }
         if (err == MT_OK && !inserted) { err = MT_ERR_EXIST; }
     }
     for (size_t i = 0; err == MT_OK && !next->overrides_present && old && i < old->n_overrides; i++) {
         const mt_hosts_override_t *o = old->overrides[i];
-        err = override_set(next, &index, o->rule, o->address, o->enable);
+        err = override_set(next, &index, &capacity, o->rule, o->address, o->enable);
     }
     /* Enabled is the source default. Re-enabling removes a prior exception;
      * disabled pairs remain known while temporarily absent from the source. */
     for (size_t i = 0; err == MT_OK && i < next->n_rules; i++) {
         const mt_hosts_record_t *r = next->rules[i];
-        err = override_set(next, &index, r->rule, r->address, r->enable);
+        err = override_set(next, &index, &capacity, r->rule, r->address, r->enable);
     }
     mt_lookup_clear(&index);
     if (err == MT_OK) {
@@ -430,12 +447,12 @@ static mt_err_t reserve_id(mt_lookup_t *ids, mt_id_t id) {
     mt_err_t err = mt_lookup_put(ids, id.b, sizeof(id.b), 0, &inserted);
     return err != MT_OK ? err : inserted ? MT_OK : MT_ERR_EXIST;
 }
-mt_err_t mt_hosts_sub_refresh_reserved(mt_hosts_subscription_t *s, mt_hosts_record_t **rules,
-                                       size_t count, const mt_hosts_config_t *existing) {
-    mt_lookup_t previous = {0}, overrides = {0}, ids = {0}; mt_err_t err = MT_OK;
-    char key[320];
-    mt_hosts_config_t one = {.subscriptions = &s, .n_subscriptions = 1};
-    if (!existing) { existing = &one; }
+mt_err_t mt_hosts_sub_reconcile(const mt_hosts_subscription_t *s, mt_hosts_record_t **rules,
+                                size_t count, const mt_hosts_config_t *existing) {
+    mt_lookup_t previous = {0}, overrides = {0}, ids = {0};
+    pair_key_t key;
+    mt_id_pool_t pool = {0};
+    mt_err_t err = mt_lookup_reserve(&ids, s->n_rules);
     for (size_t i = 0; err == MT_OK && i < existing->n_subscriptions; i++) {
         const mt_hosts_subscription_t *source = existing->subscriptions[i];
         err = reserve_id(&ids, source->id);
@@ -443,36 +460,41 @@ mt_err_t mt_hosts_sub_refresh_reserved(mt_hosts_subscription_t *s, mt_hosts_reco
             err = reserve_id(&ids, source->rules[k]->id);
         }
     }
+    if (err == MT_OK) { err = mt_lookup_reserve(&previous, s->n_rules); }
+    if (err == MT_OK) { err = mt_lookup_reserve(&overrides, s->n_overrides); }
     for (size_t i = 0; err == MT_OK && i < s->n_rules; i++) {
-        err = pair_key(s->rules[i]->rule, s->rules[i]->address, key);
-        if (err == MT_OK) { err = mt_lookup_put(&previous, key, strlen(key), i, NULL); }
+        err = pair_key(s->rules[i]->rule, s->rules[i]->address, &key);
+        if (err == MT_OK) { err = mt_lookup_put(&previous, key.bytes, key.len, i, NULL); }
     }
     for (size_t i = 0; err == MT_OK && i < s->n_overrides; i++) {
-        err = pair_key(s->overrides[i]->rule, s->overrides[i]->address, key);
-        if (err == MT_OK) { err = mt_lookup_put(&overrides, key, strlen(key), i, NULL); }
+        err = pair_key(s->overrides[i]->rule, s->overrides[i]->address, &key);
+        if (err == MT_OK) { err = mt_lookup_put(&overrides, key.bytes, key.len, i, NULL); }
     }
     for (size_t i = 0; err == MT_OK && i < count; i++) {
         size_t found;
-        err = pair_key(rules[i]->rule, rules[i]->address, key);
+        err = pair_key(rules[i]->rule, rules[i]->address, &key);
         if (err != MT_OK) { break; }
-        if (mt_lookup_get(&previous, key, strlen(key), &found)) {
+        if (mt_lookup_get(&previous, key.bytes, key.len, &found)) {
             rules[i]->id = s->rules[found]->id;
             rules[i]->enable = s->rules[found]->enable;
+        } else {
+            /* Every previous row and source ID is already reserved, including
+             * survivors that appear later in the new list. */
+            err = reserve_id(&ids, rules[i]->id);
+            if (err == MT_ERR_EXIST) { err = mt_id_pool_unique(&ids, &pool, &rules[i]->id); }
         }
-        if (mt_lookup_get(&overrides, key, strlen(key), &found)) { rules[i]->enable = s->overrides[found]->enable; }
-    }
-    /* All existing collection roots/rows were reserved before assigning new
-     * rows: 32-bit randomness is not a uniqueness guarantee at 100k records. */
-    for (size_t i = 0; err == MT_OK && i < count; i++) {
-        err = pair_key(rules[i]->rule, rules[i]->address, key);
-        if (err != MT_OK || mt_lookup_get(&previous, key, strlen(key), NULL)) { continue; }
-        while (mt_lookup_get(&ids, rules[i]->id.b, sizeof(rules[i]->id.b), NULL)) {
-            err = mt_random_bytes(rules[i]->id.b, sizeof(rules[i]->id.b));
-            if (err != MT_OK) { break; }
+        if (mt_lookup_get(&overrides, key.bytes, key.len, &found)) {
+            rules[i]->enable = s->overrides[found]->enable;
         }
-        if (err == MT_OK) { err = mt_lookup_put(&ids, rules[i]->id.b, sizeof(rules[i]->id.b), 0, NULL); }
     }
     mt_lookup_clear(&previous); mt_lookup_clear(&overrides); mt_lookup_clear(&ids);
+    return err;
+}
+
+mt_err_t mt_hosts_sub_refresh_reserved(mt_hosts_subscription_t *s, mt_hosts_record_t **rules,
+                                       size_t count, const mt_hosts_config_t *existing) {
+    mt_hosts_config_t one = {.subscriptions = &s, .n_subscriptions = 1};
+    mt_err_t err = mt_hosts_sub_reconcile(s, rules, count, existing ? existing : &one);
     if (err != MT_OK) { return err; }
     mt_hosts_records_free(s->rules, s->n_rules); s->rules = rules; s->n_rules = count;
     return MT_OK;

@@ -157,6 +157,52 @@ TEST duplicate_sync_is_rejected_while_dns_and_loop_keep_running(void)
     cleanup(&f); PASS();
 }
 
+TEST unchanged_download_keeps_disabled_rows_and_advances_timestamp(void)
+{
+    fixture_t f; ASSERT(setup(&f, 0, 200, successful_source));
+    ASSERT_EQ(MT_OK, replace(&f, 1, successful_source, 50));
+    mt_hosts_config_t edit = {0};
+    ASSERT_EQ(MT_OK, mt_hosts_config_clone(&edit, &f.cfg.hosts));
+    edit.subscriptions[0]->rules[1]->enable = false;
+    ASSERT_EQ(MT_OK, mt_app_hosts_replace(f.app, &edit, true));
+    mt_hosts_config_clear(&edit);
+    mt_hosts_subscription_t *sub = f.cfg.hosts.subscriptions[0];
+    mt_hosts_record_t **rows = sub->rules;
+    ASSERT_EQ(MT_OK, mt_app_hosts_sync(f.app, f.fetcher, sub->id, 100, NULL, sync_done, &f));
+    ASSERT_EQ(MT_OK, mt_loop_run(f.loop));
+    ASSERT_EQ(1u, f.completed); ASSERT_EQ(MT_OK, f.error); ASSERT(f.changed);
+    sub = f.cfg.hosts.subscriptions[0];
+    ASSERT(sub->rules == rows); ASSERT_FALSE(sub->rules[1]->enable);
+    ASSERT_EQ(1u, sub->n_overrides); ASSERT_EQ(100u, sub->last_update);
+    ASSERT_EQ(100u, sub->last_check); ASSERT_FALSE(sub->sync_pending);
+    cleanup(&f); PASS();
+}
+
+TEST failed_snapshot_keeps_the_live_hosts_answers(void)
+{
+    char *text = malloc(32768); ASSERT(text);
+    size_t off = 0;
+    for (unsigned i = 0; i < 1025; i++) {
+        int len = snprintf(text + off, 32768 - off, "10.0.%u.%u old.test\n", i / 256, i % 256);
+        ASSERT(len > 0 && (size_t)len < 32768 - off);
+        off += (size_t)len;
+    }
+    fixture_t f; ASSERT(setup(&f, 0, 200, text));
+    ASSERT_EQ(MT_OK, replace(&f, 1, "192.0.2.9 old.test\n", 50));
+    mt_hosts_subscription_t *sub = f.cfg.hosts.subscriptions[0];
+    mt_id_t saved = sub->rules[0]->id;
+    ASSERT_EQ(MT_OK, mt_app_hosts_sync(f.app, f.fetcher, sub->id, 100, NULL, sync_done, &f));
+    ASSERT_EQ(MT_OK, mt_loop_run(f.loop));
+    ASSERT_EQ(1u, f.completed); ASSERT_EQ(MT_ERR_LIMIT, f.error); ASSERT_FALSE(f.changed);
+    sub = f.cfg.hosts.subscriptions[0];
+    ASSERT_EQ(50u, sub->last_update); ASSERT_EQ(100u, sub->last_check);
+    ASSERT_EQ(1u, sub->n_rules); ASSERT(mt_id_equal(saved, sub->rules[0]->id));
+    unsigned before = f.dns_ticks;
+    tick(f.loop, &f);
+    ASSERT_EQ(before + 1, f.dns_ticks);
+    cleanup(&f); free(text); PASS();
+}
+
 TEST replace_and_remove_during_download_reject_stale_completion(void)
 {
     for (unsigned remove = 0; remove < 2; remove++) {
@@ -371,6 +417,8 @@ int main(int argc, char **argv)
     GREATEST_MAIN_BEGIN();
     mt_sub_fetch_global_init();
     RUN_TEST(duplicate_sync_is_rejected_while_dns_and_loop_keep_running);
+    RUN_TEST(unchanged_download_keeps_disabled_rows_and_advances_timestamp);
+    RUN_TEST(failed_snapshot_keeps_the_live_hosts_answers);
     RUN_TEST(replace_and_remove_during_download_reject_stale_completion);
     RUN_TEST(malformed_or_unavailable_source_preserves_the_last_good_rules);
     RUN_TEST(due_scheduler_obeys_interval_and_never_duplicates_inflight_work);

@@ -16,6 +16,11 @@ mt_err_t mt_hosts_sub_merge_overrides(mt_hosts_subscription_t *next,
                                      const mt_hosts_subscription_t *previous);
 mt_err_t mt_hosts_sub_refresh(mt_hosts_subscription_t *next,
                              mt_hosts_record_t **rules, size_t count);
+/* Reconcile worker-owned rows against the live editor ID namespace. Does not
+ * publish the rows or transfer ownership. */
+mt_err_t mt_hosts_sub_reconcile(const mt_hosts_subscription_t *current,
+                                mt_hosts_record_t **rules, size_t count,
+                                const mt_hosts_config_t *existing);
 /* Reserve the whole subscription editor's root/row ID namespace on refresh. */
 mt_err_t mt_hosts_sub_refresh_reserved(mt_hosts_subscription_t *next,
                                       mt_hosts_record_t **rules, size_t count,
