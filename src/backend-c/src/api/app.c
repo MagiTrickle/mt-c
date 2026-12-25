@@ -1824,7 +1824,7 @@ static mt_err_t reconcile_routes(mt_app_t *app, const char *interface_name, bool
             if (interface_name && !mt_ruleset_uses_interface(sets[i], interface_name)) {
                 continue;
             }
-            mt_err_t err = mt_ruleset_on_link_up(sets[i]);
+            mt_err_t err = mt_ruleset_reconcile_routes(sets[i]);
             if (err != MT_OK) {
                 const mt_group_t *g = mt_ruleset_group(sets[i]);
                 MT_ERROR("failed to reconcile route: group=%s err=%s", g->name, mt_err_str(err));

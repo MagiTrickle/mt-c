@@ -69,13 +69,8 @@ mt_err_t mt_ipset_to_link_clear_if_disabled(mt_ipset_to_link_t *l);
  * the link is enabled. */
 mt_err_t mt_ipset_to_link_prepare_iptables(mt_ipset_to_link_t *l);
 
-/* Netlink-watcher-driven hooks (matches LinkUpHook/AddrChangeHook).
- * changed_iface_name/changed_ifindex identify which interface the
- * triggering event was about; callers should invoke these for every
- * mt_ipset_to_link_t whose configured RouteInterface() matches, exactly
- * as netlink.go's handleLink/handleAddr iterate the rule-set snapshot. */
-mt_err_t mt_ipset_to_link_on_link_up(mt_ipset_to_link_t *l);
-mt_err_t mt_ipset_to_link_on_addr_change(mt_ipset_to_link_t *l);
+/* Resolve both families against current interface and profile state. */
+mt_err_t mt_ipset_to_link_reconcile_routes(mt_ipset_to_link_t *l);
 
 #ifdef MT_ENTWARE_KN
 void mt_ipset_to_link_set_interface_states(mt_ipset_to_link_t *self, const mt_kn_ifstate_t *state);

@@ -167,11 +167,6 @@ size_t mt_queue_len(mt_queue_t *q)
     return n;
 }
 
-size_t mt_queue_capacity(const mt_queue_t *q)
-{
-    return q->capacity;
-}
-
 uint64_t mt_queue_dropped(mt_queue_t *q)
 {
     pthread_mutex_lock(&q->mu);

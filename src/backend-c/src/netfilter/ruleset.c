@@ -343,17 +343,11 @@ const char *mt_ruleset_active_interface(const mt_ruleset_t *rs, int family) {
     return mt_ipset_to_link_active_interface(rs->ipset_to_link, family);
 }
 
-/* ---- link/addr hooks ------------------------------------------------------ */
-
-mt_err_t mt_ruleset_on_link_up(mt_ruleset_t *rs) {
+mt_err_t mt_ruleset_reconcile_routes(mt_ruleset_t *rs) {
     if (!rs->enabled) { return MT_OK; }
     if (!configured_enabled(rs)) { return MT_OK; }
     if (!rs->ipset_to_link) { return MT_OK; }
-    return mt_ipset_to_link_on_link_up(rs->ipset_to_link);
-}
-
-mt_err_t mt_ruleset_on_addr_change(mt_ruleset_t *rs) {
-    return mt_ruleset_on_link_up(rs);
+    return mt_ipset_to_link_reconcile_routes(rs->ipset_to_link);
 }
 
 /* ---- sync ------------------------------------------------------------------ */

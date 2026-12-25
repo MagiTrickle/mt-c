@@ -187,7 +187,7 @@ static bool setup(void)
 {
     memset(&fx, 0, sizeof(fx)); memset(&d, 0, sizeof(d));
     if (mt_loop_create(&d.loop) != MT_OK) { return false; }
-    return mt_nl_watcher_create_with_routes(d.loop, on_link_up, &d, on_addr_change, &d,
+    return mt_nl_watcher_create_with_routes(d.loop, on_link_change, &d, on_addr_change, &d,
                                             on_route_change, &d, on_netlink_resync, &d,
                                             &d.watcher) == MT_OK;
 }
@@ -254,7 +254,7 @@ TEST lost_and_malformed_events_coalesce_without_periodic_polling(void)
     notify(RTM_DELROUTE, 0, EPOLLIN);
     notify(NLMSG_OVERRUN, 0, EPOLLIN);
     fx.malformed = true; notify(RTM_NEWROUTE, 0, EPOLLIN);
-    on_link_up("tun0", false, &d);
+    on_link_change("tun0", false, &d);
     on_addr_change("tun0", &d);
     ASSERT_EQ(1u, timer_count()); ASSERT_EQ(20u, next_delay());
     ASSERT_EQ(0u, fx.reconciles);
@@ -396,7 +396,7 @@ TEST policy_local_addresses_refresh_only_on_topology_events(void)
     ASSERT_EQ(0u, fx.policy_refreshes);
     cfg.app.keenetic_policy.enabled = true;
     on_addr_change("br0", &d);
-    on_link_up("tun0", false, &d);
+    on_link_change("tun0", false, &d);
     on_netlink_resync(&d);
     ASSERT_EQ(3u, fx.policy_refreshes);
     on_route_change(&d); /* Avoid self-triggered rebuild loops. */
