@@ -127,6 +127,13 @@ static mt_err_t apply_rule_change(mt_rule_t **slot, const cJSON *change) {
     return replace_rule_fields(slot, change);
 }
 
+static size_t rule_index(const mt_group_t *group, mt_id_t id) {
+    for (size_t i = 0; i < group->n_rules; i++) {
+        if (mt_id_equal(group->rules[i]->id, id)) { return i; }
+    }
+    return group->n_rules;
+}
+
 /* Index only requested edits, then visit each row at most once. A duplicate
  * request, missing ID or stale precondition discards the entire candidate. */
 static mt_err_t apply_group_rule_changes(const cJSON *changes, mt_group_t *group) {
@@ -134,6 +141,14 @@ static mt_err_t apply_group_rule_changes(const cJSON *changes, mt_group_t *group
     size_t count = (size_t)cJSON_GetArraySize(changes);
     if (!count) { return MT_OK; }
     if (count > group->n_rules) { return MT_ERR_STATE; }
+    if (count == 1) {
+        const cJSON *only = changes->child;
+        mt_id_t id; bool present;
+        if (parse_optional_id(only, "id", &id, &present) != MT_OK || !present) { return MT_ERR_STATE; }
+        size_t i = rule_index(group, id);
+        if (i == group->n_rules) { return MT_ERR_STATE; }
+        return apply_rule_change(&group->rules[i], only);
+    }
     const cJSON **pending = calloc(count, sizeof(*pending));
     if (!pending) { return MT_ERR_NOMEM; }
     mt_lookup_t index = {0};
@@ -301,12 +316,8 @@ static bool resolve_rule(mt_ruleset_t *rs, mt_http_req_t *req, mt_http_res_t *re
         return false;
     }
     const mt_group_t *g = mt_ruleset_group(rs);
-    for (size_t i = 0; i < g->n_rules; i++) {
-        if (mt_id_equal(g->rules[i]->id, id)) {
-            *out_idx = i;
-            return true;
-        }
-    }
+    *out_idx = rule_index(g, id);
+    if (*out_idx < g->n_rules) { return true; }
     mt_http_res_write_error(res, 404, "rule not exist");
     return false;
 }

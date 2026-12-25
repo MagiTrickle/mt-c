@@ -623,6 +623,10 @@ TEST partial_edits_do_not_mutate_live_rows_on_late_conflict(void) {
     snprintf(first, sizeof(first), "%s", jstr(cJSON_GetArrayItem(rules, 0), "id"));
     snprintf(second, sizeof(second), "%s", jstr(cJSON_GetArrayItem(rules, 1), "id"));
     cJSON_Delete(out);
+    ASSERT_EQ(409, do_request("PUT", path,
+        "{\"interface\":\"blackhole\",\"ruleChanges\":[{}]}", NULL));
+    ASSERT_EQ(409, do_request("PUT", path,
+        "{\"interface\":\"blackhole\",\"ruleChanges\":[{\"id\":\"00000000\"}]}", NULL));
     for (int mode = 0; mode < 3; mode++) {
         char body[1024];
         snprintf(body, sizeof(body),
