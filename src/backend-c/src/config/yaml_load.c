@@ -904,17 +904,18 @@ fail:
     cJSON_Delete(out); return NULL;
 }
 
-mt_err_t mt_config_load_buffer(mt_config_t *cfg, const char *buf, size_t len)
+static mt_err_t load_yaml(mt_config_t *cfg, FILE *file, const char *buf, size_t len)
 {
     yaml_parser_t parser;
     yaml_document_t doc;
     if (!yaml_parser_initialize(&parser)) {
         return MT_ERR_NOMEM;
     }
-    yaml_parser_set_input_string(&parser, (const unsigned char *)buf, len);
+    if (file) { yaml_parser_set_input_file(&parser, file); }
+    else { yaml_parser_set_input_string(&parser, (const unsigned char *)buf, len); }
     if (!yaml_parser_load(&parser, &doc)) {
         yaml_parser_delete(&parser);
-        return MT_ERR_PROTO; /* malformed YAML */
+        return file && ferror(file) ? MT_ERR_IO : MT_ERR_PROTO;
     }
     yaml_parser_delete(&parser);
 
@@ -1089,38 +1090,16 @@ out:
     return err;
 }
 
+mt_err_t mt_config_load_buffer(mt_config_t *cfg, const char *buf, size_t len)
+{
+    return load_yaml(cfg, NULL, buf, len);
+}
+
 mt_err_t mt_config_load_file(mt_config_t *cfg, const char *path)
 {
-    FILE *f = fopen(path, "rb");
-    if (f == NULL) {
-        return MT_ERR_NOENT;
-    }
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        return MT_ERR_IO;
-    }
-    long size = ftell(f);
-    if (size < 0) {
-        fclose(f);
-        return MT_ERR_IO;
-    }
-    if (fseek(f, 0, SEEK_SET) != 0) {
-        fclose(f);
-        return MT_ERR_IO;
-    }
-    char *buf = malloc((size_t)size + 1);
-    if (buf == NULL) {
-        fclose(f);
-        return MT_ERR_NOMEM;
-    }
-    size_t got = fread(buf, 1, (size_t)size, f);
-    fclose(f);
-    if (got != (size_t)size) {
-        free(buf);
-        return MT_ERR_IO;
-    }
-    buf[size] = '\0';
-    mt_err_t err = mt_config_load_buffer(cfg, buf, (size_t)size);
-    free(buf);
+    FILE *file = fopen(path, "rb");
+    if (!file) { return MT_ERR_NOENT; }
+    mt_err_t err = load_yaml(cfg, file, NULL, 0);
+    fclose(file);
     return err;
 }

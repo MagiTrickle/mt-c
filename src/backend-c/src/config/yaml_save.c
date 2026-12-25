@@ -540,19 +540,14 @@ mt_err_t mt_config_save_json(const mt_config_t *cfg, const char *version, cJSON 
     return MT_OK;
 }
 
-mt_err_t mt_config_save_buffer(const mt_config_t *cfg, const char *version,
-                               char **out, size_t *out_len)
+static mt_err_t emit_yaml(const mt_config_t *cfg, const char *version,
+                          yaml_write_handler_t *write_fn, void *output)
 {
-    mt_err_t validation = mt_profiles_validate(cfg, NULL, 0);
-    if (validation != MT_OK) { return validation; }
-    emitter_ctx_t ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    emit_buf_t buf = {NULL, 0, 0};
-
+    emitter_ctx_t ctx = {0};
     if (!yaml_emitter_initialize(&ctx.emitter)) {
         return MT_ERR_NOMEM;
     }
-    yaml_emitter_set_output(&ctx.emitter, emit_buf_write, &buf);
+    yaml_emitter_set_output(&ctx.emitter, write_fn, output);
     yaml_emitter_set_indent(&ctx.emitter, 2);
     yaml_emitter_set_width(&ctx.emitter, -1);
     yaml_emitter_set_unicode(&ctx.emitter, 1);
@@ -582,37 +577,52 @@ mt_err_t mt_config_save_buffer(const mt_config_t *cfg, const char *version,
         emit_event(&ctx, &ev);
     }
     yaml_emitter_delete(&ctx.emitter);
+    return ctx.failed ? MT_ERR_SYS : MT_OK;
+}
 
-    if (ctx.failed) {
+mt_err_t mt_config_save_buffer(const mt_config_t *cfg, const char *version,
+                               char **out, size_t *out_len)
+{
+    mt_err_t err = mt_profiles_validate(cfg, NULL, 0);
+    if (err != MT_OK) { return err; }
+    emit_buf_t buf = {0};
+    err = emit_yaml(cfg, version, emit_buf_write, &buf);
+    if (err != MT_OK) {
         free(buf.data);
-        return MT_ERR_SYS;
+        return err;
     }
     *out = buf.data != NULL ? buf.data : calloc(1, 1);
     *out_len = buf.len;
     return *out != NULL ? MT_OK : MT_ERR_NOMEM;
 }
 
-static mt_err_t write_file_atomic(const char *path, const char *data, size_t len);
+typedef struct {
+    int fd;
+    mt_err_t err;
+} file_output_t;
+
+static int emit_file_write(void *output, unsigned char *data, size_t len)
+{
+    file_output_t *file = output;
+    while (len) {
+        ssize_t n = write(file->fd, data, len);
+        if (n < 0 && errno == EINTR) { continue; }
+        if (n <= 0) {
+            file->err = n == 0 ? MT_ERR_IO : mt_err_from_errno(errno);
+            return 0;
+        }
+        data += (size_t)n;
+        len -= (size_t)n;
+    }
+    return 1;
+}
 
 mt_err_t mt_config_save_file(const mt_config_t *cfg, const char *version,
                              const char *path)
 {
-    char *data = NULL;
-    size_t len = 0;
-    mt_err_t err = mt_config_save_buffer(cfg, version, &data, &len);
-    if (err != MT_OK) {
-        return err;
-    }
-
-    err = write_file_atomic(path, data, len);
-    free(data);
-    return err;
-}
-
-static mt_err_t write_file_atomic(const char *path, const char *data, size_t len)
-{
-    if (!path || (!data && len)) { return MT_ERR_INVAL; }
-    mt_err_t err = MT_OK;
+    if (!path) { return MT_ERR_INVAL; }
+    mt_err_t err = mt_profiles_validate(cfg, NULL, 0);
+    if (err != MT_OK) { return err; }
 
     /* atomic write: tmp in same dir + fsync + rename + dir fsync */
     char tmp_path[4096];
@@ -629,28 +639,12 @@ static mt_err_t write_file_atomic(const char *path, const char *data, size_t len
         err = mt_err_from_errno(errno);
         close(fd); unlink(tmp_path); return err;
     }
-    size_t written = 0;
-    while (written < len) {
-        ssize_t rc = write(fd, data + written, len - written);
-        if (rc <= 0) {
-            if (rc < 0 && errno == EINTR) {
-                continue;
-            }
-            err = rc == 0 ? MT_ERR_IO : mt_err_from_errno(errno);
-            close(fd);
-            unlink(tmp_path);
-            return err;
-        }
-        written += (size_t)rc;
-    }
-    if (fsync(fd) != 0) {
-        err = mt_err_from_errno(errno);
-        close(fd);
-        unlink(tmp_path);
-        return err;
-    }
-    if (close(fd) != 0) {
-        err = mt_err_from_errno(errno);
+    file_output_t file = {.fd = fd};
+    err = emit_yaml(cfg, version, emit_file_write, &file);
+    if (file.err != MT_OK) { err = file.err; }
+    if (err == MT_OK && fsync(fd) != 0) { err = mt_err_from_errno(errno); }
+    if (close(fd) != 0 && err == MT_OK) { err = mt_err_from_errno(errno); }
+    if (err != MT_OK) {
         unlink(tmp_path);
         return err;
     }

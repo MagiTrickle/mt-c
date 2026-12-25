@@ -1,8 +1,13 @@
 #include "greatest.h"
 
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "magitrickle/yamlio.h"
 #include "magitrickle/version.h"
@@ -669,11 +674,75 @@ TEST subscription_download_interface_roundtrip_and_validation(void)
     PASS();
 }
 
+TEST file_roundtrip_and_short_write_preserve_original(void)
+{
+    char dir[] = "/tmp/mt-yaml-XXXXXX", path[128];
+    ASSERT(mkdtemp(dir));
+    snprintf(path, sizeof(path), "%s/config.yaml", dir);
+    mt_config_t cfg, loaded;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&loaded));
+    ASSERT_EQ(MT_ERR_NOENT, mt_config_load_file(&loaded, path));
+    ASSERT_EQ(MT_ERR_IO, mt_config_load_file(&loaded, dir));
+    ASSERT_EQ(MT_OK, load_str(&cfg, "configVersion: 0.8\ngroups: [{id: aaaa0001, name: Test}]\n"));
+    for (size_t i = 0; i < 600; i++) {
+        mt_rule_t *r = mt_rule_new();
+        ASSERT(r);
+        r->id.b[0] = (uint8_t)(i >> 8);
+        r->id.b[1] = (uint8_t)i;
+        r->id.b[2] = 1;
+        ASSERT_EQ(MT_OK, mt_strset(&r->rule, "large.example.test"));
+        ASSERT_EQ(MT_OK, mt_strset(&r->type, "domain"));
+        ASSERT_EQ(MT_OK, mt_group_add_rule(cfg.groups[0], r));
+    }
+    char *expected = NULL;
+    size_t len = 0;
+    ASSERT_EQ(MT_OK, mt_config_save_buffer(&cfg, MT_CONFIG_VERSION, &expected, &len));
+    ASSERT(len > 32768);
+    ASSERT_EQ(MT_OK, mt_config_save_file(&cfg, MT_CONFIG_VERSION, path));
+    struct stat st;
+    ASSERT_EQ(0, stat(path, &st));
+    ASSERT_EQ(0600, st.st_mode & 0777);
+
+    /* Allow the first emitter chunk, then fail in the middle of the next. */
+    pid_t child = fork();
+    ASSERT(child >= 0);
+    if (!child) {
+        struct rlimit limit = {20000, 20000};
+        if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &limit)) { _exit(2); }
+        cfg.groups[0]->enable = !cfg.groups[0]->enable;
+        _exit(mt_config_save_file(&cfg, MT_CONFIG_VERSION, path) == MT_OK ? 1 : 0);
+    }
+    int status;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    FILE *file = fopen(path, "rb");
+    ASSERT(file);
+    char *actual = malloc(len);
+    ASSERT(actual);
+    ASSERT_EQ(len, fread(actual, 1, len, file));
+    ASSERT_EQ(EOF, fgetc(file));
+    ASSERT_EQ(0, fclose(file));
+    ASSERT_MEM_EQ(expected, actual, len);
+    ASSERT_EQ(MT_OK, mt_config_load_file(&loaded, path));
+    ASSERT_EQ(1u, loaded.n_groups);
+    ASSERT_EQ(600u, loaded.groups[0]->n_rules);
+    ASSERT_STR_EQ("large.example.test", loaded.groups[0]->rules[599]->rule);
+    free(actual);
+    free(expected);
+    mt_config_clear(&loaded);
+    mt_config_clear(&cfg);
+    ASSERT_EQ(0, unlink(path));
+    ASSERT_EQ(0, rmdir(dir));
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
+    RUN_TEST(file_roundtrip_and_short_write_preserve_original);
     RUN_TEST(subscription_download_interface_roundtrip_and_validation);
     RUN_TEST(version_gate);
     RUN_TEST(overlay_and_defaults);
