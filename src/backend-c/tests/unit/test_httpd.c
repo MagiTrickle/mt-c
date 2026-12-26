@@ -106,8 +106,8 @@ static void *loop_thread(void *ud) {
     return NULL;
 }
 
-#define TEST_PORT 18080
-#define TEST_UNIX_PATH "/tmp/mt_httpd_test.sock"
+static uint16_t test_port;
+static char unix_path[80];
 
 static harness_t *harness_start(void) {
     harness_t *h = calloc(1, sizeof(*h));
@@ -122,12 +122,13 @@ static harness_t *harness_start(void) {
     mt_httpd_route(h->tcp, "GET", "/blocked", h_hello, NULL);
     mt_httpd_set_not_found(h->tcp, h_not_found, NULL);
     mt_httpd_set_middleware(h->tcp, mw_reject_blocked, NULL);
-    if (mt_httpd_listen_tcp(h->tcp, "127.0.0.1", TEST_PORT) != MT_OK) { return NULL; }
+    if (mt_httpd_listen_tcp(h->tcp, "127.0.0.1", 0) != MT_OK) { return NULL; }
+    test_port = mt_httpd_tcp_port(h->tcp);
 
     if (mt_httpd_create(h->loop, &h->unix_srv) != MT_OK) { return NULL; }
     mt_httpd_route(h->unix_srv, "GET", "/hello", h_hello, NULL);
     mt_httpd_route(h->unix_srv, "GET", "/owned", h_owned, NULL);
-    if (mt_httpd_listen_unix(h->unix_srv, TEST_UNIX_PATH) != MT_OK) { return NULL; }
+    if (mt_httpd_listen_unix(h->unix_srv, unix_path) != MT_OK) { return NULL; }
 
     pthread_create(&h->thread, NULL, loop_thread, h);
     return h;
@@ -216,7 +217,7 @@ static const char *body_of(const char *resp) {
 TEST get_with_query_param(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
-    int fd = connect_tcp(TEST_PORT);
+    int fd = connect_tcp(test_port);
     ASSERT(fd >= 0);
 
     const char *req = "GET /hello?with_rules=true HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
@@ -235,7 +236,7 @@ TEST get_with_query_param(void) {
 TEST encoding_failure_returns_a_complete_500(void) {
     harness_t *h = harness_start();
     ASSERT(h);
-    int fd = connect_tcp(TEST_PORT);
+    int fd = connect_tcp(test_port);
     ASSERT(fd >= 0);
     const char *req = "GET /oom HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
     ASSERT(send(fd, req, strlen(req), 0) > 0);
@@ -251,7 +252,7 @@ TEST encoding_failure_returns_a_complete_500(void) {
 TEST path_param_extraction(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
-    int fd = connect_tcp(TEST_PORT);
+    int fd = connect_tcp(test_port);
     ASSERT(fd >= 0);
     const char *req = "GET /groups/aabbccdd HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
     ASSERT(send(fd, req, strlen(req), 0) > 0);
@@ -267,7 +268,7 @@ TEST path_param_extraction(void) {
 TEST post_body_roundtrip(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
-    int fd = connect_tcp(TEST_PORT);
+    int fd = connect_tcp(test_port);
     ASSERT(fd >= 0);
     const char *body = "{\"name\":\"test\"}";
     char req[512];
@@ -288,7 +289,7 @@ TEST post_body_roundtrip(void) {
 TEST not_found_fallback(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
-    int fd = connect_tcp(TEST_PORT);
+    int fd = connect_tcp(test_port);
     ASSERT(fd >= 0);
     const char *req = "GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
     ASSERT(send(fd, req, strlen(req), 0) > 0);
@@ -304,7 +305,7 @@ TEST not_found_fallback(void) {
 TEST middleware_can_short_circuit(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
-    int fd = connect_tcp(TEST_PORT);
+    int fd = connect_tcp(test_port);
     ASSERT(fd >= 0);
     const char *req = "GET /blocked HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
     ASSERT(send(fd, req, strlen(req), 0) > 0);
@@ -320,7 +321,7 @@ TEST middleware_can_short_circuit(void) {
 TEST keep_alive_multiple_requests_one_connection(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
-    int fd = connect_tcp(TEST_PORT);
+    int fd = connect_tcp(test_port);
     ASSERT(fd >= 0);
 
     const char *req1 = "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n";
@@ -343,7 +344,7 @@ TEST keep_alive_multiple_requests_one_connection(void) {
 TEST unix_socket_serves_same_routes(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
-    int fd = connect_unix(TEST_UNIX_PATH);
+    int fd = connect_unix(unix_path);
     ASSERT(fd >= 0);
     const char *req = "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
     ASSERT(send(fd, req, strlen(req), 0) > 0);
@@ -367,7 +368,7 @@ static bool send_all(int fd, const char *body, size_t len) {
 
 TEST owned_binary_body_survives_short_writes_and_keepalive(void) {
     harness_t *h = harness_start(); ASSERT(h);
-    int fd = connect_unix(TEST_UNIX_PATH); ASSERT(fd >= 0);
+    int fd = connect_unix(unix_path); ASSERT(fd >= 0);
     const char *get = "GET /owned HTTP/1.1\r\nHost: x\r\n\r\n";
     ASSERT(send_all(fd, get, strlen(get)));
     /* A binary reply much larger than the Unix socket buffer must resume
@@ -395,7 +396,7 @@ TEST owned_binary_body_survives_short_writes_and_keepalive(void) {
     ASSERT(body_of(response) == response + n);
     close(fd);
 
-    fd = connect_unix(TEST_UNIX_PATH); ASSERT(fd >= 0);
+    fd = connect_unix(unix_path); ASSERT(fd >= 0);
     ASSERT(send_all(fd, get, strlen(get)));
     ASSERT(recv_response(fd, response, 2) == 1);
     close(fd); /* disconnect while the connection still owns the body */
@@ -405,7 +406,7 @@ TEST owned_binary_body_survives_short_writes_and_keepalive(void) {
 }
 
 static int send_declared(const char *path, size_t len) {
-    int fd = connect_tcp(TEST_PORT);
+    int fd = connect_tcp(test_port);
     if (fd < 0) { return -1; }
     char header[512]; int n = snprintf(header, sizeof(header),
         "PUT %s HTTP/1.1\r\nHost: x\r\nContent-Length: %zu\r\n\r\n", path, len);
@@ -434,7 +435,7 @@ TEST large_rule_body_caps_budget_and_disconnect_cleanup(void) {
 TEST large_bodies_are_released_on_keepalive_not_retained_per_connection(void) {
     harness_t *h = harness_start(); ASSERT(h);
     size_t len = 2u * 1024u * 1024u; char *body = malloc(len); ASSERT(body); memset(body, 'x', len);
-    int fd = connect_tcp(TEST_PORT); ASSERT(fd >= 0);
+    int fd = connect_tcp(test_port); ASSERT(fd >= 0);
     char header[512]; int n = snprintf(header, sizeof(header),
         "PUT /api/v1/groups HTTP/1.1\r\nHost: x\r\nContent-Length: %zu\r\n\r\n", len);
     char resp[4096];
@@ -448,6 +449,9 @@ TEST large_bodies_are_released_on_keepalive_not_retained_per_connection(void) {
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
+    char dir[] = "/tmp/mt_httpd_XXXXXX";
+    if (!mkdtemp(dir)) { return 1; }
+    snprintf(unix_path, sizeof(unix_path), "%s/http.sock", dir);
     GREATEST_MAIN_BEGIN();
     RUN_TEST(large_rule_body_caps_budget_and_disconnect_cleanup);
     RUN_TEST(large_bodies_are_released_on_keepalive_not_retained_per_connection);
@@ -460,5 +464,6 @@ int main(int argc, char **argv) {
     RUN_TEST(middleware_can_short_circuit);
     RUN_TEST(keep_alive_multiple_requests_one_connection);
     RUN_TEST(unix_socket_serves_same_routes);
+    rmdir(dir);
     GREATEST_MAIN_END();
 }

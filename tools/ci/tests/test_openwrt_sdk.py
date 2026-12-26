@@ -15,6 +15,7 @@ import tarfile
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
 ARCH = "aarch64_cortex-a53"
@@ -163,6 +164,58 @@ class FeedSelectionTests(unittest.TestCase):
             self.select(feeds + "src-git packages https://example/other.git\n")
 
 
+class PinnedFeedTests(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location(
+            "pins", ROOT / "tools/ci/pinned-openwrt-feeds.py"
+        )
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.feeds = Path(tmp.name) / "feeds"
+        self.url = "https://git.openwrt.org/feed/packages.git"
+        self.config = f"src-git packages {self.url}^{SHA}\n"
+
+    def test_only_exact_shallow_git_pins(self):
+        ignored = [
+            f"src-git-full base {self.url}^{SHA}", f"src-git base {self.url};v24.10",
+            f"src-git luci {self.url}", f"src-git packages {self.url}^abc",
+            f"src-git --root=other base {self.url}^{SHA}",
+            f"src-git base https://example.net/base.git^{SHA}",
+        ]
+        self.assertEqual(list(self.module.pinned("\n".join(ignored))), [])
+
+    def test_stage_once_with_sdk_root_link_and_exact_pin(self):
+        config = self.config + f"src-git --root=package base {self.url}^{SHA}\n"
+
+        def clone(cmd):
+            self.assertEqual(cmd[-4:-1], ["--no-tags", "--revision=" + SHA, self.url])
+            (cmd[-1] / "package").mkdir(parents=True)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(subprocess, "run", side_effect=clone) as run:
+            for _ in range(2):
+                self.module.prefetch(self.feeds, self.module.pinned(config))
+        self.assertEqual(run.call_count, 2)
+        self.assertTrue((self.feeds / "packages").is_dir())
+        self.assertTrue((self.feeds / "base").samefile(self.feeds / "base_root/package"))
+        with mock.patch.object(subprocess, "check_output", return_value=SHA + "\n"):
+            self.module.verify(self.feeds, self.module.pinned(config))
+
+    def test_failed_clone_leaves_sdk_a_clean_retry_and_mismatched_pin_fails(self):
+        def interrupted(cmd):
+            (cmd[-1] / ".git").mkdir(parents=True)
+            return subprocess.CompletedProcess(cmd, 128)
+
+        with mock.patch.object(subprocess, "run", side_effect=interrupted):
+            self.module.prefetch(self.feeds, self.module.pinned(self.config))
+        self.assertEqual(list(self.feeds.iterdir()), [])
+        with mock.patch.object(subprocess, "check_output", return_value="b" * 40):
+            with self.assertRaisesRegex(SystemExit, "packages feed"):
+                self.module.verify(self.feeds, self.module.pinned(self.config))
+
+
 class SdkTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="sdk-test-")
@@ -224,7 +277,7 @@ class SdkTests(unittest.TestCase):
         p = self.work / "calls"
         return [args for cmd, args in map(json.loads, p.read_text().splitlines()) if cmd == name] if p.exists() else []
 
-    def compile_package(self, fail=""):
+    def compile_package(self, fail="", version="25.12.6"):
         workflow = (ROOT / ".github/workflows/build.yml").read_text()
         start = workflow.index('            : > "$log_dir/deps-build.log"')
         end = workflow.index('            sdk_phase "Package build complete"', start)
@@ -240,8 +293,66 @@ class SdkTests(unittest.TestCase):
         return subprocess.run(
             ["bash", "-eu", "-c", script], cwd=self.sdk, text=True, capture_output=True,
             env={**self.env, "GITHUB_WORKSPACE": str(ROOT), "log_dir": str(self.logs),
-                 "FAIL": fail or "unused"}, timeout=10,
+                 "FAIL": fail or "unused", "version": version}, timeout=10,
         )
+
+    def test_only_snapshot_curl_omits_a_verified_sibling_variant(self):
+        config = ("CONFIG_PACKAGE_libcurl=m\nCONFIG_PACKAGE_libcurl-gnutls=m\n"
+                  "CONFIG_LIBCURL_MBEDTLS=y\nCONFIG_LIBCURL_ZLIB=y\n")
+        (self.sdk / ".config").write_text(config)
+        tmp = self.sdk / "tmp"
+        tmp.mkdir()
+        (tmp / ".packageinfo").write_text("Package: libcurl\n@@\nPackage: libcurl-gnutls\n@@\n")
+        root = "$(curdir)/feeds/packages/curl/"
+        default = root + "variants += $(if $(CONFIG_PACKAGE_libcurl),default)\n"
+        extra = ("package-$(CONFIG_PACKAGE_libcurl-gnutls) += feeds/packages/curl\n" +
+                 root + "variants += $(if $(CONFIG_PACKAGE_libcurl-gnutls),gnutls)\n")
+        edges = ("$(curdir)/feeds/base/zlib/compile $(curdir)/feeds/packages/gnutls/compile "
+                 "$(curdir)/feeds/packages/libidn2/compile ")
+        tls = "$(if $(CONFIG_LIBCURL_MBEDTLS),$(curdir)/feeds/base/mbedtls/compile)"
+        zlib = "$(if $(CONFIG_LIBCURL_ZLIB),$(curdir)/feeds/base/zlib/compile)"
+        keep = f"{tls} {zlib}"
+        graph = default + extra + root + "compile += " + edges + keep + "\n"
+        (tmp / ".packagedeps").write_text(graph)
+        generated = tmp / "generated"
+        generated.write_text(default + root + "compile += " + keep + "\n")
+        tool = self.sdk / "scripts/package-metadata.pl"
+        tool.parent.mkdir()
+        (tmp / "default").write_text("Package: libcurl\n@@\n")
+        tool.write_text('#!/bin/sh\nset -eu\ntest "$1" = mk\ncmp "$2" tmp/default\ncat tmp/generated\n')
+        tool.chmod(0o755)
+        result = self.compile_package(version="snapshot")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count("CONFIG_PACKAGE_libcurl-gnutls="), 1)
+        self.assertIn("package/curl/compile CONFIG_PACKAGE_libcurl-gnutls= "
+                      f"package/feeds/packages/curl/compile={keep} V=s", result.stdout)
+        self.assertNotEqual(self.compile_package("package/curl/compile", "snapshot").returncode, 0)
+
+        # Stable releases, unexpected SDK changes and failed generation use the SDK's full graph.
+        cases = [self.compile_package()]
+        for incomplete in (tls, zlib, "  "):
+            (tmp / ".packagedeps").write_text(graph.replace(keep, incomplete))
+            generated.write_text(default + root + "compile += " + incomplete + "\n")
+            cases.append(self.compile_package(version="snapshot"))
+        (tmp / ".packagedeps").write_text(graph)
+        generated.write_text(default + root + "compile += " + keep + "\n")
+        (self.sdk / ".config").write_text(config.replace("MBEDTLS", "OPENSSL"))
+        cases.append(self.compile_package(version="snapshot"))
+        (self.sdk / ".config").write_text(config)
+        future = root + "variants += future\n"
+        (tmp / ".packagedeps").write_text(graph + future)
+        generated.write_text(default + root + "compile += " + keep + "\n" + future)
+        cases.append(self.compile_package(version="snapshot"))
+        (tmp / ".packagedeps").write_text(graph)
+        generated.write_text(default + root + "compile += \n")
+        cases.append(self.compile_package(version="snapshot"))
+        tool.unlink()
+        cases.append(self.compile_package(version="snapshot"))
+        for result in cases:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("package/curl/compile V=s", result.stdout)
+            self.assertNotIn("CONFIG_PACKAGE_libcurl-gnutls=", result.stdout)
+        self.assertEqual((tmp / ".packagedeps").read_text(), graph)
 
     def test_only_final_compile_reuses_verified_staging(self):
         info = self.sdk / "tmp/.packageinfo"

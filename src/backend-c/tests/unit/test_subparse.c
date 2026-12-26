@@ -225,6 +225,29 @@ TEST mixed_formats_keep_order_identity_and_overrides(void)
     PASS();
 }
 
+TEST parsed_records_are_independent_of_the_download(void)
+{
+    const char source[] = "\xef\xbb\xbf  HOST,Ab.Example.\r\n"
+                          "IP-CIDR6, 10.0.0.0/8,proxy\r"
+                          "DOMAIN-REGEX,^Ab{2,3}$\n"
+                          "plain.test, HOST.invalid";
+    char body[sizeof(source)];
+    memcpy(body, source, sizeof(body));
+    mt_sub_rule_t **rules = NULL;
+    size_t n = 0;
+    ASSERT_EQ(MT_OK, mt_sub_parse_rules(body, &rules, &n));
+    ASSERT_EQ(0, memcmp(body, source, sizeof(source)));
+    memset(body, 0, sizeof(body));
+    ASSERT_EQ(5u, n);
+    ASSERT_STR_EQ("DOMAIN,ab.example", rules[0]->rule);
+    ASSERT_STR_EQ("IP-CIDR,10.0.0.0/8", rules[1]->rule);
+    ASSERT_STR_EQ("DOMAIN-REGEX,^Ab{2,3}$", rules[2]->rule);
+    ASSERT_STR_EQ("plain.test", rules[3]->rule);
+    ASSERT_STR_EQ("HOST.invalid", rules[4]->rule);
+    mt_sub_rules_free(rules, n);
+    PASS();
+}
+
 TEST hash_inside_typed_payload_is_literal(void)
 {
     mt_sub_rule_t **rules = NULL;
@@ -516,6 +539,7 @@ int main(int argc, char **argv)
     RUN_TEST(comments_are_skipped_before_comma_tokenization);
     RUN_TEST(comments_only_return_empty_rules);
     RUN_TEST(mixed_formats_keep_order_identity_and_overrides);
+    RUN_TEST(parsed_records_are_independent_of_the_download);
     RUN_TEST(hash_inside_typed_payload_is_literal);
     RUN_TEST(mixed_source_keeps_ambiguous_records_whole);
     RUN_TEST(long_comments_do_not_consume_rule_limits);

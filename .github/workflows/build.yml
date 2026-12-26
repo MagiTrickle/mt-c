@@ -357,7 +357,9 @@ jobs:
               feeds.conf.default feeds.conf
 
             sdk_phase "Update feeds"
-            : > "$log_dir/feeds-update.log"
+            pins="$GITHUB_WORKSPACE/tools/ci/pinned-openwrt-feeds.py"
+            python3 "$pins" prefetch > "$log_dir/feeds-update.log" 2>&1
+            cat "$log_dir/feeds-update.log"
             feeds_updated=false
             for attempt in 1 2 3 4; do
               echo "feeds update attempt $attempt/4" >> "$log_dir/feeds-update.log"
@@ -373,6 +375,7 @@ jobs:
               echo "feeds update failed after 4 attempts" >> "$log_dir/feeds-update.log"
               exit 1
             fi
+            python3 "$pins" verify
             sdk_phase "Install feed recipes"
             ./scripts/feeds install libyaml pcre2 libmnl libcurl libubus libubox rpcd-mod-luci \
               iptables-nft iptables-mod-conntrack-extra kmod-ipt-nat kmod-ipt-ipset ip6tables-nft libatomic \
@@ -396,7 +399,13 @@ jobs:
             : > "$log_dir/deps-build.log"
             for package in libubox ubus yaml pcre2 libmnl curl libcjson; do
               sdk_phase "Compile dependency: $package"
-              make -j"$jobs" "package/$package/compile" V=s >> "$log_dir/deps-build.log" 2>&1
+              flags=()
+              if [ "$version" = snapshot ] && [ "$package" = curl ] &&
+                 deps=$(python3 "$GITHUB_WORKSPACE/tools/ci/openwrt-curl-deps.py" 2>> "$log_dir/deps-build.log"); then
+                echo "Building the default curl variant without libcurl-gnutls"
+                flags+=(CONFIG_PACKAGE_libcurl-gnutls= "package/feeds/packages/curl/compile=$deps")
+              fi
+              make -j"$jobs" "package/$package/compile" "${flags[@]}" V=s >> "$log_dir/deps-build.log" 2>&1
             done
             sdk_phase "Clean mt-c"
             make package/mt-c/clean V=s > "$log_dir/clean.log" 2>&1

@@ -69,6 +69,8 @@ mt_group_t *mt_group_new(void)
 
 void mt_group_clear_rules(mt_group_t *g)
 {
+    mt_subscription_free(g->subscription);
+    g->subscription = NULL;
     for (size_t i = 0; i < g->n_rules; i++) { mt_rule_free(g->rules[i]); }
     free(g->rules);
     g->rules = NULL;
@@ -104,6 +106,7 @@ mt_err_t mt_config_grow_array(void ***arr, size_t n)
 
 mt_err_t mt_group_add_rule(mt_group_t *g, mt_rule_t *r)
 {
+    if (g->subscription) { return MT_ERR_STATE; }
     mt_err_t err = mt_config_grow_array((void ***)&g->rules, g->n_rules);
     if (err != MT_OK) {
         return err;
@@ -125,7 +128,7 @@ static void *rule_vector(size_t n, size_t element_size)
 
 mt_err_t mt_group_share_rules(mt_group_t *dst, const mt_group_t *source)
 {
-    if (dst->rules || dst->n_rules) { return MT_ERR_STATE; }
+    if (dst->subscription || source->subscription || dst->rules || dst->n_rules) { return MT_ERR_STATE; }
     if (!source->n_rules) { return MT_OK; }
     dst->rules = rule_vector(source->n_rules, sizeof(*dst->rules));
     if (!dst->rules) { return MT_ERR_NOMEM; }

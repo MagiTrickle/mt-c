@@ -178,8 +178,12 @@ TEST subscription_snapshot_owns_the_same_patterns_as_runtime(void)
     ASSERT_STR_EQ(runtime->name, snap->groups[0]->name);
     ASSERT(mt_id_equal(runtime->id, snap->groups[0]->id));
     for (size_t i = 0; i < n; i++) {
-        mt_rule_t *r = runtime->rules[i];
-        mt_rule_matcher_t *single = mt_rule_matcher_new(r->type, r->rule);
+        mt_sub_rule_t *r = runtime->subscription->rules[i];
+        char *converted;
+        const char *pattern = mt_sub_pattern_view(r, &converted);
+        ASSERT(pattern);
+        mt_rule_matcher_t *single = mt_rule_matcher_new(r->type, pattern);
+        free(converted);
         ASSERT(single);
         ASSERT(mt_rule_matcher_match(single, cases[i].match));
         ASSERT_FALSE(mt_rule_matcher_match(single, cases[i].miss));
