@@ -597,16 +597,13 @@ jobs:
         id: router
         if: env.RUN_KEENETIC == 'true'
         timeout-minutes: 15
-        uses: spatiumstas/action-router-emulator@aa0328f40450126a7a89bade77ee166dee2b9bd9 # v1
+        # A local action defers the emulator download until this step actually runs.
+        uses: ./.github/actions/start-keenetic
         with:
-          preset: keenetic-kn-${{ matrix.kn_model }}
+          model: ${{ matrix.kn_model }}
           boot-url: ${{ matrix.kn_boot }}
           fip-url: ${{ matrix.kn_fip }}
-          firmware-url: https://osvault.keenetic.net/KN-${{ matrix.kn_model }}/5.02/KN-${{ matrix.kn_model }}_stable_5.2.2_5.02.C.2.0-1.bin
           entware: ${{ matrix.kn_entware }}
-          wan-mode: user
-          lan-mode: user
-          lan-forwards: '8080:80,8022:222,8081:8080,8053:53,8053:53/udp'
 
       - name: Set up browser for router tests
         if: env.RUN_OPENWRT == 'true' || env.RUN_KEENETIC == 'true'
