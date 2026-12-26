@@ -15,6 +15,7 @@ import tarfile
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
 ARCH = "aarch64_cortex-a53"
@@ -161,6 +162,58 @@ class FeedSelectionTests(unittest.TestCase):
             self.select(feeds)
         with self.assertRaisesRegex(ValueError, "Duplicate required feed: packages"):
             self.select(feeds + "src-git packages https://example/other.git\n")
+
+
+class PinnedFeedTests(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location(
+            "pins", ROOT / "tools/ci/pinned-openwrt-feeds.py"
+        )
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.feeds = Path(tmp.name) / "feeds"
+        self.url = "https://git.openwrt.org/feed/packages.git"
+        self.config = f"src-git packages {self.url}^{SHA}\n"
+
+    def test_only_exact_shallow_git_pins(self):
+        ignored = [
+            f"src-git-full base {self.url}^{SHA}", f"src-git base {self.url};v24.10",
+            f"src-git luci {self.url}", f"src-git packages {self.url}^abc",
+            f"src-git --root=other base {self.url}^{SHA}",
+            f"src-git base https://example.net/base.git^{SHA}",
+        ]
+        self.assertEqual(list(self.module.pinned("\n".join(ignored))), [])
+
+    def test_stage_once_with_sdk_root_link_and_exact_pin(self):
+        config = self.config + f"src-git --root=package base {self.url}^{SHA}\n"
+
+        def clone(cmd):
+            self.assertEqual(cmd[-4:-1], ["--no-tags", "--revision=" + SHA, self.url])
+            (cmd[-1] / "package").mkdir(parents=True)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(subprocess, "run", side_effect=clone) as run:
+            for _ in range(2):
+                self.module.prefetch(self.feeds, self.module.pinned(config))
+        self.assertEqual(run.call_count, 2)
+        self.assertTrue((self.feeds / "packages").is_dir())
+        self.assertTrue((self.feeds / "base").samefile(self.feeds / "base_root/package"))
+        with mock.patch.object(subprocess, "check_output", return_value=SHA + "\n"):
+            self.module.verify(self.feeds, self.module.pinned(config))
+
+    def test_failed_clone_leaves_sdk_a_clean_retry_and_mismatched_pin_fails(self):
+        def interrupted(cmd):
+            (cmd[-1] / ".git").mkdir(parents=True)
+            return subprocess.CompletedProcess(cmd, 128)
+
+        with mock.patch.object(subprocess, "run", side_effect=interrupted):
+            self.module.prefetch(self.feeds, self.module.pinned(self.config))
+        self.assertEqual(list(self.feeds.iterdir()), [])
+        with mock.patch.object(subprocess, "check_output", return_value="b" * 40):
+            with self.assertRaisesRegex(SystemExit, "packages feed"):
+                self.module.verify(self.feeds, self.module.pinned(self.config))
 
 
 class SdkTests(unittest.TestCase):
