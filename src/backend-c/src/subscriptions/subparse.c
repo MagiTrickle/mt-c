@@ -1,8 +1,8 @@
 #define PCRE2_CODE_UNIT_WIDTH 8
 
 #include "magitrickle/subparse.h"
+#include "magitrickle/domain_hash.h"
 #include "magitrickle/id_pool.h"
-
 #include "magitrickle/lookup.h"
 
 #include <arpa/inet.h>
@@ -479,37 +479,78 @@ static mt_err_t canonical_typed_record(char *line, char *out, size_t out_size,
     return MT_OK;
 }
 
+/* Rule strings live longer than this temporary index. Keep one-based row
+ * numbers in the low bits and reject most collisions with the spare hash
+ * bits. Reacquire the array on each call since its storage can move. */
+typedef struct rule_index {
+    size_t *rows;
+    size_t cap;
+} rule_index_t;
+
+/* Return the first matching row or zero. On a miss optionally add a row. */
+static size_t index_rule(rule_index_t *index, mt_sub_rule_t **rules,
+                         const char *text, size_t add)
+{
+    size_t mask = index->cap - 1, hash = mt_domain_hash(text);
+    size_t slot = hash & mask;
+    while (index->rows[slot]) {
+        size_t entry = index->rows[slot], row = entry & mask;
+        if ((entry & ~mask) == (hash & ~mask) && !strcmp(rules[row - 1]->rule, text)) {
+            return row;
+        }
+        slot = (slot + 1) & mask;
+    }
+    if (add) { index->rows[slot] = (hash & ~mask) | add; }
+    return 0;
+}
+
+static mt_err_t index_rules(rule_index_t *index, mt_sub_rule_t **rules, size_t n, size_t reserve)
+{
+    size_t cap = 32;
+    while (cap / 2 < reserve) {
+        if (cap > SIZE_MAX / 2 / sizeof(*index->rows)) { return MT_ERR_NOMEM; }
+        cap *= 2;
+    }
+    size_t *rows = calloc(cap, sizeof(*rows));
+    if (!rows) { return MT_ERR_NOMEM; }
+    free(index->rows);
+    *index = (rule_index_t){rows, cap};
+    for (size_t i = 0; i < n; i++) {
+        if (!rules[i] || !rules[i]->rule || !*rules[i]->rule) { continue; }
+        index_rule(index, rules, rules[i]->rule, i + 1);
+    }
+    return MT_OK;
+}
+
 typedef struct parse_state {
     mt_sub_rule_t **rules;
-    size_t n, cap;
-    mt_lookup_t seen;
+    size_t n;
+    rule_index_t seen;
     mt_id_pool_t pool;
 } parse_state_t;
 
 static mt_err_t append_parsed_rule(parse_state_t *state, const char *text, const char *type)
 {
-    size_t len = strlen(text);
-    if (len > MT_SUB_MAX_LINE_BYTES) { return MT_ERR_LIMIT; }
+    if (strlen(text) > MT_SUB_MAX_LINE_BYTES) { return MT_ERR_LIMIT; }
     if (state->n == MT_SUB_MAX_RULES) {
-        return mt_lookup_get(&state->seen, text, len, NULL) ? MT_OK : MT_ERR_LIMIT;
+        return index_rule(&state->seen, state->rules, text, 0) ? MT_OK : MT_ERR_LIMIT;
     }
-    bool inserted;
-    mt_err_t err = mt_lookup_put(&state->seen, text, len, state->n, &inserted);
-    if (err != MT_OK || !inserted) { return err; }
+    if (state->n == state->seen.cap / 2) {
+        if (state->n && index_rule(&state->seen, state->rules, text, 0)) { return MT_OK; }
+        mt_err_t err = index_rules(&state->seen, state->rules, state->n, state->n + 1);
+        if (err != MT_OK) { return err; }
+        mt_sub_rule_t **grown = realloc(state->rules, state->seen.cap / 2 * sizeof(*grown));
+        if (!grown) { return MT_ERR_NOMEM; }
+        state->rules = grown;
+    }
+    if (index_rule(&state->seen, state->rules, text, state->n + 1)) { return MT_OK; }
     mt_sub_rule_t *rule = mt_sub_rule_new();
     if (!rule) { return MT_ERR_NOMEM; }
     rule->enable = true;
-    err = mt_id_pool_unique(&state->pool, NULL, &rule->id);
+    mt_err_t err = mt_id_pool_unique(&state->pool, NULL, &rule->id);
     if (err == MT_OK) { err = mt_strset(&rule->rule, text); }
     if (err == MT_OK) { err = mt_strset(&rule->type, type ? type : mt_sub_detect_type(text)); }
     if (err != MT_OK) { mt_sub_rule_free(rule); return err; }
-    if (state->n == state->cap) {
-        size_t next = state->cap ? state->cap * 2 : 16;
-        mt_sub_rule_t **grown = realloc(state->rules, next * sizeof(*grown));
-        if (!grown) { mt_sub_rule_free(rule); return MT_ERR_NOMEM; }
-        state->rules = grown;
-        state->cap = next;
-    }
     state->rules[state->n++] = rule;
     return MT_OK;
 }
@@ -613,7 +654,7 @@ mt_err_t mt_sub_parse_rules_cancel(const char *list, mt_sub_rule_t ***out_rules,
         line = next;
     }
     if (err == MT_OK && canceled(cancel)) { err = MT_ERR_CANCELED; }
-    mt_lookup_clear(&state.seen); mt_id_set_clear(&state.pool.used); free(copy);
+    free(state.seen.rows); mt_id_set_clear(&state.pool.used); free(copy);
     if (err != MT_OK) { mt_sub_rules_free(state.rules, state.n); return err; }
     *out_rules = state.rules; *out_n = state.n;
     return MT_OK;
@@ -684,20 +725,18 @@ static mt_err_t reconcile_rules(mt_sub_rule_t **parsed, size_t n,
     *changed = n != n_existing;
     bool ordered = !preserve_effective && !*changed && same_sources(parsed, existing, n);
     bool *new_rows = NULL;
-    mt_lookup_t by_text = {0};
+    rule_index_t by_text = {0};
     mt_err_t err = MT_OK;
-    if (n && !ordered) {
-        err = mt_lookup_reserve(&by_text, n_existing);
-        for (size_t i = 0; i < n_existing && err == MT_OK; i++) {
-            const mt_sub_rule_t *r = existing[i];
-            if (!r || !r->rule || !*r->rule) { continue; }
-            err = mt_lookup_put(&by_text, r->rule, strlen(r->rule), i, NULL);
-        }
+    if (n && !ordered && n_existing) {
+        err = index_rules(&by_text, existing, n_existing, n_existing);
     }
     for (size_t i = 0; i < n && err == MT_OK; i++) {
         mt_sub_rule_t *r = parsed[i];
-        size_t j = i;
-        if (!ordered && (!r || !r->rule || !mt_lookup_get(&by_text, r->rule, strlen(r->rule), &j))) {
+        size_t row = ordered ? i + 1 : 0;
+        if (!ordered && by_text.cap && r && r->rule) {
+            row = index_rule(&by_text, existing, r->rule, 0);
+        }
+        if (!row) {
             *changed = true;
             if (!new_rows) {
                 new_rows = calloc(n, sizeof(*new_rows));
@@ -706,7 +745,7 @@ static mt_err_t reconcile_rules(mt_sub_rule_t **parsed, size_t n,
             new_rows[i] = true;
             continue;
         }
-        const mt_sub_rule_t *old = existing[j];
+        const mt_sub_rule_t *old = existing[row - 1];
         r->id = old->id;
         if (preserve_effective) {
             r->enable = old->enable;
@@ -718,7 +757,7 @@ static mt_err_t reconcile_rules(mt_sub_rule_t **parsed, size_t n,
             *changed = true;
         }
     }
-    mt_lookup_clear(&by_text);
+    free(by_text.rows);
     if (err == MT_OK) { err = fix_ids(parsed, n, new_rows, changed); }
     free(new_rows);
     return err;
