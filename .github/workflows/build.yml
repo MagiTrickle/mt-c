@@ -35,12 +35,16 @@ jobs:
   build:
     name: Build packages (${{ matrix.label }})
     needs: prepare
-    runs-on: ubuntu-24.04
+    # The prebuilt KN-1910 emulator requires glibc 2.43.
+    runs-on: >-
+      ${{ matrix.name == 'mipsel-3.4_kn' && (github.event_name == 'push' || github.event_name == 'pull_request')
+          && 'ubuntu-26.04' || 'ubuntu-24.04' }}
     permissions:
       contents: write
       packages: read
     env:
-      RUN_EMULATOR: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && matrix.name == 'aarch64_cortex-a53' && (startsWith(matrix.openwrt_version, '24.10.') || startsWith(matrix.openwrt_version, '25.12.')) }}
+      RUN_KEENETIC: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && matrix.name == 'mipsel-3.4_kn' }}
+      RUN_OPENWRT: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && matrix.name == 'aarch64_cortex-a53' && (startsWith(matrix.openwrt_version, '24.10.') || startsWith(matrix.openwrt_version, '25.12.')) }}
     strategy:
       fail-fast: false
       # Feed repositories rate-limit/fail when every OpenWrt architecture
@@ -57,7 +61,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-          submodules: ${{ env.RUN_EMULATOR }}
+          submodules: ${{ env.RUN_OPENWRT == 'true' || env.RUN_KEENETIC == 'true' }}
 
       - name: Load declared build target
         id: toolchain
@@ -588,6 +592,42 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+      - name: Start KeeneticOS with Entware
+        id: router
+        if: env.RUN_KEENETIC == 'true'
+        timeout-minutes: 15
+        uses: spatiumstas/router-emulator@bda339923e05965c9b2a5d153099c0eed14b2a03 # v1
+        with:
+          preset: keenetic-kn-1910
+          boot-url: https://raw.githubusercontent.com/keenetic/keenetic-sdk/5.01/target/linux/mt7621/KN-1910/boot.bin
+          firmware-url: https://osvault.keenetic.net/KN-1910/5.02/KN-1910_stable_5.2.2_5.02.C.2.0-1.bin
+          entware: https://bin.entware.net/mipselsf-k3.4/installer/mipsel-installer.tar.gz
+          wan-mode: user
+          lan-mode: user
+          lan-forwards: '8080:80,8022:222,8081:8080,8053:53,8053:53/udp'
+
+      - name: Set up browser for router tests
+        if: env.RUN_OPENWRT == 'true' || env.RUN_KEENETIC == 'true'
+        uses: ./src/frontend
+
+      - name: Test Keenetic upgrade, NDM recovery, RCI and WebUI
+        if: env.RUN_KEENETIC == 'true'
+        timeout-minutes: 15
+        env:
+          PACKAGE: ${{ steps.package_outputs.outputs.package_1_path }}
+          SSH_KEY: ${{ steps.router.outputs.ssh-key }}
+          SSH_PORT: ${{ steps.router.outputs.ssh-port }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . .build/entware-package.env
+          python3 tools/ci/router_emulator_updates.py --destination .build/keenetic \
+            --suffix entware_mipsel-3.4_kn.ipk --before-version "$PKG_VERSION" --before-revision "$PKG_REVISION"
+          unset GITHUB_TOKEN
+          export CHROME_PATH="$(command -v google-chrome || command -v chromium)"
+          test -x "$CHROME_PATH"
+          node tools/ci/keenetic-smoke.mjs .build/keenetic/baseline.ipk "$PACKAGE"
+
       # Boot the declared OpenWrt 24.10/opkg and 25.12/apk versions using the exact
       # cross-built SDK artifacts above, not host-repacked copies.
       # PR and maintained-branch push smoke gate, fetching the latest stable
@@ -595,7 +635,7 @@ jobs:
       # Resolve latest once per package smoke job. Both archives and their
       # SHA256 digests must come from the SAME stable GitHub release.
       - name: Prepare published baseline and current WebUI update candidate
-        if: env.RUN_EMULATOR == 'true' && steps.package_outputs.outputs.package_1_path != ''
+        if: env.RUN_OPENWRT == 'true' && steps.package_outputs.outputs.package_1_path != ''
         env:
           SDK_DIR: ${{ steps.openwrt_sdk.outputs.sdk_dir }}
           PACKAGE_EXT: ${{ matrix.package_ext }}
@@ -627,13 +667,9 @@ jobs:
           test "${#candidates[@]}" -eq 1
           cp "${candidates[0]}" "$test_root/webui-candidate.$PACKAGE_EXT"
 
-      - name: Set up browser for real WebUI upgrade
-        if: env.RUN_EMULATOR == 'true' && steps.package_outputs.outputs.package_1_path != ''
-        uses: ./src/frontend
-
       - name: Resolve and download latest stable Router Emulator
         id: emulator_release
-        if: env.RUN_EMULATOR == 'true' && steps.package_outputs.outputs.package_1_path != ''
+        if: env.RUN_OPENWRT == 'true' && steps.package_outputs.outputs.package_1_path != ''
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
@@ -642,7 +678,7 @@ jobs:
           python3 tools/ci/router_emulator_release.py \
             --destination "$test_root" --github-output "$GITHUB_OUTPUT"
       - name: Install and test IPK/APK in router emulator
-        if: env.RUN_EMULATOR == 'true' && steps.package_outputs.outputs.package_1_path != ''
+        if: env.RUN_OPENWRT == 'true' && steps.package_outputs.outputs.package_1_path != ''
         env:
           SDK_DIR: ${{ steps.openwrt_sdk.outputs.sdk_dir }}
           OPENWRT_VERSION: ${{ matrix.openwrt_version }}
@@ -702,7 +738,7 @@ jobs:
             --openwrt-version "$OPENWRT_VERSION"
 
       - name: Upload router-emulator smoke evidence
-        if: always() && !cancelled() && env.RUN_EMULATOR == 'true'
+        if: always() && !cancelled() && env.RUN_OPENWRT == 'true'
         uses: actions/upload-artifact@v6
         with:
           name: router-emulator-smoke-${{ matrix.openwrt_version }}-aarch64_cortex-a53
@@ -729,62 +765,3 @@ jobs:
           test -s "$PACKAGE"
           gh release upload "$RELEASE_TAG" "$PACKAGE" \
             --repo "$GITHUB_REPOSITORY" --clobber
-
-  keenetic:
-    name: KeeneticOS KN-1910 / Entware (mipsel-3.4_kn)
-    needs: build
-    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'push') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-          submodules: true
-
-      - uses: actions/download-artifact@v5
-        with:
-          name: frontend-version
-          path: .build
-      - uses: actions/download-artifact@v5
-        with:
-          pattern: mt-c_*_entware_mipsel-3.4_kn.ipk
-          merge-multiple: true
-          path: .build/keenetic
-
-      - name: Verify the SDK artifact and download its previous release
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          . .build/package.env
-          suffix=entware_mipsel-3.4_kn.ipk
-          package=".build/keenetic/mt-c_${PKG_VERSION}-${PKG_REVISION}_$suffix"
-          test -s "$package"
-          echo "CANDIDATE=$package" >> "$GITHUB_ENV"
-          python3 tools/ci/router_emulator_updates.py --destination .build/keenetic \
-            --suffix "$suffix" --before-version "$PKG_VERSION" --before-revision "$PKG_REVISION"
-
-      - uses: ./src/frontend
-      - name: Start KeeneticOS with Entware
-        id: router
-        uses: spatiumstas/router-emulator@bda339923e05965c9b2a5d153099c0eed14b2a03 # v1
-        with:
-          preset: keenetic-kn-1910
-          boot-url: https://raw.githubusercontent.com/keenetic/keenetic-sdk/5.01/target/linux/mt7621/KN-1910/boot.bin
-          firmware-url: https://osvault.keenetic.net/KN-1910/5.02/KN-1910_stable_5.2.2_5.02.C.2.0-1.bin
-          entware: https://bin.entware.net/mipselsf-k3.4/installer/mipsel-installer.tar.gz
-          wan-mode: user
-          lan-mode: user
-          lan-forwards: '8080:80,8022:222,8081:8080,8053:53,8053:53/udp'
-
-      - name: Test live upgrade, NDM recovery, RCI and WebUI
-        env:
-          SSH_KEY: ${{ steps.router.outputs.ssh-key }}
-          SSH_PORT: ${{ steps.router.outputs.ssh-port }}
-        run: |
-          export CHROME_PATH="$(command -v google-chrome || command -v chromium)"
-          test -x "$CHROME_PATH"
-          node tools/ci/keenetic-smoke.mjs .build/keenetic/baseline.ipk "$CANDIDATE"
