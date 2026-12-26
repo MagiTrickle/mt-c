@@ -8,6 +8,7 @@
 #include "magitrickle/dns_cache.h"
 #include "magitrickle/lookup.h"
 #include "magitrickle/subparse.h"
+#include "magitrickle/sub_runtime.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -16,11 +17,16 @@
  * are linked normally; this keeps failure injection out of production and
  * does not require linker-wrapper flags in the build. */
 static struct {
-    size_t creates, adds, matches, singles, reads, lists, grows;
+    size_t creates, adds, matches, singles, reads, lists, grows, views;
     size_t live, max_live, current_rules, max_rules;
     size_t fail_create, fail_add, fail_single, puts, fail_put, fail_grow;
     bool fail_list;
 } observed;
+
+static const char *observed_view(const mt_sub_rule_t *r, char **owned) {
+    observed.views++;
+    return mt_sub_pattern_view(r, owned);
+}
 
 static mt_matcher_t *observed_matcher_new(void) {
     if (++observed.creates == observed.fail_create) { return NULL; }
@@ -74,6 +80,7 @@ static void *observed_realloc(void *ptr, size_t size) {
     return realloc(ptr, size);
 }
 
+#define mt_sub_pattern_view observed_view
 #define mt_matcher_new observed_matcher_new
 #define mt_matcher_free observed_matcher_free
 #define mt_matcher_add observed_matcher_add
@@ -93,6 +100,7 @@ static void *observed_realloc(void *ptr, size_t size) {
 #undef mt_matcher_add
 #undef mt_matcher_free
 #undef mt_matcher_new
+#undef mt_sub_pattern_view
 
 /* Frozen rule-major builder from 6a94817a. Keep independent of the new
  * collection/index helpers: it is the compatibility oracle, including legacy
@@ -288,12 +296,15 @@ TEST retained_subscription_sync_matches_explicit_group(void) {
     ASSERT(add_rule(g, MT_RULE_DOMAIN, "exact.test", true));
     ASSERT(add_rule(g, MT_RULE_SUBNET6, "2001:db8::/32", true));
     CHECK_CALL(compare_projection(g, runtime, cache, 1000));
+    ASSERT_EQ(2u, observed.views); /* Only the two static networks. */
+    ASSERT_EQ(0u, observed.lists);
     cache4(cache, "preNEEDLEpost", 1, 60, 1000);
     cache6(cache, "CDN3.test", 2, 60, 1000);
     cache4(cache, "sub.zone.test", 3, 60, 1000);
     cache6(cache, "exact.test", 4, 60, 1000);
     cache4(cache, "off.test", 5, 60, 1000);
     CHECK_CALL(compare_projection(g, runtime, cache, 1000));
+    ASSERT_EQ(6u, observed.views);
     CHECK_CALL(compare_projection(g, runtime, cache, 1061));
     mt_group_free(runtime); mt_group_free(g); mt_cache_destroy(cache);
     PASS();

@@ -356,30 +356,36 @@ static void sync_build_new_lists(mt_ruleset_t *rs, mt_cache_t *cache, int64_t no
     size_t n_indexed = 0;
     const mt_subscription_t *sub = g->subscription;
     size_t count = sub ? sub->n_rules : g->n_rules;
+    /* The loop owns the cache throughout this pass. With no names, only
+     * static subnets contribute and dynamic payloads need no conversion. */
+    const bool have_names = cache && mt_cache_domain_count(cache) != 0;
     char *converted = NULL;
     for (size_t i = 0; i < count && *err == MT_OK; i++) {
         const char *type, *pattern;
         if (sub) {
             const mt_sub_rule_t *r = sub->rules[i];
             if (!r->enable) { continue; }
-            free(converted);
-            pattern = mt_sub_pattern_view(r, &converted);
-            if (!pattern) { *err = MT_ERR_NOMEM; break; }
             type = r->type;
         } else {
             const mt_rule_t *r = g->rules[i];
             if (!r->enable) { continue; }
             type = r->type;
-            pattern = r->rule;
         }
 
         bool subnet4 = strcmp(type, MT_RULE_SUBNET) == 0;
-        bool subnet6 = strcmp(type, MT_RULE_SUBNET6) == 0;
+        bool subnet6 = !subnet4 && strcmp(type, MT_RULE_SUBNET6) == 0;
+        if (!have_names && !subnet4 && !subnet6) { continue; }
+        if (sub) {
+            if (converted) { free(converted); }
+            pattern = mt_sub_pattern_view(sub->rules[i], &converted);
+            if (!pattern) { *err = MT_ERR_NOMEM; break; }
+        } else {
+            pattern = g->rules[i]->rule;
+        }
         /* The aggregate trie strips a leading dot from a namespace pattern;
          * the legacy single-rule suffix matcher does not. Preserve sync's
          * existing semantics for those patterns instead of changing matching. */
-        bool legacy_namespace = strcmp(type, MT_RULE_NAMESPACE) == 0 &&
-                                pattern[0] == '.';
+        bool legacy_namespace = pattern[0] == '.' && strcmp(type, MT_RULE_NAMESPACE) == 0;
         if (subnet4 || subnet6 || legacy_namespace || n_indexed == SYNC_MATCH_RULES) {
             /* Static /32 and /128 keys differ from DNS's implicit-host cidr=0
              * in these lists, though the kernel treats them as the same host.
@@ -427,9 +433,7 @@ static void sync_build_new_lists(mt_ruleset_t *rs, mt_cache_t *cache, int64_t no
          * other dynamic matches this may commute within a block, but never
          * across a static subnet (flushed above). */
         if (strcmp(type, MT_RULE_DOMAIN) == 0) {
-            if (mt_cache_domain_count(cache)) {
-                *err = sync_collect_addresses(cache, pattern, now, new4, new6);
-            }
+            *err = sync_collect_addresses(cache, pattern, now, new4, new6);
             continue;
         }
 
@@ -439,7 +443,6 @@ static void sync_build_new_lists(mt_ruleset_t *rs, mt_cache_t *cache, int64_t no
             *err = mt_cache_view_domains(cache, &names);
             if (*err != MT_OK) { break; }
         }
-        if (names.n == 0) { continue; }
         if (legacy_namespace) {
             mt_rule_matcher_t *rm = mt_rule_matcher_new(type, pattern);
             if (!rm) {
