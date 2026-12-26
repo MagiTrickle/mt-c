@@ -212,7 +212,7 @@ static mt_err_t parse_subscription(const cJSON *j, mt_hosts_subscription_t *s, m
     uint32_t priority = 0;
     if (err == MT_OK) { err = string_value(j, "name", &s->name, NULL, 255, true); }
     if (err == MT_OK) { err = string_value(j, "url", &s->url, NULL, 4096, true); }
-    if (err == MT_OK && strncmp(s->url, "https://", 8) && strncmp(s->url, "http://", 7)) { err = MT_ERR_INVAL; }
+    if (err == MT_OK && strncmp(s->url, "https://", 8) != 0 && strncmp(s->url, "http://", 7) != 0) { err = MT_ERR_INVAL; }
     const cJSON *iface = field(j, persisted ? "fetch_interface" : "fetchInterface");
     if (err == MT_OK && iface && !cJSON_IsNull(iface)) {
         if (!cJSON_IsString(iface) || !mt_subscription_fetch_interface_valid(iface->valuestring)) {
@@ -265,6 +265,7 @@ mt_err_t mt_hosts_read_config(const cJSON *j, mt_hosts_config_t *out, bool persi
     out->n_subscriptions = ns;
     size_t records = 0, i = 0;
     cJSON_ArrayForEach(item, groups) {
+        if (i >= ng) { return MT_ERR_INVAL; }
         mt_hosts_group_t **slot = &out->groups[i++];
         if (!*slot && !(*slot = calloc(1, sizeof(**slot)))) { return MT_ERR_NOMEM; }
         err = parse_group(item, *slot, group_ids);
@@ -275,6 +276,7 @@ mt_err_t mt_hosts_read_config(const cJSON *j, mt_hosts_config_t *out, bool persi
     mt_id_set_clear(&group_ids->used); /* IDs are global within each collection. */
     i = 0;
     cJSON_ArrayForEach(item, subs) {
+        if (i >= ns) { return MT_ERR_INVAL; }
         mt_hosts_subscription_t **slot = &out->subscriptions[i++];
         if (!*slot && !(*slot = calloc(1, sizeof(**slot)))) { return MT_ERR_NOMEM; }
         err = parse_subscription(item, *slot, sub_ids, persisted);
