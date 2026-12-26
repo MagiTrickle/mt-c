@@ -199,20 +199,36 @@ async function webui(pid, index) {
   const browser = await chromium.launch({ executablePath: CHROME_PATH });
   try {
     const page = await browser.newPage({ locale: "en-US", viewport: { width: 1440, height: 900 } });
-    const errors = [];
-    page.on("pageerror", error => errors.push(error.message));
+    const errors = new Map();
+    page.on("pageerror", error => errors.set(error, error.message));
     page.on("response", res => {
-      if (res.url().startsWith(origin + "/") && res.status() >= 500) errors.push(`${res.status()} ${res.url()}`);
+      if (res.url().startsWith(origin + "/") && res.status() >= 500) errors.set(res, `${res.status()} ${res.url()}`);
     });
     const tab = name => page.getByRole("tab", { name, exact: true }).click();
     const name = page.locator("input.group-name").nth(index);
     const check = expect.configure({ timeout: 30_000 });
-    await page.goto(origin);
+    async function loadGroups(initial = false) {
+      const load = first => Promise.all([
+        page.waitForResponse(`${origin}/api/v1/keenetic/policies`),
+        first ? page.goto(origin) : page.reload(),
+      ]);
+      let [list] = await load(initial);
+      // Slow NDM refreshes can outlast the RCI timeout. Check that the existing
+      // policy survived, then follow the WebUI's reload instruction once.
+      if (list.status() === 502 && (await list.json()).code === "KEENETIC_RCI_UNAVAILABLE") {
+        console.warn("RCI temporarily unavailable, checking policy before reload");
+        await routing(pid, "exclude");
+        errors.delete(list);
+        [list] = await load(false);
+      }
+      assert.equal(list.status(), 200, "Keenetic policy discovery in WebUI");
+    }
+    await loadGroups(true);
     await check(name).toHaveValue("Entware");
     await name.fill("Entware CI");
     await page.locator("#save-changes").click();
     await check(page.locator("#save-changes")).toBeDisabled();
-    await page.reload();
+    await loadGroups();
     await check(name).toHaveValue("Entware CI");
     await tab("Settings");
     await tab("Keenetic");
@@ -236,7 +252,7 @@ async function webui(pid, index) {
     const group = page.locator(".groups-page .group-wrapper").nth(index);
     await check(group.locator(".rule .pattern input").first()).toHaveValue(domain);
     ssh(`ipset -q test mt_${id}_4 ${address}`);
-    assert.deepEqual(errors, []);
+    assert.deepEqual([...errors.values()], []);
     console.log("PASS Chromium save, LAN DNS, journal and matched rule");
   } finally {
     await browser.close();
