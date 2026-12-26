@@ -1,5 +1,6 @@
 #include "magitrickle/hosts_json.h"
 #include "magitrickle/models.h"
+#include "magitrickle/source_index.h"
 #include "rows.h"
 
 #include <arpa/inet.h>
@@ -99,8 +100,10 @@ typedef struct pair_key {
 } pair_key_t;
 
 static mt_err_t pair_key(const char *domain, const char *address, pair_key_t *key) {
+    if (!domain || !address) { return MT_ERR_INVAL; }
     size_t dn = strlen(domain) + 1, an = strlen(address);
     if (dn >= sizeof(key->bytes) || an >= sizeof(key->bytes) - dn) { return MT_ERR_LIMIT; }
+    if (!key) { return MT_OK; } /* Keep the same limit when indexing without a copy. */
     memcpy(key->bytes, domain, dn);
     memcpy(key->bytes + dn, address, an);
     key->len = dn + an;
@@ -385,7 +388,8 @@ mt_err_t mt_hosts_sub_merge_overrides(mt_hosts_subscription_t *next, const mt_ho
 }
 mt_err_t mt_hosts_sub_reconcile(const mt_hosts_subscription_t *s, mt_hosts_record_t **rules,
                                 size_t count, const mt_hosts_config_t *existing) {
-    mt_lookup_t previous = {0}, overrides = {0};
+    mt_source_index_t previous = {.key_at = mt_hosts_key};
+    mt_lookup_t overrides = {0};
     pair_key_t key;
     mt_id_pool_t pool = {0};
     mt_err_t err = mt_id_set_reserve(&pool.used, s->n_rules);
@@ -393,14 +397,17 @@ mt_err_t mt_hosts_sub_reconcile(const mt_hosts_subscription_t *s, mt_hosts_recor
         const mt_hosts_subscription_t *source = existing->subscriptions[i];
         err = mt_id_set_add(&pool.used, source->id);
         for (size_t k = 0; err == MT_OK && k < source->n_rules; k++) {
+            if (!source->rules[k]) { continue; }
             err = mt_id_set_add(&pool.used, source->rules[k]->id);
         }
     }
-    if (err == MT_OK) { err = mt_lookup_reserve(&previous, s->n_rules); }
+    if (err == MT_OK && s->n_rules) { err = mt_source_index_build(&previous, NULL, 0, s->n_rules); }
     if (err == MT_OK) { err = mt_lookup_reserve(&overrides, s->n_overrides); }
     for (size_t i = 0; err == MT_OK && i < s->n_rules; i++) {
-        err = pair_key(s->rules[i]->rule, s->rules[i]->address, &key);
-        if (err == MT_OK) { err = mt_lookup_put(&previous, key.bytes, key.len, i, NULL); }
+        if (!s->rules[i]) { continue; }
+        mt_source_key_t pair = mt_hosts_key(s->rules, i);
+        err = pair_key(pair.rule, pair.address, NULL);
+        if (err == MT_OK) { mt_source_index_row(&previous, s->rules, pair, i + 1); }
     }
     for (size_t i = 0; err == MT_OK && i < s->n_overrides; i++) {
         err = pair_key(s->overrides[i]->rule, s->overrides[i]->address, &key);
@@ -408,22 +415,25 @@ mt_err_t mt_hosts_sub_reconcile(const mt_hosts_subscription_t *s, mt_hosts_recor
     }
     for (size_t i = 0; err == MT_OK && i < count; i++) {
         size_t found;
-        err = pair_key(rules[i]->rule, rules[i]->address, &key);
+        if (!rules[i]) { err = MT_ERR_INVAL; break; }
+        mt_source_key_t pair = mt_hosts_key(rules, i);
+        err = pair_key(pair.rule, pair.address, s->n_overrides ? &key : NULL);
         if (err != MT_OK) { break; }
-        if (mt_lookup_get(&previous, key.bytes, key.len, &found)) {
-            rules[i]->id = s->rules[found]->id;
-            rules[i]->enable = s->rules[found]->enable;
+        size_t row = previous.cap ? mt_source_index_row(&previous, s->rules, pair, 0) : 0;
+        if (row) {
+            rules[i]->id = s->rules[row - 1]->id;
+            rules[i]->enable = s->rules[row - 1]->enable;
         } else {
             /* Every previous row and source ID is already reserved, including
              * survivors that appear later in the new list. */
             err = mt_id_set_add(&pool.used, rules[i]->id);
             if (err == MT_ERR_EXIST) { err = mt_id_pool_unique(&pool, NULL, &rules[i]->id); }
         }
-        if (mt_lookup_get(&overrides, key.bytes, key.len, &found)) {
+        if (s->n_overrides && mt_lookup_get(&overrides, key.bytes, key.len, &found)) {
             rules[i]->enable = s->overrides[found]->enable;
         }
     }
-    mt_lookup_clear(&previous); mt_lookup_clear(&overrides); mt_id_set_clear(&pool.used);
+    free(previous.rows); mt_lookup_clear(&overrides); mt_id_set_clear(&pool.used);
     return err;
 }
 
