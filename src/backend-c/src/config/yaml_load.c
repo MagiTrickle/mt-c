@@ -1,7 +1,8 @@
 #include "magitrickle/profiles.h"
 #include "magitrickle/hosts_json.h"
-/* Config loader: libyaml document API + yaml.v2 typing semantics +
+/* Config loader: libyaml events + yaml.v2 typing semantics +
  * Go LoadConfig overlay behaviour (config.go). */
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +11,7 @@
 #include "magitrickle/log.h"
 #include "magitrickle/yamlio.h"
 #include "yaml_scalar.h"
+#include "rows.h"
 
 typedef yaml_node_t node_t;
 
@@ -649,6 +651,16 @@ static mt_err_t load_rule(yaml_document_t *doc, node_t *n, mt_rule_t *r)
     return MT_OK;
 }
 
+static mt_err_t add_rule(yaml_document_t *doc, node_t *item, mt_group_t *g)
+{
+    mt_rule_t *rule = mt_rule_new();
+    if (!rule) { return MT_ERR_NOMEM; }
+    mt_err_t err = load_rule(doc, item, rule);
+    if (err == MT_OK) { err = mt_group_add_rule(g, rule); }
+    if (err != MT_OK) { mt_rule_free(rule); }
+    return err;
+}
+
 static mt_err_t load_group(yaml_document_t *doc, node_t *n, mt_group_t *g)
 {
     mt_err_t err = MT_OK;
@@ -679,22 +691,8 @@ static mt_err_t load_group(yaml_document_t *doc, node_t *n, mt_group_t *g)
         }
         for (yaml_node_item_t *it = rules->data.sequence.items.start;
              it < rules->data.sequence.items.top; it++) {
-            node_t *item = node_of(doc, *it);
-            if (item == NULL) {
-                return MT_ERR_INVAL;
-            }
-            mt_rule_t *rule = mt_rule_new();
-            if (rule == NULL) {
-                return MT_ERR_NOMEM;
-            }
-            err = load_rule(doc, item, rule);
-            if (err == MT_OK) {
-                err = mt_group_add_rule(g, rule);
-            }
-            if (err != MT_OK) {
-                mt_rule_free(rule);
-                return err;
-            }
+            err = add_rule(doc, node_of(doc, *it), g);
+            if (err != MT_OK) { return err; }
         }
     }
     return MT_OK;
@@ -718,6 +716,42 @@ static mt_err_t load_sub_rule(yaml_document_t *doc, node_t *n,
         return err;
     }
     return MT_OK;
+}
+
+static mt_err_t add_sub_rule(yaml_document_t *doc, node_t *item, mt_subscription_t *s)
+{
+    mt_sub_rule_t *rule = mt_sub_rule_new();
+    if (!rule) { return MT_ERR_NOMEM; }
+    mt_err_t err = load_sub_rule(doc, item, rule);
+    if (err == MT_OK) { err = mt_subscription_add_rule(s, rule); }
+    if (err != MT_OK) { mt_sub_rule_free(rule); }
+    return err;
+}
+
+static mt_err_t add_override(yaml_document_t *doc, node_t *item, mt_subscription_t *s)
+{
+    mt_err_t err = MT_OK;
+    if (!item || item->type != YAML_MAPPING_NODE) return MT_ERR_INVAL;
+    char *pattern = NULL, *type = NULL;
+    int enable = -1;
+    getter_res_t rv = get_string(map_get(doc, item, "rule"), &pattern, &err);
+    if (rv != GET_OK || err != MT_OK) { free(pattern); return MT_ERR_INVAL; }
+    node_t *type_node = map_get(doc, item, "type");
+    if (type_node && !node_is_null(type_node)) {
+        rv = get_string(type_node, &type, &err);
+        if (rv != GET_OK || err != MT_OK) { free(pattern); free(type); return MT_ERR_INVAL; }
+    }
+    node_t *enable_node = map_get(doc, item, "enable");
+    if (enable_node && !node_is_null(enable_node)) {
+        bool flag;
+        rv = get_bool(enable_node, &flag, &err);
+        if (rv != GET_OK || err != MT_OK) { free(pattern); free(type); return MT_ERR_INVAL; }
+        enable = flag ? 1 : 0;
+    }
+    if (mt_subscription_override_find(s, pattern)) err = MT_ERR_EXIST;
+    if (err == MT_OK) err = mt_subscription_override_set(s, pattern, type, enable);
+    free(pattern); free(type);
+    return err;
 }
 
 static mt_err_t load_subscription(yaml_document_t *doc, node_t *n,
@@ -776,22 +810,8 @@ static mt_err_t load_subscription(yaml_document_t *doc, node_t *n,
         }
         for (yaml_node_item_t *it = rules->data.sequence.items.start;
              it < rules->data.sequence.items.top; it++) {
-            node_t *item = node_of(doc, *it);
-            if (item == NULL) {
-                return MT_ERR_INVAL;
-            }
-            mt_sub_rule_t *rule = mt_sub_rule_new();
-            if (rule == NULL) {
-                return MT_ERR_NOMEM;
-            }
-            err = load_sub_rule(doc, item, rule);
-            if (err == MT_OK) {
-                err = mt_subscription_add_rule(s, rule);
-            }
-            if (err != MT_OK) {
-                mt_sub_rule_free(rule);
-                return err;
-            }
+            err = add_sub_rule(doc, node_of(doc, *it), s);
+            if (err != MT_OK) { return err; }
         }
     }
     node_t *overrides = map_get(doc, n, "overrides");
@@ -800,27 +820,7 @@ static mt_err_t load_subscription(yaml_document_t *doc, node_t *n,
         s->overrides_present = true;
         for (yaml_node_item_t *it = overrides->data.sequence.items.start;
              it < overrides->data.sequence.items.top; it++) {
-            node_t *item = node_of(doc, *it);
-            if (!item || item->type != YAML_MAPPING_NODE) return MT_ERR_INVAL;
-            char *pattern = NULL, *type = NULL;
-            int enable = -1;
-            getter_res_t rv = get_string(map_get(doc, item, "rule"), &pattern, &err);
-            if (rv != GET_OK || err != MT_OK) { free(pattern); return MT_ERR_INVAL; }
-            node_t *type_node = map_get(doc, item, "type");
-            if (type_node && !node_is_null(type_node)) {
-                rv = get_string(type_node, &type, &err);
-                if (rv != GET_OK || err != MT_OK) { free(pattern); free(type); return MT_ERR_INVAL; }
-            }
-            node_t *enable_node = map_get(doc, item, "enable");
-            if (enable_node && !node_is_null(enable_node)) {
-                bool flag;
-                rv = get_bool(enable_node, &flag, &err);
-                if (rv != GET_OK || err != MT_OK) { free(pattern); free(type); return MT_ERR_INVAL; }
-                enable = flag ? 1 : 0;
-            }
-            if (mt_subscription_override_find(s, pattern)) err = MT_ERR_EXIST;
-            if (err == MT_OK) err = mt_subscription_override_set(s, pattern, type, enable);
-            free(pattern); free(type);
+            err = add_override(doc, node_of(doc, *it), s);
             if (err != MT_OK) return err;
         }
         err = mt_subscription_restore_cached_rules(s);
@@ -881,7 +881,8 @@ static cJSON *hosts_yaml_json(yaml_document_t *doc, node_t *node, const char *ke
             if (!scalar_is_plain(node) || v.kind != MT_SCALAR_INT) { return NULL; }
             return cJSON_CreateNumber(v.is_uint ? (double)v.u : (double)v.i);
         }
-        return cJSON_CreateString(text);
+        /* The row/document outlives this temporary JSON view. */
+        return cJSON_CreateStringReference(text);
     }
     cJSON *out = node->type == YAML_MAPPING_NODE ? cJSON_CreateObject() :
                  node->type == YAML_SEQUENCE_NODE ? cJSON_CreateArray() : NULL;
@@ -891,7 +892,7 @@ static cJSON *hosts_yaml_json(yaml_document_t *doc, node_t *node, const char *ke
             node_t *name = node_of(doc, p->key);
             if (!name || name->type != YAML_SCALAR_NODE) { goto fail; }
             cJSON *value = hosts_yaml_json(doc, node_of(doc, p->value), scalar_text(name), depth + 1, budget);
-            if (!value || !cJSON_AddItemToObject(out, scalar_text(name), value)) { cJSON_Delete(value); goto fail; }
+            if (!value || !cJSON_AddItemToObjectCS(out, scalar_text(name), value)) { cJSON_Delete(value); goto fail; }
         }
     } else {
         for (yaml_node_item_t *p = node->data.sequence.items.start; p < node->data.sequence.items.top; p++) {
@@ -904,23 +905,15 @@ fail:
     cJSON_Delete(out); return NULL;
 }
 
+#include "yaml_stream.inc"
+
 static mt_err_t load_yaml(mt_config_t *cfg, FILE *file, const char *buf, size_t len)
 {
-    yaml_parser_t parser;
-    yaml_document_t doc;
-    if (!yaml_parser_initialize(&parser)) {
-        return MT_ERR_NOMEM;
-    }
-    if (file) { yaml_parser_set_input_file(&parser, file); }
-    else { yaml_parser_set_input_string(&parser, (const unsigned char *)buf, len); }
-    if (!yaml_parser_load(&parser, &doc)) {
-        yaml_parser_delete(&parser);
-        return file && ferror(file) ? MT_ERR_IO : MT_ERR_PROTO;
-    }
-    yaml_parser_delete(&parser);
-
-    mt_err_t err = MT_OK;
-    mt_hosts_config_t hosts = {0};
+    yaml_document_t doc = {0};
+    rows_t rows = {0};
+    mt_err_t err = parse_yaml(&doc, &rows, file, buf, len);
+    if (err != MT_OK) { return err; }
+    mt_hosts_config_t *hosts = &rows.data.hosts;
     mt_id_set_t group_ids = {0};
     bool have_hosts = false;
     node_t *root = doc_root(&doc);
@@ -958,16 +951,16 @@ static mt_err_t load_yaml(mt_config_t *cfg, FILE *file, const char *buf, size_t 
     node_t *hosts_node = NULL;
     if (!map_get_unique(&doc, root, "hosts", &hosts_node)) { err = MT_ERR_INVAL; goto out; }
     if (hosts_node) {
-        size_t budget = 2000000;
-        cJSON *json = hosts_yaml_json(&doc, hosts_node, NULL, 0, &budget);
-        err = json ? mt_hosts_config_parse_json(json, &hosts, true, NULL, 0) : MT_ERR_INVAL;
+        if (rows.hosts_error) { err = rows.hosts_error; goto out; }
+        cJSON *json = hosts_yaml_json(&doc, hosts_node, NULL, 0, &rows.hosts_budget);
+        err = json ? mt_hosts_read_config(json, hosts, true, &rows.group_ids, &rows.sub_ids) : MT_ERR_INVAL;
         cJSON_Delete(json);
         if (err != MT_OK) { goto out; }
         have_hosts = true;
     }
 
     node_t *app = root != NULL ? map_get(&doc, root, "app") : NULL;
-    if (mt_hosts_config_active(have_hosts ? &hosts : &cfg->hosts)) {
+    if (mt_hosts_config_active(have_hosts ? hosts : &cfg->hosts)) {
         mt_dns_mode_t mode = cfg->app.dns_proxy.mode;
         uint16_t queue = cfg->app.dns_proxy.nfqueue.queue_num;
         node_t *dns = app && app->type == YAML_MAPPING_NODE ? map_get(&doc, app, "dnsProxy") : NULL;
@@ -1016,7 +1009,10 @@ static mt_err_t load_yaml(mt_config_t *cfg, FILE *file, const char *buf, size_t 
                 err = MT_ERR_INVAL;
                 goto out;
             }
-            mt_group_t *g = mt_group_new();
+            size_t pos = (size_t)(it - groups->data.sequence.items.start);
+            if (rows.groups.error && rows.groups.panel == pos) { err = rows.groups.error; goto out; }
+            mt_group_t *g = rows.data.n_groups ? rows.data.groups[pos] : mt_group_new();
+            if (rows.data.n_groups) { rows.data.groups[pos] = NULL; }
             if (g == NULL) {
                 err = MT_ERR_NOMEM;
                 goto out;
@@ -1054,7 +1050,10 @@ static mt_err_t load_yaml(mt_config_t *cfg, FILE *file, const char *buf, size_t 
                 err = MT_ERR_INVAL;
                 goto out;
             }
-            mt_subscription_t *s = mt_subscription_new();
+            size_t pos = (size_t)(it - subs->data.sequence.items.start);
+            if (rows.subs.error && rows.subs.panel == pos) { err = rows.subs.error; goto out; }
+            mt_subscription_t *s = rows.data.n_subscriptions ? rows.data.subscriptions[pos] : mt_subscription_new();
+            if (rows.data.n_subscriptions) { rows.data.subscriptions[pos] = NULL; }
             if (s == NULL) {
                 err = MT_ERR_NOMEM;
                 goto out;
@@ -1075,16 +1074,16 @@ static mt_err_t load_yaml(mt_config_t *cfg, FILE *file, const char *buf, size_t 
         : mt_config_check_route_id_collisions(cfg);
     if (err == MT_OK) { err = mt_profiles_normalize(cfg); }
     if (err == MT_OK && cfg->app.dns_proxy.mode == MT_DNS_MODE_NFQUEUE &&
-        mt_hosts_config_active(have_hosts ? &hosts : &cfg->hosts)) {
+        mt_hosts_config_active(have_hosts ? hosts : &cfg->hosts)) {
         MT_ERROR("Domain addresses require DNS proxy mode; NFQUEUE is passive");
         err = MT_ERR_INVAL;
     }
     if (err == MT_OK && have_hosts) {
-        mt_hosts_config_clear(&cfg->hosts); cfg->hosts = hosts; memset(&hosts, 0, sizeof(hosts));
+        mt_hosts_config_clear(&cfg->hosts); cfg->hosts = *hosts; memset(hosts, 0, sizeof(*hosts));
     }
 out:
     mt_id_set_clear(&group_ids);
-    mt_hosts_config_clear(&hosts);
+    clear_rows(&rows);
     free(version_owned);
     yaml_document_delete(&doc);
     return err;

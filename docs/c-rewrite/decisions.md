@@ -5644,3 +5644,12 @@ rows when `rulesBase` matches, and accepts canonical metadata and the new
 revision. An unrelated concurrent edit, reload or full replacement can force
 a full reply. Stale edited fields still fail with 409. Legacy responses and
 post-apply persistence errors keep the full collection and assigned IDs.
+
+## YAML rule sequences (2026-12-26)
+
+Read routing and Hosts rules and overrides one row at a time with libyaml
+events. Keep the headers and empty sequence markers until syntax, version and
+priority checks finish. This preserves overlay order and distinguishes missing
+overrides from an explicit empty list. Hosts uses the same row validators as
+the JSON API. Anchors, duplicate collection keys and deeply nested extensions
+fall back to the document loader. Non-seekable files use it from the start.
