@@ -679,6 +679,7 @@ static mt_err_t apply_group_contents(mt_app_t *app, mt_ruleset_t *rs, mt_group_t
     if (err == MT_OK) {
         mt_group_t previous = *live;
         *live = *candidate;
+        live->rules_revision = 0;
         *candidate = previous; /* caller frees exactly the superseded ownership */
         if (snapshot) { mt_dns_pipeline_set_snapshot(app->pipeline, snapshot); snapshot = NULL; }
     }

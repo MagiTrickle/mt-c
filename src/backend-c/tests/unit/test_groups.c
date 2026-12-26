@@ -183,14 +183,16 @@ static const char *body_of(const char *resp) {
  * (if out_json != NULL) the parsed body -- caller owns *out_json via
  * cJSON_Delete. method/path/body may embed a Content-Length-computed body;
  * body may be NULL for no body. */
-static int do_request(const char *method, const char *path, const char *body, cJSON **out_json) {
+static int request_groups(const char *method, const char *path, const char *body,
+                          bool compact, cJSON **out_json) {
     int fd = connect_tcp(TEST_PORT);
     if (fd < 0) { return -1; }
     char header[1024];
     size_t len = body ? strlen(body) : 0;
     int n = snprintf(header, sizeof(header),
                      "%s %s HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
-                     "Content-Length: %zu\r\nConnection: close\r\n\r\n", method, path, len);
+                     "%sContent-Length: %zu\r\nConnection: close\r\n\r\n", method, path,
+                     compact ? "Prefer: compact-rules\r\n" : "", len);
     if (n < 0 || (size_t)n >= sizeof(header)) { close(fd); return -1; }
     const char *parts[] = {header, body}; size_t sizes[] = {(size_t)n, len};
     for (size_t i = 0; i < 2; i++) {
@@ -207,6 +209,10 @@ static int do_request(const char *method, const char *path, const char *body, cJ
     int status = got > 0 ? status_code_of(resp) : -1;
     if (out_json) { *out_json = got > 0 && *body_of(resp) ? cJSON_Parse(body_of(resp)) : NULL; }
     free(resp); return status;
+}
+
+static int do_request(const char *method, const char *path, const char *body, cJSON **out_json) {
+    return request_groups(method, path, body, false, out_json);
 }
 
 static const char *jstr(cJSON *obj, const char *key) {
@@ -609,6 +615,73 @@ TEST fifty_thousand_group_rules_full_compact_strict_and_persist(void) {
     cJSON_Delete(out); harness_stop(h); PASS();
 }
 
+TEST compact_reply_only_reuses_the_confirmed_group_revision(void) {
+    harness_t *h = harness_start_saved(true); ASSERT(h);
+    const char *path = "/api/v1/groups";
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", path,
+        "{\"id\":\"aabbccdd\",\"rules\":[{\"name\":\"legacy\",\"type\":\"domain\",\"rule\":\"one.test\",\"enable\":true}]}", NULL));
+    ASSERT_EQ(200, request_groups("GET", "/api/v1/groups?with_rules=true", NULL, true, &out));
+    cJSON *group = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(out, "groups"), 0);
+    const char *revision = jstr(group, "rulesRevision");
+    ASSERT(revision && strlen(revision) == 16);
+    char base[17]; memcpy(base, revision, sizeof(base));
+    cJSON *first = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(group, "rules"), 0);
+    ASSERT(first && jstr(first, "id"));
+    char edit[768];
+    snprintf(edit, sizeof(edit),
+        "{\"groups\":[{\"id\":\"aabbccdd\",\"name\":\"renamed\",\"color\":\"#ABCDEF\",\"rulesRevision\":\"%s\","
+        "\"ruleChanges\":[{\"id\":\"%s\",\"name\":\"legacy\",\"type\":\"domain\",\"rule\":\"two.test\",\"enable\":true,"
+        "\"previous\":{\"name\":\"legacy\",\"type\":\"domain\",\"rule\":\"one.test\",\"enable\":true}}]},"
+        "{\"id\":\"eeee0000\",\"name\":\"new\",\"rules\":[{\"rule\":\"three.test\"}]}]}", base, jstr(first, "id"));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, request_groups("PUT", path, edit, true, &out));
+    cJSON *groups = cJSON_GetObjectItemCaseSensitive(out, "groups");
+    group = cJSON_GetArrayItem(groups, 0);
+    ASSERT_STR_EQ("#abcdef", jstr(group, "color"));
+    ASSERT_STR_EQ(base, jstr(group, "rulesBase"));
+    ASSERT(!cJSON_HasObjectItem(group, "rules"));
+    revision = jstr(group, "rulesRevision");
+    ASSERT(revision && strcmp(base, revision));
+    cJSON *created = cJSON_GetArrayItem(groups, 1);
+    ASSERT(jstr(cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(created, "rules"), 0), "id"));
+    ASSERT(!jstr(created, "rulesBase"));
+    static const char metadata[] = "{\"groups\":[{\"id\":\"aabbccdd\",\"name\":\"renamed\","
+                           "\"rulesRevision\":\"%s\",\"ruleChanges\":[]}]}";
+    char next[256];
+    snprintf(next, sizeof(next), metadata, revision);
+    cJSON_Delete(out);
+    ASSERT_EQ(409, request_groups("PUT", path, edit, true, NULL));
+    ASSERT_EQ(200, request_groups("PUT", path, next, true, &out));
+    group = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(out, "groups"), 0);
+    ASSERT(!cJSON_HasObjectItem(group, "rules"));
+    snprintf(next, sizeof(next), metadata, jstr(group, "rulesRevision"));
+    cJSON_Delete(out);
+
+    /* An unrelated edit by another client must be visible on the next save. */
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups/aabbccdd/rules", "{\"rule\":\"other.test\"}", NULL));
+    ASSERT_EQ(200, request_groups("PUT", path, next, true, &out));
+    group = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(out, "groups"), 0);
+    cJSON *rules = cJSON_GetObjectItemCaseSensitive(group, "rules");
+    ASSERT_EQ(2, cJSON_GetArraySize(rules));
+    ASSERT_STR_EQ("two.test", jstr(cJSON_GetArrayItem(rules, 0), "rule"));
+    ASSERT_STR_EQ("other.test", jstr(cJSON_GetArrayItem(rules, 1), "rule"));
+    ASSERT(!jstr(group, "rulesBase"));
+    snprintf(next, sizeof(next), metadata, jstr(group, "rulesRevision"));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, do_request("PUT", path, next, &out));
+    group = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(out, "groups"), 0);
+    ASSERT(cJSON_HasObjectItem(group, "rules") && !jstr(group, "rulesRevision"));
+    cJSON_Delete(out);
+    ASSERT_EQ(0, rmdir(h->save_dir));
+    ASSERT_EQ(500, request_groups("PUT", "/api/v1/groups?save=true", next, true, &out));
+    ASSERT_STR_EQ("PERSISTENCE_FAILED", jstr(out, "code"));
+    group = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(out, "groups"), 0);
+    ASSERT_EQ(2, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(group, "rules")));
+    ASSERT(!jstr(group, "rulesBase"));
+    cJSON_Delete(out); harness_stop(h); PASS();
+}
+
 TEST partial_edits_do_not_mutate_live_rows_on_late_conflict(void) {
     harness_t *h = harness_start(); ASSERT(h);
     const char *path = "/api/v1/groups/aabbccdd";
@@ -799,6 +872,7 @@ GREATEST_MAIN_DEFS();
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(fifty_thousand_group_rules_full_compact_strict_and_persist);
+    RUN_TEST(compact_reply_only_reuses_the_confirmed_group_revision);
     RUN_TEST(partial_edits_do_not_mutate_live_rows_on_late_conflict);
     RUN_TEST(failed_group_save_returns_error_and_keeps_dirty_retry_possible);
     RUN_TEST(group_create_and_bulk_reject_subscription_id_collision);

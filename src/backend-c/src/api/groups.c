@@ -2,6 +2,8 @@
  * api/v1/converters.go (compatibility-contract.md §2). */
 #include "magitrickle/groups.h"
 
+#include <inttypes.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -9,6 +11,7 @@
 
 #include "magitrickle/id_pool.h"
 #include "magitrickle/log.h"
+#include "magitrickle/rand.h"
 
 #include "rule_request.h"
 
@@ -259,22 +262,47 @@ static bool resolve_rule(mt_ruleset_t *rs, mt_http_req_t *req, mt_http_res_t *re
     return false;
 }
 
-static cJSON *parse_body_json(mt_http_req_t *req) {
+static cJSON *parse_body_json(mt_http_req_t *req, bool strict) {
     size_t body_len;
     const uint8_t *body = mt_http_req_body(req, &body_len);
+    if (strict) { return mt_json_parse_document((const char *)body, body_len); }
     return body_len > 0 ? cJSON_ParseWithLength((const char *)body, body_len) : NULL;
 }
 
 /* ---- /api/v1/groups ---------------------------------------------------------- */
 
-static cJSON *groups_json(mt_groups_ctx_t *ctx, bool with_rules) {
+static bool compact_rules(const mt_http_req_t *req) {
+    const char *prefer = mt_http_req_header(req, "Prefer");
+    return prefer && !strcmp(prefer, "compact-rules");
+}
+
+static const char *revision_text(uint64_t revision, char text[17]) {
+    snprintf(text, 17, "%016" PRIx64, revision);
+    return text;
+}
+
+/* A fresh model starts without a revision. Reusing the exact live group
+ * keeps its revision. Batch the initial random seed across one response. */
+static cJSON *groups_json(mt_groups_ctx_t *ctx, bool with_rules, bool compact,
+                          const uint64_t *bases) {
     cJSON *out = cJSON_CreateObject();
     cJSON *arr = out ? cJSON_AddArrayToObject(out, "groups") : NULL;
     if (!arr) { cJSON_Delete(out); return NULL; }
     size_t n = mt_app_user_group_count(ctx->app);
+    uint64_t seed = 0;
     for (size_t i = 0; i < n; i++) {
-        const mt_group_t *g = mt_ruleset_group(mt_app_user_group_at(ctx->app, i));
-        if (!mt_json_append(arr, mt_group_json(g, with_rules))) {
+        mt_group_t *g = mt_ruleset_group_mut(mt_app_user_group_at(ctx->app, i));
+        if (compact && !g->rules_revision) {
+            if (!seed && mt_random_bytes((uint8_t *)&seed, sizeof(seed)) != MT_OK) { seed = 0; }
+            if (seed) { g->rules_revision = seed++; }
+        }
+        bool versioned = compact && g->rules_revision;
+        bool omit = versioned && bases && bases[i];
+        cJSON *group = mt_group_json(g, with_rules && !omit);
+        char text[17];
+        if (!mt_json_append(arr, group) ||
+            (versioned && !cJSON_AddStringToObject(group, "rulesRevision", revision_text(g->rules_revision, text))) ||
+            (omit && !cJSON_AddStringToObject(group, "rulesBase", revision_text(bases[i], text)))) {
             cJSON_Delete(out);
             return NULL;
         }
@@ -284,12 +312,13 @@ static cJSON *groups_json(mt_groups_ctx_t *ctx, bool with_rules) {
 
 static void handle_get_groups(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     bool with_rules = mt_http_req_query_is_true(req, "with_rules");
-    mt_http_res_write_json(res, 200, groups_json(ud, with_rules));
+    mt_http_res_write_json(res, 200, groups_json(ud, with_rules, with_rules && compact_rules(req), NULL));
 }
 
 static void handle_put_groups(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     mt_groups_ctx_t *ctx = ud;
-    cJSON *json = parse_body_json(req);
+    bool compact = compact_rules(req);
+    cJSON *json = parse_body_json(req, compact);
     if (!json) {
         mt_http_res_write_error(res, 400, "failed to parse request");
         return;
@@ -309,6 +338,7 @@ static void handle_put_groups(mt_http_req_t *req, mt_http_res_t *res, void *ud) 
         return;
     }
     mt_lookup_t index = {0};
+    uint64_t *bases = compact && n_req ? calloc((size_t)n_req, sizeof(*bases)) : NULL;
     int i = 0;
     for (const cJSON *item = groups_j->child; item && i < n_req; item = item->next) {
         size_t pos;
@@ -316,11 +346,19 @@ static void handle_put_groups(mt_http_req_t *req, mt_http_res_t *res, void *ud) 
         const char *message = "invalid group";
         if (err == MT_OK) {
             mt_ruleset_t *rs = mt_app_user_group_at(ctx->app, pos);
-            err = group_from_req(ctx->app, item, rs ? mt_ruleset_group(rs) : NULL,
-                                 &new_groups[i], &message);
+            const mt_group_t *live = rs ? mt_ruleset_group(rs) : NULL;
+            err = group_from_req(ctx->app, item, live, &new_groups[i], &message);
+            /* Previous fields guard edited rows only. A different revision
+             * may include other clients' changes, so return that list in full. */
+            char text[17];
+            if (bases && live && live->rules_revision && cJSON_GetObjectItemCaseSensitive(item, "ruleChanges") &&
+                !strcmp(request_string(item, "rulesRevision"), revision_text(live->rules_revision, text))) {
+                bases[i] = live->rules_revision;
+            }
         }
         if (err != MT_OK) {
             mt_lookup_clear(&index);
+            free(bases);
             cJSON_Delete(json);
             for (int j = 0; j < i; j++) { mt_group_free(new_groups[j]); }
             free(new_groups);
@@ -334,11 +372,13 @@ static void handle_put_groups(mt_http_req_t *req, mt_http_res_t *res, void *ud) 
 
     mt_err_t err = mt_app_replace_groups(ctx->app, new_groups, (size_t)n_req);
     if (err != MT_OK) {
+        free(bases);
         mt_http_res_write_error(res, err == MT_ERR_EXIST ? 409 : 500, mt_err_str(err));
         return;
     }
     mt_err_t save = save_if_requested(ctx, req);
-    cJSON *out = groups_json(ctx, true);
+    cJSON *out = groups_json(ctx, true, compact && save == MT_OK, bases);
+    free(bases);
     if (save != MT_OK) {
         /* Keep the canonical edit baseline, including new IDs, on disk failure. */
         if (!out || !cJSON_AddStringToObject(out, "error", "failed to save config file; changes are active only in memory") ||
@@ -355,7 +395,7 @@ static void handle_put_groups(mt_http_req_t *req, mt_http_res_t *res, void *ud) 
 
 static void handle_create_group(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     mt_groups_ctx_t *ctx = ud;
-    cJSON *json = parse_body_json(req);
+    cJSON *json = parse_body_json(req, false);
     if (!json) {
         mt_http_res_write_error(res, 400, "failed to parse request");
         return;
@@ -391,7 +431,7 @@ static void handle_put_group(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     mt_ruleset_t *rs;
     if (!resolve_group(ctx, req, res, &rs)) { return; }
 
-    cJSON *json = parse_body_json(req);
+    cJSON *json = parse_body_json(req, false);
     if (!json) {
         mt_http_res_write_error(res, 400, "failed to parse request");
         return;
@@ -467,7 +507,7 @@ static void handle_put_rules(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     mt_ruleset_t *rs;
     if (!resolve_group(ctx, req, res, &rs)) { return; }
 
-    cJSON *json = parse_body_json(req);
+    cJSON *json = parse_body_json(req, false);
     if (!json) {
         mt_http_res_write_error(res, 400, "failed to parse request");
         return;
@@ -501,7 +541,7 @@ static void handle_create_rule(mt_http_req_t *req, mt_http_res_t *res, void *ud)
     mt_ruleset_t *rs;
     if (!resolve_group(ctx, req, res, &rs)) { return; }
 
-    cJSON *json = parse_body_json(req);
+    cJSON *json = parse_body_json(req, false);
     if (!json) {
         mt_http_res_write_error(res, 400, "failed to parse request");
         return;
@@ -549,7 +589,7 @@ static void handle_put_rule(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     size_t idx;
     if (!resolve_rule(rs, req, res, &idx)) { return; }
 
-    cJSON *json = parse_body_json(req);
+    cJSON *json = parse_body_json(req, false);
     if (!json) {
         mt_http_res_write_error(res, 400, "failed to parse request");
         return;

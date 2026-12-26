@@ -60,6 +60,7 @@ typedef struct mt_group {
     uint16_t priority;
     mt_rule_t **rules;
     size_t n_rules;
+    uint64_t rules_revision; /* runtime only, zero until a compact client reads this list */
 } mt_group_t;
 
 /* Internal ordering key, never persisted in priority. The low bit gives a

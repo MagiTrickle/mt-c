@@ -5634,3 +5634,13 @@ Keep the first cached ID per surviving source text, even if an earlier new row
 drew the same random ID. Reserve survivors before repairing missing or duplicate
 IDs. A reordered download alone still leaves the live order and last_update
 unchanged. Explicit overrides remain authoritative as in D-82.
+
+## Optional compact group acknowledgements (2026-12-26)
+
+With `Prefer: compact-rules`, GET with rules and successful bulk PUT return
+per-group runtime revisions. Only an acknowledged `ruleChanges` list based
+on the current revision can omit the array. The client reuses its submitted
+rows when `rulesBase` matches, and accepts canonical metadata and the new
+revision. An unrelated concurrent edit, reload or full replacement can force
+a full reply. Stale edited fields still fail with 409. Legacy responses and
+post-apply persistence errors keep the full collection and assigned IDs.
