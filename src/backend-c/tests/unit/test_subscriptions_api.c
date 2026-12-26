@@ -383,6 +383,44 @@ TEST put_subscriptions_missing_key_and_missing_url(void) {
     PASS();
 }
 
+TEST reordered_subscriptions_keep_rows_and_repair_only_conflicting_ids(void) {
+    harness_t *h = harness_start();
+    ASSERT(h);
+    const char *path = "/api/v1/subscriptions?save=false";
+    ASSERT_EQ(200, do_request("PUT", path, "{\"subscriptions\":["
+        "{\"id\":\"11111111\",\"url\":\"https://a.test/a\",\"rules\":["
+        "{\"rule\":\"one.test\",\"type\":\"domain\",\"enable\":false}]},"
+        "{\"id\":\"22222222\",\"url\":\"https://b.test/b\",\"rules\":["
+        "{\"rule\":\"two.test\",\"type\":\"domain\",\"enable\":true}]}]}", NULL));
+    const mt_subscription_t *a = mt_app_subscription_at(h->app, 0);
+    const mt_subscription_t *b = mt_app_subscription_at(h->app, 1);
+    ASSERT(a && b && a->n_rules == 1 && b->n_rules == 1);
+    mt_id_t aid = a->id, bid = b->id, first = a->rules[0]->id, second = b->rules[0]->id;
+    ASSERT_EQ(200, do_request("PUT", path, "{\"subscriptions\":["
+        "{\"id\":\"22222222\",\"url\":\"https://b.test/b\"},"
+        "{\"id\":\"00000000\",\"url\":\"https://z.test/z\"},"
+        "{\"id\":\"11111111\",\"url\":\"https://a.test/a\"},"
+        "{\"id\":\"11111111\",\"url\":\"https://a.test/a\"}]}", NULL));
+    ASSERT_EQ(4u, mt_app_subscription_count(h->app));
+    b = mt_app_subscription_at(h->app, 0);
+    a = mt_app_subscription_at(h->app, 2);
+    ASSERT(mt_id_equal(bid, b->id) && mt_id_equal(aid, a->id));
+    ASSERT_EQ(1u, a->n_rules);
+    ASSERT_EQ(1u, b->n_rules);
+    ASSERT(mt_id_equal(first, a->rules[0]->id) && mt_id_equal(second, b->rules[0]->id));
+    ASSERT(!a->rules[0]->enable && b->rules[0]->enable);
+    ASSERT_EQ(1u, a->n_overrides);
+    for (size_t i = 0; i < 4; i++) {
+        mt_id_t id = mt_app_subscription_at(h->app, i)->id;
+        ASSERT(!mt_id_is_zero(id));
+        for (size_t j = 0; j < i; j++) {
+            ASSERT(!mt_id_equal(id, mt_app_subscription_at(h->app, j)->id));
+        }
+    }
+    harness_stop(h);
+    PASS();
+}
+
 TEST put_subscriptions_bulk_replace_reuses_ids_and_seeds_last_update(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
@@ -991,6 +1029,7 @@ int main(int argc, char **argv) {
     RUN_TEST(delete_subscription_removes_it_and_404s_unknown);
     RUN_TEST(put_subscriptions_missing_key_and_missing_url);
     RUN_TEST(put_subscriptions_bulk_replace_reuses_ids_and_seeds_last_update);
+    RUN_TEST(reordered_subscriptions_keep_rows_and_repair_only_conflicting_ids);
     RUN_TEST(sync_unknown_subscription_is_404);
     RUN_TEST(sync_without_body_uses_subscription_url);
     RUN_TEST(sync_with_body_url_overrides_and_updates_subscription);

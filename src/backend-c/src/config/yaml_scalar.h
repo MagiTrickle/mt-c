@@ -27,6 +27,7 @@ typedef struct mt_scalar_value {
 
 /* Resolve a PLAIN scalar exactly like yaml.v2 resolve("", s). */
 mt_scalar_value_t mt_yaml_resolve_plain(const char *s);
+bool mt_yaml_plain_is_null(const char *s);
 
 /* encode.go isBase60Float port. */
 bool mt_yaml_is_base60_float(const char *s);

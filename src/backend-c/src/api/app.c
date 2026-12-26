@@ -181,6 +181,7 @@ static bool same_group(const mt_group_t *a, const mt_group_t *b) {
         !same_text(a->name, b->name) || !same_text(a->iface, b->iface) || !same_text(a->color, b->color)) { return false; }
     for (size_t i = 0; i < a->n_rules; i++) {
         const mt_rule_t *x = a->rules[i], *y = b->rules[i];
+        if (x == y) { continue; }
         if (!mt_id_equal(x->id, y->id) || x->enable != y->enable || !same_text(x->name, y->name) ||
             !same_text(x->type, y->type) || !same_text(x->rule, y->rule)) { return false; }
     }
@@ -468,13 +469,8 @@ mt_ruleset_t *mt_app_find_group_by_id(const mt_app_t *app, mt_id_t id) {
 }
 
 static mt_err_t validate_group_rule_ids(const mt_group_t *group) {
-    mt_lookup_t ids = {0}; mt_err_t err = MT_OK;
-    for (size_t i = 0; i < group->n_rules; i++) {
-        bool inserted;
-        err = mt_lookup_put(&ids, group->rules[i]->id.b, sizeof(group->rules[i]->id.b), i, &inserted);
-        if (err != MT_OK || !inserted) { if (err == MT_OK) { err = MT_ERR_INVAL; } break; }
-    }
-    mt_lookup_clear(&ids); return err;
+    mt_err_t err = mt_group_check_rule_ids(group);
+    return err == MT_ERR_EXIST ? MT_ERR_INVAL : err;
 }
 
 /* Validate/stage the whole request before altering live state. A single
@@ -487,7 +483,7 @@ mt_err_t mt_app_replace_groups(mt_app_t *app, mt_group_t **groups, size_t n) {
     app_nf_enter(app);
     mt_err_t err = MT_OK;
     mt_config_t replacement = {0};
-    mt_lookup_t ids = {0};
+    mt_id_set_t ids = {0};
     mt_ruleset_t **next = n ? calloc(n, sizeof(*next)) : NULL;
     bool *reused = n ? calloc(n, sizeof(*reused)) : NULL;
     bool *rebound = n ? calloc(n, sizeof(*rebound)) : NULL;
@@ -501,9 +497,7 @@ mt_err_t mt_app_replace_groups(mt_app_t *app, mt_group_t **groups, size_t n) {
         same_order = mt_id_equal(groups[i]->id, app->cfg->groups[i]->id);
     }
     for (size_t i = 0; i < n; i++) {
-        bool inserted;
-        err = mt_lookup_put(&ids, groups[i]->id.b, sizeof(groups[i]->id.b), i, &inserted);
-        if (err == MT_OK && !inserted) { err = MT_ERR_EXIST; }
+        err = mt_id_set_add(&ids, groups[i]->id);
         if (err == MT_OK) { err = validate_group_rule_ids(groups[i]); }
         if (err == MT_OK) { err = mt_route_normalize(app->cfg, groups[i]->profile, &groups[i]->iface); }
         if (err != MT_OK) { goto done; }
@@ -524,10 +518,7 @@ mt_err_t mt_app_replace_groups(mt_app_t *app, mt_group_t **groups, size_t n) {
     }
     /* The full candidate must not reuse a subscription's netfilter ID.
      * Detect conflicts before disabling or replacing any live group. */
-    mt_config_t cross_view = *app->cfg;
-    cross_view.groups = replacement.groups;
-    cross_view.n_groups = n;
-    err = mt_config_check_route_id_collisions(&cross_view);
+    err = mt_config_check_subscription_ids(app->cfg, &ids);
     if (err != MT_OK) { goto done; }
     if (app->pipeline) {
         mt_config_t view = *app->cfg;
@@ -599,22 +590,21 @@ done:
     free(replacement.groups);
     for (size_t i = 0; i < n; i++) { mt_group_free(groups[i]); }
     free(groups); free(reused); free(rebound); free(was_enabled);
-    mt_lookup_clear(&ids); mt_ruleset_snapshot_free(snapshot);
+    mt_id_set_clear(&ids); mt_ruleset_snapshot_free(snapshot);
     app_nf_leave(app); return err;
 }
 
-static mt_err_t mt_app_add_group_unlocked(mt_app_t *app, mt_group_t *group) {
+static bool route_id_in_use(const mt_app_t *app, mt_id_t id) {
     for (size_t i = 0; i < app->cfg->n_groups; i++) {
-        if (mt_id_equal(app->cfg->groups[i]->id, group->id)) {
-            mt_group_free(group);
-            return MT_ERR_EXIST;
-        }
+        if (mt_id_equal(app->cfg->groups[i]->id, id)) { return true; }
     }
-    for (size_t i = 0; i < app->cfg->n_subscriptions; i++) {
-        if (mt_id_equal(app->cfg->subscriptions[i]->id, group->id)) {
-            mt_group_free(group);
-            return MT_ERR_EXIST;
-        }
+    return mt_app_find_subscription_by_id(app, id) != NULL;
+}
+
+static mt_err_t mt_app_add_group_unlocked(mt_app_t *app, mt_group_t *group) {
+    if (route_id_in_use(app, group->id)) {
+        mt_group_free(group);
+        return MT_ERR_EXIST;
     }
     mt_err_t unique_err = mt_route_normalize(app->cfg, group->profile, &group->iface);
     if (unique_err == MT_OK) { unique_err = validate_group_rule_ids(group); }
@@ -689,6 +679,7 @@ static mt_err_t apply_group_contents(mt_app_t *app, mt_ruleset_t *rs, mt_group_t
     if (err == MT_OK) {
         mt_group_t previous = *live;
         *live = *candidate;
+        live->rules_revision = 0;
         *candidate = previous; /* caller frees exactly the superseded ownership */
         if (snapshot) { mt_dns_pipeline_set_snapshot(app->pipeline, snapshot); snapshot = NULL; }
     }
@@ -710,8 +701,7 @@ mt_err_t mt_app_replace_group_rules(mt_app_t *app, mt_ruleset_t *rs, mt_rule_t *
     mt_group_t candidate = *mt_ruleset_group(rs);
     candidate.rules = rules; candidate.n_rules = n;
     mt_err_t err = apply_group_contents(app, rs, &candidate);
-    for (size_t i = 0; i < candidate.n_rules; i++) { mt_rule_free(candidate.rules[i]); }
-    free(candidate.rules);
+    mt_group_clear_rules(&candidate);
     app_nf_leave(app);
     return err;
 }
@@ -784,11 +774,20 @@ const mt_subscription_t *mt_app_subscription_at(const mt_app_t *app, size_t idx)
     return idx < app->cfg->n_subscriptions ? app->cfg->subscriptions[idx] : NULL;
 }
 
-const mt_subscription_t *mt_app_find_subscription_by_id(const mt_app_t *app, mt_id_t id) {
+static size_t subscription_index(const mt_app_t *app, mt_id_t id) {
     for (size_t i = 0; i < app->cfg->n_subscriptions; i++) {
-        if (mt_id_equal(app->cfg->subscriptions[i]->id, id)) { return app->cfg->subscriptions[i]; }
+        if (mt_id_equal(app->cfg->subscriptions[i]->id, id)) { return i; }
     }
-    return NULL;
+    return app->cfg->n_subscriptions;
+}
+
+const mt_subscription_t *mt_app_find_subscription_by_id(const mt_app_t *app, mt_id_t id) {
+    return mt_app_subscription_at(app, subscription_index(app, id));
+}
+
+static mt_subscription_t *find_subscription_mut(mt_app_t *app, mt_id_t id) {
+    size_t index = subscription_index(app, id);
+    return index < app->cfg->n_subscriptions ? app->cfg->subscriptions[index] : NULL;
 }
 
 size_t mt_app_subscription_ruleset_count(const mt_app_t *app) {
@@ -812,17 +811,9 @@ static mt_err_t mt_app_add_subscription_unlocked(mt_app_t *app, mt_subscription_
     }
     mt_err_t route_err = mt_route_normalize(app->cfg, sub->profile, &sub->iface);
     if (route_err != MT_OK) { mt_subscription_free(sub); return route_err; }
-    for (size_t i = 0; i < app->cfg->n_subscriptions; i++) {
-        if (mt_id_equal(app->cfg->subscriptions[i]->id, sub->id)) {
-            mt_subscription_free(sub);
-            return MT_ERR_EXIST;
-        }
-    }
-    for (size_t i = 0; i < app->cfg->n_groups; i++) {
-        if (mt_id_equal(app->cfg->groups[i]->id, sub->id)) {
-            mt_subscription_free(sub);
-            return MT_ERR_EXIST;
-        }
+    if (route_id_in_use(app, sub->id)) {
+        mt_subscription_free(sub);
+        return MT_ERR_EXIST;
     }
     sub->revision = ++app->next_sub_revision;
     sub->sync_pending = false;
@@ -835,7 +826,7 @@ static mt_err_t mt_app_add_subscription_unlocked(mt_app_t *app, mt_subscription_
 
     err = rebuild_subscription_rulesets(app, NULL);
     if (err != MT_OK) {
-        mt_config_remove_subscription_by_index(app->cfg, idx);
+        mt_subscription_free(mt_config_detach_subscription(app->cfg, idx));
         mt_err_t rollback_err = rebuild_subscription_rulesets(app, NULL);
         if (rollback_err != MT_OK) {
             MT_ERROR("failed to rollback subscription rulesets: %s", mt_err_str(rollback_err));
@@ -916,40 +907,23 @@ mt_err_t mt_app_replace_subscriptions(mt_app_t *app, mt_subscription_t **subs, s
 }
 
 static mt_err_t mt_app_remove_subscription_by_id_unlocked(mt_app_t *app, mt_id_t id, bool *out_found) {
-    size_t idx = app->cfg->n_subscriptions;
-    for (size_t i = 0; i < app->cfg->n_subscriptions; i++) {
-        if (mt_id_equal(app->cfg->subscriptions[i]->id, id)) {
-            idx = i;
-            break;
-        }
-    }
-    if (idx == app->cfg->n_subscriptions) {
+    size_t idx = subscription_index(app, id);
+    if (idx >= app->cfg->n_subscriptions) {
         *out_found = false;
         return MT_OK;
     }
     *out_found = true;
 
-    mt_subscription_t *removed = app->cfg->subscriptions[idx];
-    for (size_t i = idx; i + 1 < app->cfg->n_subscriptions; i++) {
-        app->cfg->subscriptions[i] = app->cfg->subscriptions[i + 1];
-    }
-    app->cfg->n_subscriptions--;
+    mt_subscription_t *removed = mt_config_detach_subscription(app->cfg, idx);
 
     mt_err_t err = rebuild_subscription_rulesets(app, NULL);
     if (err != MT_OK) {
-        /* Restore `removed` at its original index -- append then rotate
-         * into place, matching Go's positional splice-back exactly. */
-        mt_err_t insert_err = mt_config_add_subscription(app->cfg, removed);
-        if (insert_err == MT_OK) {
-            size_t last = app->cfg->n_subscriptions - 1;
-            for (size_t i = last; i > idx; i--) {
-                app->cfg->subscriptions[i] = app->cfg->subscriptions[i - 1];
-            }
-            app->cfg->subscriptions[idx] = removed;
-        } else {
-            MT_ERROR("failed to restore subscription after rollback: %s", mt_err_str(insert_err));
-            mt_subscription_free(removed);
-        }
+        /* Removing an entry kept the original capacity. Restore in place. */
+        mt_subscription_t **slot = app->cfg->subscriptions + idx;
+        size_t tail = app->cfg->n_subscriptions - idx;
+        if (tail) { memmove(slot + 1, slot, tail * sizeof(*slot)); }
+        *slot = removed;
+        app->cfg->n_subscriptions++;
         mt_err_t rollback_err = rebuild_subscription_rulesets(app, NULL);
         if (rollback_err != MT_OK) {
             MT_ERROR("failed to rollback subscription rulesets: %s", mt_err_str(rollback_err));
@@ -970,81 +944,104 @@ mt_err_t mt_app_remove_subscription_by_id(mt_app_t *app, mt_id_t id, bool *out_f
 
 /* ---- subscription sync (fetch-backed) ----------------------------------------- */
 
-static mt_subscription_t *find_subscription_mut(mt_app_t *app, mt_id_t id) {
-    for (size_t i = 0; i < app->cfg->n_subscriptions; i++) {
-        if (mt_id_equal(app->cfg->subscriptions[i]->id, id)) { return app->cfg->subscriptions[i]; }
+typedef struct sub_update {
+    mt_subscription_t *sub;
+    mt_sub_rule_t **rules;
+    size_t n_rules;
+    bool changed;
+} sub_update_t;
+
+/* Takes ownership of the detached rows. Release unchanged lists immediately,
+ * even when other subscriptions in the batch still have to be downloaded. */
+static mt_err_t prepare_update(sub_update_t *update, mt_subscription_t *sub,
+                               mt_sub_rule_t **rules, size_t n) {
+    *update = (sub_update_t){.sub = sub};
+    mt_err_t err = mt_sub_prepare_refresh(sub, rules, n, &update->changed);
+    if (err == MT_OK && update->changed) {
+        update->rules = rules;
+        update->n_rules = n;
+    } else {
+        mt_sub_rules_free(rules, n);
     }
-    return NULL;
+    return err;
 }
 
-static mt_err_t apply_subscription_rules(mt_app_t *app, mt_id_t id,
-                                         int64_t now_unix, const char *fetch_url,
-                                         mt_sub_rule_t **refreshed, size_t n_refreshed,
+static void swap_update(sub_update_t *update) {
+    mt_subscription_t *sub = update->sub;
+    mt_sub_rule_t **rules = sub->rules;
+    size_t n = sub->n_rules;
+    sub->rules = update->rules;
+    sub->n_rules = update->n_rules;
+    update->rules = rules;
+    update->n_rules = n;
+}
+
+/* The loop owner holds the models stable through apply and rollback. Swap
+ * only rule arrays needed by the runtime. Publish timestamps on success. */
+static mt_err_t apply_updates(mt_app_t *app, sub_update_t *updates, size_t n,
+                              int64_t now, bool *out_changed) {
+    size_t changes = 0;
+    mt_subscription_t *only = NULL;
+    for (size_t i = 0; i < n; i++) {
+        if (!updates[i].changed) { continue; }
+        swap_update(&updates[i]);
+        changes++;
+        only = changes == 1 ? updates[i].sub : NULL;
+    }
+    *out_changed = changes != 0;
+    mt_err_t err = changes ? rebuild_subscription_rulesets(app, only) : MT_OK;
+    if (err != MT_OK) {
+        for (size_t i = 0; i < n; i++) {
+            if (updates[i].changed) { swap_update(&updates[i]); }
+        }
+        mt_err_t rollback = rebuild_subscription_rulesets(app, only);
+        if (rollback != MT_OK) {
+            MT_ERROR("failed to rollback subscription rulesets: %s", mt_err_str(rollback));
+        }
+    }
+    for (size_t i = 0; i < n; i++) {
+        sub_update_t *u = &updates[i];
+        if (err == MT_OK) {
+            u->sub->last_check = (uint32_t)now;
+            if (u->changed) { u->sub->last_update = (uint32_t)now; }
+        }
+        mt_sub_rules_free(u->rules, u->n_rules);
+    }
+    return err;
+}
+
+static mt_err_t apply_subscription_rules(mt_app_t *app, mt_subscription_t *sub,
+                                         int64_t now, const char *fetch_url,
+                                         mt_sub_rule_t **rules, size_t n,
                                          bool *out_changed) {
     *out_changed = false;
-    mt_subscription_t *sub = find_subscription_mut(app, id);
-    if (!sub) { mt_sub_rules_free(refreshed, n_refreshed); return MT_ERR_NOENT; }
-    mt_err_t rerr = mt_subscription_migrate_overrides(sub);
-    if (rerr == MT_OK) rerr = mt_sub_reconcile_rule_ids(refreshed, n_refreshed, sub->rules, sub->n_rules);
-    if (rerr == MT_OK) rerr = mt_subscription_apply_overrides(sub, refreshed, n_refreshed);
-    if (rerr != MT_OK) { mt_sub_rules_free(refreshed, n_refreshed); return rerr; }
-    bool rules_changed = !mt_sub_same_rules(sub->rules, sub->n_rules, refreshed, n_refreshed);
-
-    bool url_changed = strcmp(sub->url ? sub->url : "", fetch_url) != 0;
+    sub_update_t update;
+    mt_err_t err = prepare_update(&update, sub, rules, n);
+    if (err != MT_OK) { return err; }
     char *new_url = NULL;
-    if (mt_strset(&new_url, fetch_url) != MT_OK) {
-        mt_sub_rules_free(refreshed, n_refreshed);
+    if (!same_text(sub->url, fetch_url) && mt_strset(&new_url, fetch_url) != MT_OK) {
+        mt_sub_rules_free(update.rules, update.n_rules);
         return MT_ERR_NOMEM;
     }
-    char *prev_url = sub->url;
-    uint32_t prev_last_check = sub->last_check;
-    uint32_t prev_last_update = sub->last_update;
-    mt_sub_rule_t **prev_rules = sub->rules;
-    size_t prev_n_rules = sub->n_rules;
-
-    sub->url = new_url;
-    sub->last_check = (uint32_t)now_unix;
-
-    if (rules_changed) {
-        sub->rules = refreshed;
-        sub->n_rules = n_refreshed;
-        sub->last_update = (uint32_t)now_unix;
-
-        mt_err_t err = rebuild_subscription_rulesets(app, sub);
-        if (err != MT_OK) {
-            mt_sub_rules_free(sub->rules, sub->n_rules);
-            free(sub->url);
-            sub->url = prev_url;
-            sub->last_check = prev_last_check;
-            sub->last_update = prev_last_update;
-            sub->rules = prev_rules;
-            sub->n_rules = prev_n_rules;
-            mt_err_t rollback_err = rebuild_subscription_rulesets(app, sub);
-            if (rollback_err != MT_OK) {
-                MT_ERROR("failed to rollback subscription rulesets: %s", mt_err_str(rollback_err));
-            }
-            *out_changed = true;
-            return err;
-        }
-        mt_sub_rules_free(prev_rules, prev_n_rules);
-    } else {
-        mt_sub_rules_free(refreshed, n_refreshed);
+    err = apply_updates(app, &update, 1, now, out_changed);
+    if (err != MT_OK) { free(new_url); return err; }
+    if (new_url) {
+        free(sub->url);
+        sub->url = new_url;
+        *out_changed = true;
     }
-    free(prev_url);
-
     sub->revision = ++app->next_sub_revision;
-    *out_changed = url_changed || rules_changed;
     return MT_OK;
 }
 
 /* Blocking compatibility path for embeddings; daemon callbacks use detached
  * worker results instead. apply_subscription_rules always takes ownership. */
-static mt_err_t apply_subscription_body(mt_app_t *app, mt_id_t id, int64_t now,
+static mt_err_t apply_subscription_body(mt_app_t *app, mt_subscription_t *sub, int64_t now,
                                         const char *url, const char *body, bool *changed) {
     mt_sub_rule_t **rules = NULL; size_t n = 0;
     mt_err_t err = mt_sub_parse_rules(body, &rules, &n);
     if (err != MT_OK) { return err; }
-    return apply_subscription_rules(app, id, now, url, rules, n, changed);
+    return apply_subscription_rules(app, sub, now, url, rules, n, changed);
 }
 
 static mt_err_t mt_app_sync_subscription_by_id_unlocked(mt_app_t *app, mt_id_t id,
@@ -1064,7 +1061,7 @@ static mt_err_t mt_app_sync_subscription_by_id_unlocked(mt_app_t *app, mt_id_t i
     if (!mt_subscription_fetch_interface_valid(iface)) { return MT_ERR_INVAL; }
     mt_err_t err = mt_sub_fetch_list(url, iface, &body, &len);
     if (err != MT_OK) { return MT_ERR_UPSTREAM; }
-    err = apply_subscription_body(app, id, now_unix, url, body, out_changed);
+    err = apply_subscription_body(app, sub, now_unix, url, body, out_changed);
     free(body);
     return err;
 }
@@ -1082,161 +1079,36 @@ mt_err_t mt_app_sync_subscription_by_id(mt_app_t *app, mt_id_t id, int64_t now_u
 static mt_err_t mt_app_sync_due_subscriptions_unlocked(mt_app_t *app, int64_t now_unix, bool *out_any_changed) {
     *out_any_changed = false;
 
-    mt_id_t *due_ids = NULL;
-    size_t n_due = 0, cap_due = 0;
+    size_t due = 0;
     for (size_t i = 0; i < app->cfg->n_subscriptions; i++) {
-        if (app->cfg->subscriptions[i]->sync_pending ||
-            !mt_sub_is_due(app->cfg->subscriptions[i], now_unix)) { continue; }
-        if (n_due == cap_due) {
-            size_t new_cap = cap_due ? cap_due * 2 : 8;
-            mt_id_t *na = realloc(due_ids, new_cap * sizeof(*na));
-            if (!na) {
-                free(due_ids);
-                return MT_ERR_NOMEM;
-            }
-            due_ids = na;
-            cap_due = new_cap;
-        }
-        due_ids[n_due++] = app->cfg->subscriptions[i]->id;
+        mt_subscription_t *sub = app->cfg->subscriptions[i];
+        if (!sub->sync_pending && mt_sub_is_due(sub, now_unix)) { due++; }
     }
-    if (n_due == 0) {
-        free(due_ids);
-        return MT_OK;
-    }
-
-    typedef struct sub_plan {
-        mt_id_t id;
-        mt_sub_rule_t **refreshed;
-        size_t n_refreshed;
-        bool changed;
-    } sub_plan_t;
-    sub_plan_t *plans = calloc(n_due, sizeof(*plans));
-    if (!plans) {
-        free(due_ids);
-        return MT_ERR_NOMEM;
-    }
-    size_t n_plans = 0;
-
-    for (size_t i = 0; i < n_due; i++) {
-        mt_subscription_t *sub = find_subscription_mut(app, due_ids[i]);
-        if (!sub || !sub->url || sub->url[0] == '\0') { continue; }
-
+    if (!due) { return MT_OK; }
+    sub_update_t *updates = calloc(due, sizeof(*updates));
+    if (!updates) { return MT_ERR_NOMEM; }
+    size_t count = 0;
+    for (size_t i = 0; i < app->cfg->n_subscriptions; i++) {
+        mt_subscription_t *sub = app->cfg->subscriptions[i];
+        if (sub->sync_pending || !mt_sub_is_due(sub, now_unix)) { continue; }
         char *body = NULL;
-        size_t body_len = 0;
-        mt_err_t ferr = mt_sub_fetch_list(sub->url, sub->fetch_iface, &body, &body_len);
-        if (ferr != MT_OK) {
+        size_t len = 0;
+        mt_err_t err = mt_sub_fetch_list(sub->url, sub->fetch_iface, &body, &len);
+        if (err != MT_OK) {
             char idbuf[MT_ID_STR_LEN];
             mt_id_format(sub->id, idbuf);
-            MT_ERROR("failed to fetch subscription %s: %s", idbuf, mt_err_str(ferr));
+            MT_ERROR("failed to fetch subscription %s: %s", idbuf, mt_err_str(err));
             continue;
         }
-
-        mt_sub_rule_t **refreshed = NULL;
-        size_t n_refreshed = 0;
-        mt_err_t rerr = mt_subscription_migrate_overrides(sub);
-        if (rerr == MT_OK) rerr = mt_sub_parse_rules(body, &refreshed, &n_refreshed);
+        mt_sub_rule_t **rules = NULL;
+        size_t n = 0;
+        err = mt_sub_parse_rules(body, &rules, &n);
         free(body);
-        if (rerr == MT_OK) rerr = mt_sub_reconcile_rule_ids(refreshed, n_refreshed, sub->rules, sub->n_rules);
-        if (rerr == MT_OK) rerr = mt_subscription_apply_overrides(sub, refreshed, n_refreshed);
-        if (rerr != MT_OK) { mt_sub_rules_free(refreshed, n_refreshed); continue; }
-
-        plans[n_plans].id = due_ids[i];
-        plans[n_plans].refreshed = refreshed;
-        plans[n_plans].n_refreshed = n_refreshed;
-        plans[n_plans].changed = !mt_sub_same_rules(sub->rules, sub->n_rules, refreshed, n_refreshed);
-        n_plans++;
+        if (err == MT_OK && prepare_update(&updates[count], sub, rules, n) == MT_OK) { count++; }
     }
-    free(due_ids);
-
-    if (n_plans == 0) {
-        free(plans);
-        return MT_OK;
-    }
-
-    typedef struct rollback_entry {
-        mt_subscription_t *sub;
-        mt_sub_rule_t **rules;
-        size_t n_rules;
-        uint32_t last_check;
-        uint32_t last_update;
-        bool rules_replaced;
-    } rollback_entry_t;
-    rollback_entry_t *rollback = calloc(n_plans, sizeof(*rollback));
-    if (!rollback) {
-        for (size_t i = 0; i < n_plans; i++) { mt_sub_rules_free(plans[i].refreshed, plans[i].n_refreshed); }
-        free(plans);
-        return MT_ERR_NOMEM;
-    }
-    size_t n_rollback = 0;
-    bool any_changed = false;
-
-    for (size_t i = 0; i < n_plans; i++) {
-        mt_subscription_t *sub = find_subscription_mut(app, plans[i].id);
-        if (!sub) {
-            mt_sub_rules_free(plans[i].refreshed, plans[i].n_refreshed);
-            continue;
-        }
-        rollback[n_rollback].sub = sub;
-        rollback[n_rollback].rules = sub->rules;
-        rollback[n_rollback].n_rules = sub->n_rules;
-        rollback[n_rollback].last_check = sub->last_check;
-        rollback[n_rollback].last_update = sub->last_update;
-        rollback[n_rollback].rules_replaced = plans[i].changed;
-        n_rollback++;
-
-        sub->last_check = (uint32_t)now_unix;
-        if (plans[i].changed) {
-            sub->rules = plans[i].refreshed;
-            sub->n_rules = plans[i].n_refreshed;
-            sub->last_update = (uint32_t)now_unix;
-            any_changed = true;
-        } else {
-            mt_sub_rules_free(plans[i].refreshed, plans[i].n_refreshed);
-        }
-    }
-    free(plans);
-
-    if (!any_changed) {
-        free(rollback);
-        return MT_OK;
-    }
-
-    mt_err_t err = rebuild_subscription_rulesets(app, NULL);
-    if (err != MT_OK) {
-        for (size_t i = 0; i < n_rollback; i++) {
-            mt_subscription_t *sub = rollback[i].sub;
-            if (rollback[i].rules_replaced) { mt_sub_rules_free(sub->rules, sub->n_rules); }
-            sub->rules = rollback[i].rules;
-            sub->n_rules = rollback[i].n_rules;
-            sub->last_check = rollback[i].last_check;
-            sub->last_update = rollback[i].last_update;
-        }
-        free(rollback);
-        mt_err_t rollback_err = rebuild_subscription_rulesets(app, NULL);
-        if (rollback_err != MT_OK) {
-            MT_ERROR("failed to rollback subscription rulesets: %s", mt_err_str(rollback_err));
-        }
-        *out_any_changed = true;
-        return err;
-    }
-
-    /* Success: rollback[i].rules is each subscription's PRE-sync rules
-     * array, already superseded by plans[i].refreshed for every entry
-     * with rules_replaced == true (see the loop above). Must be freed
-     * here -- unlike the rollback-on-failure branch, which frees the
-     * NEW rules and restores these same old ones, this success path was
-     * previously leaking them (found by the Phase 7 fault-injection
-     * soak under ASan/LSan: repeated real syncs across a SIGHUP reload
-     * leaked the exact size of a superseded rule array -- see
-     * decisions.md D-36). */
-    for (size_t i = 0; i < n_rollback; i++) {
-        if (rollback[i].rules_replaced) {
-            mt_sub_rules_free(rollback[i].rules, rollback[i].n_rules);
-        }
-    }
-    free(rollback);
-    *out_any_changed = true;
-    return MT_OK;
+    mt_err_t err = apply_updates(app, updates, count, now_unix, out_any_changed);
+    free(updates);
+    return err;
 }
 
 mt_err_t mt_app_sync_due_subscriptions(mt_app_t *app, int64_t now_unix, bool *out_any_changed) {
@@ -1268,7 +1140,7 @@ static void subscription_fetched(void *ud, mt_err_t err, mt_sub_rule_t **rules, 
         sub->sync_pending = false;
         if (err == MT_OK) {
             app_nf_enter(job->app);
-            err = apply_subscription_rules(job->app, job->id, job->now,
+            err = apply_subscription_rules(job->app, sub, job->now,
                                             job->url, rules, n, &changed);
             rules = NULL; n = 0;
             app_nf_leave(job->app);
@@ -1280,13 +1152,11 @@ static void subscription_fetched(void *ud, mt_err_t err, mt_sub_rule_t **rules, 
     free(job);
 }
 
-mt_err_t mt_app_sync_subscription_async(mt_app_t *app, mt_sub_fetcher_t *fetcher,
-                                         mt_id_t id, int64_t now,
-                                         const char *url_override,
-                                         const char *fetch_iface_override,
-                                         mt_app_sync_done_fn done, void *ud) {
+static mt_err_t submit_subscription(mt_app_t *app, mt_sub_fetcher_t *fetcher,
+                                     mt_subscription_t *sub, int64_t now,
+                                     const char *url_override, const char *fetch_iface_override,
+                                     mt_app_sync_done_fn done, void *ud) {
     if (!done) { return MT_ERR_INVAL; }
-    mt_subscription_t *sub = find_subscription_mut(app, id);
     if (!sub) { return MT_ERR_NOENT; }
     if (sub->sync_pending) { return MT_ERR_STATE; }
     const char *url = url_override && url_override[0] ? url_override : sub->url;
@@ -1295,13 +1165,22 @@ mt_err_t mt_app_sync_subscription_async(mt_app_t *app, mt_sub_fetcher_t *fetcher
     if (!job) { return MT_ERR_NOMEM; }
     job->url = strdup(url);
     if (!job->url) { free(job); return MT_ERR_NOMEM; }
-    job->app = app; job->id = id; job->now = now;
+    job->app = app; job->id = sub->id; job->now = now;
     job->revision = sub->revision; job->done = done; job->ud = ud;
     const char *iface = fetch_iface_override ? fetch_iface_override : sub->fetch_iface;
     mt_err_t err = mt_sub_fetcher_submit_rules(fetcher, url, iface, subscription_fetched, job);
     if (err != MT_OK) { free(job->url); free(job); return err; }
     sub->sync_pending = true;
     return MT_OK;
+}
+
+mt_err_t mt_app_sync_subscription_async(mt_app_t *app, mt_sub_fetcher_t *fetcher,
+                                         mt_id_t id, int64_t now,
+                                         const char *url_override,
+                                         const char *fetch_iface_override,
+                                         mt_app_sync_done_fn done, void *ud) {
+    mt_subscription_t *sub = find_subscription_mut(app, id);
+    return submit_subscription(app, fetcher, sub, now, url_override, fetch_iface_override, done, ud);
 }
 
 mt_err_t mt_app_sync_due_subscriptions_async(mt_app_t *app, mt_sub_fetcher_t *fetcher,
@@ -1315,8 +1194,7 @@ mt_err_t mt_app_sync_due_subscriptions_async(mt_app_t *app, mt_sub_fetcher_t *fe
         size_t i = (start + offset) % n;
         mt_subscription_t *sub = app->cfg->subscriptions[i];
         if (sub->sync_pending || !mt_sub_is_due(sub, now)) { continue; }
-        mt_err_t err = mt_app_sync_subscription_async(app, fetcher, sub->id,
-                                                      now, NULL, NULL, done, ud);
+        mt_err_t err = submit_subscription(app, fetcher, sub, now, NULL, NULL, done, ud);
         if (err != MT_OK) { result = err; }
         /* Resume with the rejected entry next tick. Failed early URLs
          * must not starve later subscriptions when the queue fills. */
@@ -1429,17 +1307,7 @@ static mt_err_t clone_reload_group(mt_config_t *dst, const mt_group_t *source)
     if (err == MT_OK) { err = mt_strset(&g->color, source->color); }
     if (err == MT_OK) { err = mt_strset(&g->iface, source->iface); }
     if (err == MT_OK) { err = mt_strset(&g->profile, source->profile); }
-    for (size_t i = 0; err == MT_OK && i < source->n_rules; i++) {
-        const mt_rule_t *r = source->rules[i];
-        mt_rule_t *copy = mt_rule_new();
-        if (!copy) { err = MT_ERR_NOMEM; break; }
-        copy->id = r->id; copy->enable = r->enable;
-        err = mt_strset(&copy->name, r->name);
-        if (err == MT_OK) { err = mt_strset(&copy->type, r->type); }
-        if (err == MT_OK) { err = mt_strset(&copy->rule, r->rule); }
-        if (err == MT_OK) { err = mt_group_add_rule(g, copy); }
-        if (err != MT_OK) { mt_rule_free(copy); }
-    }
+    if (err == MT_OK) { err = mt_group_share_rules(g, source); }
     if (err == MT_OK) { err = mt_config_add_group(dst, g); }
     if (err != MT_OK) { mt_group_free(g); }
     return err;
@@ -1449,8 +1317,14 @@ mt_err_t mt_app_reload_config(mt_app_t *app, const char *path) {
     mt_config_t next = {0};
     mt_err_t err = mt_app_config_clone(&next.app, &app->cfg->app);
     if (err == MT_OK) { err = mt_config_clone_profiles(&next, app->cfg); }
-    if (err == MT_OK) { err = mt_hosts_config_clone(&next.hosts, &app->cfg->hosts); }
     if (err == MT_OK) { err = mt_config_load_file(&next, path); }
+    if (err == MT_OK && !next.hosts.present) {
+        if (next.app.dns_proxy.mode == MT_DNS_MODE_NFQUEUE && mt_hosts_config_active(&app->cfg->hosts)) {
+            err = MT_ERR_INVAL;
+        } else {
+            err = mt_hosts_config_clone(&next.hosts, &app->cfg->hosts);
+        }
+    }
     if (err != MT_OK) { mt_config_clear(&next); return err; }
     if (!next.groups_present) {
         for (size_t i = 0; err == MT_OK && i < app->cfg->n_groups; i++) {
@@ -1935,7 +1809,7 @@ static mt_err_t reconcile_routes(mt_app_t *app, const char *interface_name, bool
             if (interface_name && !mt_ruleset_uses_interface(sets[i], interface_name)) {
                 continue;
             }
-            mt_err_t err = mt_ruleset_on_link_up(sets[i]);
+            mt_err_t err = mt_ruleset_reconcile_routes(sets[i]);
             if (err != MT_OK) {
                 const mt_group_t *g = mt_ruleset_group(sets[i]);
                 MT_ERROR("failed to reconcile route: group=%s err=%s", g->name, mt_err_str(err));

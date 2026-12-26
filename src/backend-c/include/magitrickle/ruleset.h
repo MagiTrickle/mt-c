@@ -1,28 +1,7 @@
-/* Per-group netfilter runtime state — port of rule_set.go's RuleSet type
- * (Enable/Disable/Sync/AddIPv4Subnet/AddIPv6Subnet/LinkUpHook/AddrChangeHook),
- * built on the Phase 5 ipset/ipset_to_link/rtnl modules.
- *
- * Unlike mt_ruleset_snapshot_t (rulesnap.h — DNS-hot-path-only: aggregates
- * enabled rules into one matcher per enabled group, skips disabled groups
- * entirely, and has no notion of subnet/subnet6 rules or the group's
- * interface), this module is netfilter-facing and mirrors Go's
- * app.userRuleSets: one mt_ruleset_t exists per *configured* group
- * regardless of that group's `enable` flag, so a group that gets disabled
- * still has its leftover iptables/ipset/rule/route state torn down via
- * mt_ruleset_disable() (matching Go's ClearIfDisabled/disable() paths).
- *
- * Runtime-enabled vs configured-enabled mirrors Go exactly: mt_ruleset_enable()
- * always marks the object runtime-enabled (idempotent, matches the CAS in
- * RuleSet.enable()) but only actually creates the ipset/ipset-to-link/chain
- * state when the group's `enable` field is true; mt_ruleset_add_ipv4/6,
- * mt_ruleset_sync, mt_ruleset_on_link_up/on_addr_change all no-op unless both
- * flags are set, exactly like Go's AddIPv4Subnet/Sync/LinkUpHook/AddrChangeHook.
- *
- * Concurrency: no internal locking, matching decisions.md D-17/D-19 (single
- * loop thread owns all netfilter mutation in the C backend, unlike Go's
- * atomic.Bool + sync.Mutex guards needed because multiple goroutines share
- * one *RuleSet there).
- */
+/* Netfilter state exists for every configured group so disabling a group
+ * also tears down its old chains, ipsets and routes. Synchronization and
+ * route updates require both runtime and configured enable flags.
+ * The owner serializes mutation, including background rebuilds. */
 #ifndef MAGITRICKLE_RULESET_H
 #define MAGITRICKLE_RULESET_H
 
@@ -120,11 +99,7 @@ mt_err_t mt_ruleset_contains_address(mt_ruleset_t *rs, const uint8_t *addr,
                                      uint8_t addr_len, bool *out);
 const char *mt_ruleset_active_interface(const mt_ruleset_t *rs, int family);
 
-/* Netlink-watcher-driven hooks -- port of LinkUpHook/AddrChangeHook. Callers
- * dispatch only to rulesets whose group interface matches the event's
- * interface name, exactly as netlink.go's handleLink/handleAddr iterate the
- * rule-set snapshot. */
-mt_err_t mt_ruleset_on_link_up(mt_ruleset_t *rs);
-mt_err_t mt_ruleset_on_addr_change(mt_ruleset_t *rs);
+/* Recheck routes after coalesced link, address, route or profile changes. */
+mt_err_t mt_ruleset_reconcile_routes(mt_ruleset_t *rs);
 
 #endif /* MAGITRICKLE_RULESET_H */

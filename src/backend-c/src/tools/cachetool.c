@@ -69,9 +69,15 @@ static int cmp_str(const void *a, const void *b)
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
+static int cmp_address(const void *a, const void *b)
+{
+    return strcmp(a, b);
+}
+
 int main(void)
 {
     mt_cache_t *c = mt_cache_create(0);
+    if (!c) { return EXIT_FAILURE; }
     char *line = NULL;
     size_t cap = 0;
     ssize_t n;
@@ -86,6 +92,7 @@ int main(void)
 
         char cmd[32], a1[512], a2[512], a3[64];
         int got = sscanf(line, "%31s %511s %511s %63s", cmd, a1, a2, a3);
+        if (got < 1) { continue; }
 
         if (strcmp(cmd, "ADDR") == 0 && got >= 4) {
             uint8_t addr[16], addr_len;
@@ -103,17 +110,15 @@ int main(void)
             if (na == 0) {
                 printf("ADDRS %s: NONE\n", a1);
             } else {
-                char **strs = calloc(na, sizeof(char *));
+                char (*strs)[40] = calloc(na, sizeof(*strs));
+                if (!strs) { perror("calloc"); exit(EXIT_FAILURE); }
                 for (size_t i = 0; i < na; i++) {
-                    char buf[64];
-                    format_ip(&addrs[i], buf, sizeof(buf));
-                    strs[i] = strdup(buf);
+                    format_ip(&addrs[i], strs[i], sizeof(*strs));
                 }
-                qsort(strs, na, sizeof(char *), cmp_str);
+                qsort(strs, na, sizeof(*strs), cmp_address);
                 printf("ADDRS %s: ", a1);
                 for (size_t i = 0; i < na; i++) {
                     printf("%s%s", i > 0 ? "," : "", strs[i]);
-                    free(strs[i]);
                 }
                 printf("\n");
                 free(strs);
@@ -123,7 +128,7 @@ int main(void)
             char **aliases = NULL;
             size_t na = 0;
             mt_cache_get_aliases(c, a1, &aliases, &na);
-            qsort(aliases, na, sizeof(char *), cmp_str);
+            if (na > 1) { qsort(aliases, na, sizeof(char *), cmp_str); }
             printf("ALIASES %s: ", a1);
             for (size_t i = 0; i < na; i++) {
                 printf("%s%s", i > 0 ? "," : "", aliases[i]);
@@ -134,7 +139,7 @@ int main(void)
             char **domains = NULL;
             size_t nd = 0;
             mt_cache_list_known_domains(c, &domains, &nd);
-            qsort(domains, nd, sizeof(char *), cmp_str);
+            if (nd > 1) { qsort(domains, nd, sizeof(char *), cmp_str); }
             printf("KNOWN: ");
             for (size_t i = 0; i < nd; i++) {
                 printf("%s%s", i > 0 ? "," : "", domains[i]);

@@ -248,7 +248,7 @@ mt_err_t mt_app_sync_due_subscriptions_async(mt_app_t *app, mt_sub_fetcher_t *fe
  *
  * Ports of subscriptions.go's SyncSubscriptionByID/SyncDueSubscriptions:
  * fetch the list over the network (mt_sub_fetch_list), diff it against the
- * subscription's current rules (mt_sub_refresh_rules/mt_sub_same_rules),
+ * subscription's current rules (mt_sub_prepare_refresh),
  * and -- only if the rules actually changed -- rebuild the subscription
  * ruleset array (rollback to the pre-sync state on failure, exactly like
  * the other subscription mutators above).

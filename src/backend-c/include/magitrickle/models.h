@@ -1,9 +1,8 @@
 /* Data models mirroring src/backend/models (Go).
  *
  * Ownership: every char* inside a model is owned by that model (strdup'd on
- * set, freed by the *_free function). Arrays own their elements. Models are
- * plain single-threaded data — concurrent access is the caller's problem
- * (the future core will publish immutable snapshots, decisions.md D-12).
+ * set, freed by the *_free function). Groups and subscriptions can share
+ * immutable rules. Only the loop owner changes references.
  *
  * Contract notes (compatibility-contract.md §1):
  * - absent `enable` in YAML unmarshals to false (plain Go bool);
@@ -47,6 +46,7 @@ typedef struct mt_rule {
     char *type;
     char *rule;
     bool enable;
+    uint16_t extra_refs; /* loop-owned, never serialized */
 } mt_rule_t;
 
 typedef struct mt_group {
@@ -60,6 +60,7 @@ typedef struct mt_group {
     uint16_t priority;
     mt_rule_t **rules;
     size_t n_rules;
+    uint64_t rules_revision; /* runtime only, zero until a compact client reads this list */
 } mt_group_t;
 
 /* Internal ordering key, never persisted in priority. The low bit gives a
@@ -80,6 +81,7 @@ typedef struct mt_sub_rule {
     char *rule;
     char *type;
     bool enable;
+    uint16_t extra_refs; /* loop-owned once published */
 } mt_sub_rule_t;
 
 /* User-authored rule exceptions are stored separately from downloaded rules. */
@@ -202,10 +204,19 @@ void mt_rule_free(mt_rule_t *r);
 
 mt_group_t *mt_group_new(void);
 void mt_group_free(mt_group_t *g);
+void mt_group_clear_rules(mt_group_t *g);
+/* A staged group has its own pointer array. Shared rows are read-only:
+ * replace a changed row before releasing the previous reference. */
+mt_err_t mt_group_share_rules(mt_group_t *dst, const mt_group_t *source);
 mt_err_t mt_group_add_rule(mt_group_t *g, mt_rule_t *r); /* takes ownership */
+mt_err_t mt_group_collect_rule_ids(const mt_group_t *group, mt_id_set_t *ids, bool unique);
+mt_err_t mt_group_check_rule_ids(const mt_group_t *group);
 
 mt_sub_rule_t *mt_sub_rule_new(void);
 void mt_sub_rule_free(mt_sub_rule_t *r);
+/* A compact update shares unchanged rows. Detach a row before mutating it. */
+mt_err_t mt_sub_rule_detach(mt_sub_rule_t **slot);
+mt_err_t mt_subscription_share_rules(mt_subscription_t *dst, const mt_subscription_t *source);
 
 mt_subscription_t *mt_subscription_new(void);
 void mt_subscription_free(mt_subscription_t *s);
@@ -252,6 +263,7 @@ void mt_config_clear(mt_config_t *c);
  * same chain/ipset names, so their ordered jumps collapse into one.
  * Checks cross-source IDs only; returns MT_ERR_EXIST on a collision. */
 mt_err_t mt_config_check_route_id_collisions(const mt_config_t *c);
+mt_err_t mt_config_check_subscription_ids(const mt_config_t *c, const mt_id_set_t *group_ids);
 mt_err_t mt_config_add_group(mt_config_t *c, mt_group_t *g);
 /* Frees c->groups[idx] and shifts the remaining pointers down (idx must
  * be < c->n_groups). */
@@ -260,9 +272,8 @@ void mt_config_remove_group_by_index(mt_config_t *c, size_t idx);
  * or app config, unlike mt_config_clear). */
 void mt_config_clear_groups(mt_config_t *c);
 mt_err_t mt_config_add_subscription(mt_config_t *c, mt_subscription_t *s);
-/* Frees c->subscriptions[idx] and shifts the remaining pointers down (idx
- * must be < c->n_subscriptions). */
-void mt_config_remove_subscription_by_index(mt_config_t *c, size_t idx);
+/* Transfers ownership to the caller (idx must be < c->n_subscriptions). */
+mt_subscription_t *mt_config_detach_subscription(mt_config_t *c, size_t idx);
 /* Frees every subscription and empties c->subscriptions (does not touch
  * groups or app config). */
 void mt_config_clear_subscriptions(mt_config_t *c);

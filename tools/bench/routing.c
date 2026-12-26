@@ -17,8 +17,10 @@
 #define mt_subscription_json subscription_to_json
 #else
 #include "magitrickle/rules_json.h"
+#include "api/groups.c"
 #endif
 #include "magitrickle/dnspipeline.h"
+#include "api/app.c" /* deliver completed worker downloads without network I/O */
 #include "netfilter/ruleset.c" /* construct an enabled ruleset without kernel I/O */
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "check failed at line %d: %s\n", \
@@ -206,18 +208,29 @@ static void pipeline(const char *mode, size_t iterations)
     bool fan = !strcmp(mode, "fanin"), miss = !strcmp(mode, "miss");
     bool glob = !strcmp(mode, "multiglob"), regex = !strcmp(mode, "multiregex");
     bool multiple = chain || glob || regex || !strcmp(mode, "multi");
-    CHECK(multiple || fan || miss || !strcmp(mode, "a"));
+    bool many = !strcmp(mode, "groups");
+    CHECK(multiple || fan || miss || many || !strcmp(mode, "a"));
     char *pattern = chain ? "alias.test" : fan ? "alias-511.test" : miss ? "absent.test" : "target.test";
     mt_rule_t rule = {.enable = true, .type = rotate ? MT_RULE_NAMESPACE : MT_RULE_DOMAIN, .rule = pattern};
     mt_rule_t *rules[] = {&rule};
     mt_group_t group = {.enable = true, .rules = rules, .n_rules = 1};
-    mt_group_t *groups[] = {&group};
-    mt_config_t cfg = {.groups = groups, .n_groups = 1};
+    mt_group_t *groups[16] = {&group};
+    mt_rule_t no = {.enable = true, .type = MT_RULE_DOMAIN, .rule = "absent.test"};
+    mt_rule_t *other[] = {&no};
+    mt_group_t rest[15] = {0};
+    if (many) {
+        for (size_t i = 0; i < 15; i++) {
+            rest[i] = (mt_group_t){.enable = true, .rules = other, .n_rules = 1};
+            rest[i].id.b[0] = (uint8_t)(i + 1);
+            groups[i + 1] = &rest[i];
+        }
+    }
+    mt_config_t cfg = {.groups = groups, .n_groups = many ? 16 : 1};
     mt_cache_t *cache = mt_cache_create(0);
     actions_t actions = {.expected = pattern};
     mt_dns_pipeline_t *p = mt_dns_pipeline_create(cache, 0, collect, &actions);
     mt_ruleset_snapshot_t *snap = mt_ruleset_snapshot_build(&cfg);
-    CHECK(cache && p && snap && snap->n_groups == 1);
+    CHECK(cache && p && snap && snap->n_groups == cfg.n_groups);
     if (glob || regex) {
         mt_matcher_free(snap->groups[0]->matcher);
         snap->groups[0]->matcher = address_patterns(regex);
@@ -292,17 +305,96 @@ static void cache_cycle(size_t iterations, bool aliases)
     mt_cache_destroy(cache);
 }
 
-static void subscription(size_t iterations, bool json)
+#ifndef LEGACY_RULES_JSON
+/* Stage a full group body or one compact edit of its last rule. The JSON
+ * tree is already parsed. No HTTP, persistence or kernel work here. */
+static void group_body(size_t iterations, bool compact)
 {
+    mt_config_t cfg = {0};
+    mt_app_t app = {.cfg = &cfg};
+    mt_group_t *g = mt_group_new();
+    CHECK(g && mt_strset(&g->iface, "blackhole") == MT_OK);
+    g->id.b[0] = 1;
+    for (uint32_t i = 1; i <= 100000; i++) {
+        char text[64];
+        snprintf(text, sizeof(text), "item%u.example.org", i);
+        mt_rule_t *r = mt_rule_new();
+        CHECK(r && mt_strset(&r->rule, text) == MT_OK && mt_strset(&r->name, "") == MT_OK);
+        CHECK(mt_strset(&r->type, MT_RULE_DOMAIN) == MT_OK && mt_group_add_rule(g, r) == MT_OK);
+        memcpy(r->id.b, &i, sizeof(i));
+        r->enable = true;
+    }
+    size_t last = g->n_rules - 1;
+    cJSON *body = mt_group_json(g, !compact);
+    CHECK(body);
+    if (compact) {
+        cJSON *changes = cJSON_AddArrayToObject(body, "ruleChanges");
+        cJSON *change = mt_rule_json(g->rules[last]);
+        CHECK(changes && change && cJSON_AddItemToArray(changes, change));
+        CHECK(cJSON_AddItemToObject(change, "previous", mt_rule_json(g->rules[last])));
+        CHECK(cJSON_ReplaceItemInObject(change, "enable", cJSON_CreateFalse()));
+    }
+    begin();
+    for (size_t i = 0; i < iterations; i++) {
+        const char *message = NULL;
+        mt_group_t *next = NULL;
+        CHECK(group_from_req(&app, body, g, &next, &message) == MT_OK);
+        CHECK(next && next->n_rules == g->n_rules && validate_group_rule_ids(next) == MT_OK);
+        CHECK(next->rules[last]->enable == !compact && g->rules[last]->enable);
+        CHECK(mt_id_equal(next->rules[last]->id, g->rules[last]->id));
+        mt_group_free(next);
+    }
+    end();
+    cJSON_Delete(body);
+    mt_group_free(g);
+}
+#endif
+
+#ifdef HAVE_JOURNAL_MATCH
+/* Priorities permuted independently of config order. Alternate a name that
+ * matches every group with a name that matches none. */
+static void journal(size_t iterations)
+{
+    mt_rule_t rule = {.id = {{42}}, .enable = true, .type = MT_RULE_DOMAIN,
+                      .rule = "shared.api.edge.example.org"};
+    mt_rule_t *rules[] = {&rule};
+    mt_group_t storage[16], *groups[16];
+    for (size_t i = 0; i < 16; i++) {
+        storage[i] = (mt_group_t){.enable = true, .rules = rules, .n_rules = 1,
+                                   .priority = (uint16_t)(1 + (i * 5 + 3) % 16)};
+        storage[i].id.b[0] = (uint8_t)(i + 1);
+        groups[i] = &storage[i];
+    }
+    mt_config_t cfg = {.groups = groups, .n_groups = 16};
+    mt_dns_pipeline_t *p = mt_dns_pipeline_create(NULL, 0, NULL, NULL);
+    mt_ruleset_snapshot_t *snap = mt_ruleset_snapshot_build(&cfg);
+    CHECK(p && snap && snap->n_groups == 16);
+    mt_dns_pipeline_set_snapshot(p, snap);
+    begin();
+    for (size_t i = 0; i < iterations; i++) {
+        mt_id_t group, id;
+        const char *name = i % 2 ? "absent.api.edge.example.org" : rule.rule;
+        bool found = mt_dns_pipeline_match_name(p, name, &group, &id);
+        CHECK(found == (i % 2 == 0));
+        if (found) { CHECK(group.b[0] == 13 && id.b[0] == 42); }
+    }
+    end();
+    mt_dns_pipeline_destroy(p);
+}
+#endif
+
+static void subscription(size_t iterations, const char *mode)
+{
+    bool json = !strcmp(mode, "json"), domains = !strcmp(mode, "domains");
     mt_subscription_t *sub = mt_subscription_new();
     CHECK(sub && mt_strset(&sub->iface, "tun0") == MT_OK);
     sub->enable = true;
     mt_config_t cfg = {.subscriptions = &sub, .n_subscriptions = 1};
     for (size_t i = 0; i < 50000; i++) {
         char pattern[80];
-        snprintf(pattern, sizeof(pattern), "DOMAIN-SUFFIX,rule%zu.test", i);
+        snprintf(pattern, sizeof(pattern), "%s,rule%zu.test", domains ? "DOMAIN" : "DOMAIN-SUFFIX", i);
         mt_sub_rule_t *r = mt_sub_rule_new();
-        CHECK(r && mt_strset(&r->type, MT_RULE_NAMESPACE) == MT_OK);
+        CHECK(r && mt_strset(&r->type, domains ? MT_RULE_DOMAIN : MT_RULE_NAMESPACE) == MT_OK);
         CHECK(mt_strset(&r->rule, pattern) == MT_OK);
         r->enable = true;
         CHECK(mt_subscription_add_rule(sub, r) == MT_OK);
@@ -320,12 +412,159 @@ static void subscription(size_t iterations, bool json)
         }
         mt_ruleset_snapshot_t *s = mt_ruleset_snapshot_build(&cfg);
         CHECK(s && s->n_groups == 1);
-        CHECK(mt_matcher_match(s->groups[0]->matcher, "x.rule49999.test"));
+        CHECK(mt_matcher_match(s->groups[0]->matcher, domains ? "rule49999.test" : "x.rule49999.test"));
         CHECK(!mt_matcher_match(s->groups[0]->matcher, "x.rule50000.test"));
         mt_ruleset_snapshot_free(s);
     }
     end();
     mt_subscription_free(sub);
+}
+
+/* Time the loop-owned part of a refresh after the worker parsed 100k rows.
+ * Both paths restore IDs and apply one explicit exception per 100 rules. */
+static mt_subscription_t *subscription_fixture(size_t n, mt_sub_rule_t **fresh, bool reverse)
+{
+    mt_subscription_t *sub = mt_subscription_new();
+    CHECK(sub);
+    for (size_t i = 0; i < n; i++) {
+        char text[64];
+        snprintf(text, sizeof(text), "host%zu.example.org", i);
+        mt_sub_rule_t *old = mt_sub_rule_new();
+        CHECK(old && mt_subscription_add_rule(sub, old) == MT_OK);
+        CHECK(mt_strset(&old->rule, text) == MT_OK && mt_strset(&old->type, MT_RULE_NAMESPACE) == MT_OK);
+        uint32_t id = (uint32_t)i + 1;
+        memcpy(old->id.b, &id, sizeof(id));
+        old->enable = i % 100 != 0;
+        if (!old->enable) { CHECK(mt_subscription_override_set(sub, text, NULL, 0) == MT_OK); }
+        if (fresh) {
+            mt_sub_rule_t *row = mt_sub_rule_new();
+            CHECK(row && mt_strset(&row->rule, text) == MT_OK && mt_strset(&row->type, MT_RULE_NAMESPACE) == MT_OK);
+            fresh[reverse ? n - 1 - i : i] = row;
+            id += (uint32_t)n;
+            memcpy(row->id.b, &id, sizeof(id));
+            row->enable = true;
+        }
+    }
+    return sub;
+}
+
+#ifndef LEGACY_RULES_JSON
+mt_err_t bench_subscription_request(mt_app_t *, const cJSON *, const mt_subscription_t *, mt_subscription_t **);
+
+static void subscription_edit(size_t iterations)
+{
+    mt_config_t cfg = {0};
+    mt_app_t app = {.cfg = &cfg};
+    mt_subscription_t *sub = subscription_fixture(100000, NULL, false);
+    const size_t last = sub->n_rules - 1;
+    char id[MT_ID_STR_LEN], text[512];
+    mt_id_format(sub->rules[last]->id, id);
+    snprintf(text, sizeof(text), "{\"interface\":\"blackhole\",\"url\":\"https://example.org/list\","
+        "\"ruleChanges\":[{\"id\":\"%s\",\"rule\":\"%s\",\"type\":\"namespace\",\"enable\":false,"
+        "\"previousType\":\"namespace\",\"previousEnable\":true}]}", id, sub->rules[last]->rule);
+    cJSON *body = cJSON_Parse(text);
+    CHECK(body);
+    begin();
+    for (size_t i = 0; i < iterations; i++) {
+        mt_subscription_t *next = NULL;
+        CHECK(bench_subscription_request(&app, body, sub, &next) == MT_OK);
+        CHECK(next && next->n_rules == sub->n_rules && next->n_overrides == 1001);
+        CHECK(!next->rules[last]->enable && sub->rules[last]->enable && sub->n_overrides == 1000);
+        CHECK(mt_id_equal(next->rules[last]->id, sub->rules[last]->id));
+        mt_subscription_free(next);
+    }
+    end();
+    cJSON_Delete(body);
+    mt_subscription_free(sub);
+}
+#endif
+
+static void refresh(size_t iterations, bool reverse)
+{
+    const size_t n = 100000;
+    mt_sub_rule_t **fresh = calloc(n, sizeof(*fresh));
+    CHECK(fresh);
+    mt_subscription_t *sub = subscription_fixture(n, fresh, reverse);
+    begin();
+    for (size_t k = 0; k < iterations; k++) {
+        bool changed;
+#ifdef LEGACY_SUB_REFRESH
+        CHECK(mt_subscription_migrate_overrides(sub) == MT_OK);
+        CHECK(mt_sub_reconcile_rule_ids(fresh, n, sub->rules, n) == MT_OK);
+        CHECK(mt_subscription_apply_overrides(sub, fresh, n) == MT_OK);
+        changed = !mt_sub_same_rules(sub->rules, n, fresh, n);
+#else
+        CHECK(mt_sub_prepare_refresh(sub, fresh, n, &changed) == MT_OK);
+#endif
+        CHECK(!changed);
+    }
+    end();
+    for (size_t i = 0; i < n; i++) {
+        const mt_sub_rule_t *r = fresh[reverse ? n - 1 - i : i];
+        CHECK(mt_id_equal(r->id, sub->rules[i]->id) && r->enable == sub->rules[i]->enable);
+    }
+    mt_sub_rules_free(fresh, n);
+    mt_subscription_free(sub);
+}
+
+static void hosts_done(void *ud, mt_id_t id, mt_err_t err, bool changed)
+{
+    (void)id;
+    CHECK(err == MT_OK && changed);
+    (*(size_t *)ud)++;
+}
+
+/* Build just the snapshot, or parse a file and deliver the worker result
+ * to the real callback. Alternate IPv4 and IPv6, one host per row. */
+static void hosts(size_t iterations, const char *mode)
+{
+    bool build = !strcmp(mode, "hostsbuild"), edit = !strcmp(mode, "hostsedit");
+    const size_t n = 100000, cap = n * 48;
+    char *text = malloc(cap);
+    mt_hosts_subscription_t *sub = calloc(1, sizeof(*sub));
+    CHECK(text && sub);
+    sub->enable = true;
+    sub->priority = 100;
+    CHECK(mt_strset(&sub->name, "Hosts") == MT_OK);
+    CHECK(mt_strset(&sub->url, "https://example.test/hosts") == MT_OK);
+    mt_config_t cfg = {.hosts = {.subscriptions = &sub, .n_subscriptions = 1}};
+    mt_app_t app = {.cfg = &cfg};
+    size_t completed = 0;
+    size_t off = 0;
+    for (size_t i = 0; i < n; i++) {
+        int len = snprintf(text + off, cap - off, "%s host%zu.example.org\n",
+                           i % 2 ? "192.0.2.1" : "2001:db8::1", i);
+        CHECK(len > 0 && (size_t)len < cap - off);
+        off += (size_t)len;
+    }
+    CHECK(mt_hosts_parse(text, &sub->rules, &sub->n_rules, NULL) == MT_OK && sub->n_rules == n);
+    mt_id_t last = sub->rules[n - 1]->id;
+    if (!build) { CHECK(mt_hosts_snapshot_build(&cfg.hosts, &app.hosts_snapshot) == MT_OK); }
+    begin();
+    for (size_t i = 0; i < iterations; i++) {
+        if (build) {
+            mt_hosts_snapshot_t *snapshot = NULL;
+            CHECK(mt_hosts_snapshot_build(&cfg.hosts, &snapshot) == MT_OK && snapshot);
+            mt_hosts_snapshot_free(snapshot);
+        } else {
+            mt_hosts_record_t **rules;
+            size_t count;
+            CHECK(mt_hosts_parse(text, &rules, &count, NULL) == MT_OK && count == n);
+            if (edit && i % 2 == 0) { rules[0]->address[0] = '3'; }
+            hosts_sync_job_t *job = calloc(1, sizeof(*job));
+            CHECK(job);
+            *job = (hosts_sync_job_t){.app = &app, .id = sub->id, .revision = sub->revision,
+                                      .now = 1 + (int64_t)i, .done = hosts_done, .ud = &completed};
+            hosts_sync_finished(job, MT_OK, rules, count);
+            CHECK(completed == i + 1 && sub->last_update == completed && sub->n_rules == n);
+            CHECK(mt_id_equal(last, sub->rules[n - 1]->id));
+            CHECK(sub->rules[0]->address[0] == (edit && i % 2 == 0 ? '3' : '2'));
+        }
+    }
+    end();
+    mt_hosts_snapshot_free(app.hosts_snapshot);
+    mt_hosts_subscription_free(sub);
+    free(text);
 }
 
 static void scan(size_t iterations, const char *mode)
@@ -432,8 +671,22 @@ int main(int argc, char **argv)
         present_name(iterations, !strcmp(mode, "escaped"));
     } else if (!strcmp(mode, "cache") || !strcmp(mode, "aliases")) {
         cache_cycle(iterations, !strcmp(mode, "aliases"));
-    } else if (!strcmp(mode, "snapshot") || !strcmp(mode, "json")) {
-        subscription(iterations, !strcmp(mode, "json"));
+    } else if (!strcmp(mode, "refresh") || !strcmp(mode, "reordered")) {
+        refresh(iterations, !strcmp(mode, "reordered"));
+    } else if (!strcmp(mode, "hosts") || !strcmp(mode, "hostsedit") || !strcmp(mode, "hostsbuild")) {
+        hosts(iterations, mode);
+#ifndef LEGACY_RULES_JSON
+    } else if (!strcmp(mode, "subedit")) {
+        subscription_edit(iterations);
+    } else if (!strcmp(mode, "groupedit") || !strcmp(mode, "groupfull")) {
+        group_body(iterations, !strcmp(mode, "groupedit"));
+#endif
+#ifdef HAVE_JOURNAL_MATCH
+    } else if (!strcmp(mode, "journal")) {
+        journal(iterations);
+#endif
+    } else if (!strcmp(mode, "snapshot") || !strcmp(mode, "domains") || !strcmp(mode, "json")) {
+        subscription(iterations, mode);
     } else if (!strcmp(mode, "regex") || !strcmp(mode, "wildcard") ||
                !strcmp(mode, "keyword") || !strcmp(mode, "manual")) {
         scan(iterations, mode);

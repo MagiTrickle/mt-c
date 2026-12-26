@@ -1,8 +1,13 @@
 #include "greatest.h"
 
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "magitrickle/yamlio.h"
 #include "magitrickle/version.h"
@@ -511,6 +516,26 @@ TEST quoted_id_shapes(void)
     PASS();
 }
 
+TEST streamed_scalars_keep_yaml_types_and_quoted_text(void)
+{
+    static const char *const values[] = {"~", "Null", "null", "NULL", "nUlL", "true", "no", "007", ".inf", "<<"};
+    for (size_t i = 0; i < sizeof(values) / sizeof(*values); i++) {
+        mt_config_t cfg;
+        ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+        char doc[256];
+        snprintf(doc, sizeof(doc), "configVersion: 0.8\ngroups:\n- rules:\n"
+                 "  - {id: abcd0001, rule: %s, enable: OFF}\n"
+                 "  - {id: abcd0002, rule: '%s', enable: Y}\n", values[i], values[i]);
+        ASSERT_EQ(MT_OK, load_str(&cfg, doc));
+        mt_rule_t **rules = cfg.groups[0]->rules;
+        ASSERT_STR_EQ(i < 4 ? "" : values[i], rules[0]->rule);
+        ASSERT_STR_EQ(values[i], rules[1]->rule);
+        ASSERT(!rules[0]->enable && rules[1]->enable);
+        mt_config_clear(&cfg);
+    }
+    PASS();
+}
+
 TEST priority_defaults_boundaries_and_save_reload(void)
 {
     mt_group_t *g = mt_group_new();
@@ -669,13 +694,177 @@ TEST subscription_download_interface_roundtrip_and_validation(void)
     PASS();
 }
 
+TEST file_roundtrip_and_short_write_preserve_original(void)
+{
+    char dir[] = "/tmp/mt-yaml-XXXXXX", path[128];
+    ASSERT(mkdtemp(dir));
+    snprintf(path, sizeof(path), "%s/config.yaml", dir);
+    mt_config_t cfg, loaded;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&loaded));
+    ASSERT_EQ(MT_ERR_NOENT, mt_config_load_file(&loaded, path));
+    ASSERT_EQ(MT_ERR_IO, mt_config_load_file(&loaded, dir));
+    ASSERT_EQ(MT_OK, load_str(&cfg, "configVersion: 0.8\ngroups: [{id: aaaa0001, name: Test}]\n"));
+    for (size_t i = 0; i < 600; i++) {
+        mt_rule_t *r = mt_rule_new();
+        ASSERT(r);
+        r->id.b[0] = (uint8_t)(i >> 8);
+        r->id.b[1] = (uint8_t)i;
+        r->id.b[2] = 1;
+        ASSERT_EQ(MT_OK, mt_strset(&r->rule, "large.example.test"));
+        ASSERT_EQ(MT_OK, mt_strset(&r->type, "domain"));
+        ASSERT_EQ(MT_OK, mt_group_add_rule(cfg.groups[0], r));
+    }
+    char *expected = NULL;
+    size_t len = 0;
+    ASSERT_EQ(MT_OK, mt_config_save_buffer(&cfg, MT_CONFIG_VERSION, &expected, &len));
+    ASSERT(len > 32768);
+    ASSERT_EQ(MT_OK, mt_config_save_file(&cfg, MT_CONFIG_VERSION, path));
+    struct stat st;
+    ASSERT_EQ(0, stat(path, &st));
+    ASSERT_EQ(0600, st.st_mode & 0777);
+
+    /* Allow the first emitter chunk, then fail in the middle of the next. */
+    pid_t child = fork();
+    ASSERT(child >= 0);
+    if (!child) {
+        struct rlimit limit = {20000, 20000};
+        if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &limit)) { _exit(2); }
+        cfg.groups[0]->enable = !cfg.groups[0]->enable;
+        _exit(mt_config_save_file(&cfg, MT_CONFIG_VERSION, path) == MT_OK ? 1 : 0);
+    }
+    int status;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    FILE *file = fopen(path, "rb");
+    ASSERT(file);
+    char *actual = malloc(len);
+    ASSERT(actual);
+    ASSERT_EQ(len, fread(actual, 1, len, file));
+    ASSERT_EQ(EOF, fgetc(file));
+    ASSERT_EQ(0, fclose(file));
+    ASSERT_MEM_EQ(expected, actual, len);
+    ASSERT_EQ(MT_OK, mt_config_load_file(&loaded, path));
+    ASSERT_EQ(1u, loaded.n_groups);
+    ASSERT_EQ(600u, loaded.groups[0]->n_rules);
+    ASSERT_STR_EQ("large.example.test", loaded.groups[0]->rules[599]->rule);
+    free(actual);
+    free(expected);
+    mt_config_clear(&loaded);
+    mt_config_clear(&cfg);
+    ASSERT_EQ(0, unlink(path));
+    ASSERT_EQ(0, rmdir(dir));
+    PASS();
+}
+
+/* A late anchor also exercises rewinding a file after rows have been decoded. */
+TEST streamed_collections_match_the_document_loader(void)
+{
+    static const char input[] =
+        "groups:\n"
+        "- rules:\n"
+        "  - {id: '00000001', name: legacy, rule: 'null', type: domain, enable: On}\n"
+        "  - {id: '00000002', rule: null}\n"
+        "  - {id: '00000003', extra: {list: [a, b]}, type: domain, rule: third.test}\n"
+        "  - {id: '00000004', enable: yes, rule: '00123', type: domain}\n"
+        "  name: First\n  id: abcd0001\n  priority: 999\n"
+        "- {rules: [], name: Empty, id: abcd0002}\n"
+        "subscriptions:\n"
+        "- overrides: [{rule: sub.test, enable: false}]\n"
+        "  rules: [{id: '00000005', type: domain, rule: sub.test, enable: true}]\n"
+        "  id: abcd0003\n"
+        "hosts:\n"
+        "  subscriptions:\n"
+        "  - overrides: [{rule: hidden.test, address: '192.0.2.1', enable: false}]\n"
+        "    rules: [{id: '00000006', rule: 'ONE.test.', address: '2001:0DB8::1'}]\n"
+        "    url: 'https://example.test/list'\n    id: abcd0004\n    name: Sub\n"
+        "  groups:\n"
+        "  - rules: [{id: '00000007', type: domain, rule: TWO.test, address: 192.0.2.1}]\n"
+        "    name: Hosts\n    id: abcd0005\n"
+        "configVersion: 0.8\n";
+    mt_config_t cfg;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, load_str(&cfg, input));
+    ASSERT_EQ(2, cfg.n_groups);
+    ASSERT_EQ(4, cfg.groups[0]->n_rules);
+    ASSERT_STR_EQ("null", cfg.groups[0]->rules[0]->rule);
+    ASSERT_STR_EQ("", cfg.groups[0]->rules[1]->rule);
+    ASSERT_STR_EQ("", cfg.groups[0]->rules[1]->name);
+    ASSERT(!cfg.groups[0]->rules[1]->enable);
+    ASSERT_STR_EQ("00123", cfg.groups[0]->rules[3]->rule);
+    ASSERT(cfg.groups[0]->rules[3]->enable);
+    ASSERT_EQ(0, cfg.groups[1]->n_rules);
+    ASSERT_EQ(1, cfg.subscriptions[0]->n_overrides);
+    ASSERT(!cfg.subscriptions[0]->rules[0]->enable);
+    ASSERT_STR_EQ("two.test", cfg.hosts.groups[0]->rules[0]->rule);
+    ASSERT_STR_EQ("2001:db8::1", cfg.hosts.subscriptions[0]->rules[0]->address);
+    ASSERT_EQ(1, cfg.hosts.subscriptions[0]->n_overrides);
+    char *expected, *actual;
+    size_t a, b;
+    ASSERT_EQ(MT_OK, mt_config_save_buffer(&cfg, "0.8", &expected, &a));
+    mt_config_clear(&cfg);
+
+    char path[] = "/tmp/mt-yaml-rows-XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT(fd >= 0);
+    ASSERT(dprintf(fd, "%sother: &x {nested: 1}\ncopy: *x\n", input) > 0);
+    ASSERT_EQ(0, close(fd));
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, mt_config_load_file(&cfg, path));
+    ASSERT_EQ(0, unlink(path));
+    ASSERT_EQ(MT_OK, mt_config_save_buffer(&cfg, "0.8", &actual, &b));
+    ASSERT_EQ(a, b);
+    ASSERT_STR_EQ(expected, actual);
+    free(expected);
+    free(actual);
+    mt_config_clear(&cfg);
+    PASS();
+}
+
+TEST streamed_rows_preserve_error_order_and_legacy_keys(void)
+{
+    const char *bad[] = {
+        "groups: [{rules: [{id: bad}]}]\nother: [",
+        "groups: [{rules: [{id: bad}], priority: 0}]\n",
+        "subscriptions: [{rules: [1]}]\nconfigVersion: 1.0\n",
+        "groups: [{rules: [{rule: bad, enable: 'true'}]}]\n",
+        "subscriptions: [{rules: [], overrides: [{rule: a, enable: false}, {rule: a, enable: true}]}]\n",
+        "hosts: {groups: [{id: abcd0001, name: G, rules: [{id: abcd0001, rule: a.test, address: 192.0.2.1}]}]}\n",
+        "hosts: {subscriptions: [{name: S, url: 'https://x', rules: [], rules: []}]}\n"
+    };
+    const mt_err_t errors[] = { MT_ERR_PROTO, MT_ERR_INVAL, MT_ERR_STATE, MT_ERR_INVAL,
+                                MT_ERR_EXIST, MT_ERR_EXIST, MT_ERR_INVAL };
+    mt_config_t cfg;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+        ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+        char doc[512];
+        snprintf(doc, sizeof(doc), "%sapp: {logLevel: debug}\n%s", i == 2 ? "" : "configVersion: 0.8\n", bad[i]);
+        ASSERT_EQ(errors[i], load_str(&cfg, doc));
+        ASSERT_STR_EQ(i == 3 || i == 4 ? "debug" : "info", cfg.app.log_level);
+        mt_config_clear(&cfg);
+    }
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, load_str(&cfg,
+        "configVersion: 0.8\ngroups:\n"
+        "- id: abcd0001\n  rules: [ &row {rule: a.test} ]\n  rules: []\n"
+        "- id: abcd0002\n  rules: [*row]\n"));
+    ASSERT_EQ(2, cfg.n_groups);
+    ASSERT_EQ(1, cfg.groups[0]->n_rules);
+    ASSERT_STR_EQ("a.test", cfg.groups[1]->rules[0]->rule);
+    mt_config_clear(&cfg);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
+    RUN_TEST(file_roundtrip_and_short_write_preserve_original);
     RUN_TEST(subscription_download_interface_roundtrip_and_validation);
     RUN_TEST(version_gate);
+    RUN_TEST(streamed_collections_match_the_document_loader);
+    RUN_TEST(streamed_rows_preserve_error_order_and_legacy_keys);
     RUN_TEST(overlay_and_defaults);
     RUN_TEST(dns_transport_roundtrip_and_legacy_overlay);
     RUN_TEST(dns_interception_roundtrip_canonicalization_and_legacy_overlay);
@@ -690,6 +879,7 @@ int main(int argc, char **argv)
     RUN_TEST(corrupt_yaml_fails);
     RUN_TEST(save_shape_matches_committed_fixture);
     RUN_TEST(quoted_id_shapes);
+    RUN_TEST(streamed_scalars_keep_yaml_types_and_quoted_text);
     RUN_TEST(priority_defaults_boundaries_and_save_reload);
     RUN_TEST(invalid_priorities_preserve_config_before_any_overlay);
     RUN_TEST(priority_prevalidation_preserves_legacy_malformed_overlay_timing);

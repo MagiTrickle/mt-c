@@ -720,8 +720,8 @@ mt_err_t mt_dns_make_fake_ptr_response(const uint8_t *req, size_t len,
 
 /* ---- presentation names (miekg escaping) ---- */
 
-mt_err_t mt_dns_name_to_string(const uint8_t *name, size_t name_len,
-                               char *buf, size_t buf_len)
+static mt_err_t present_name(const uint8_t *name, size_t name_len, char *buf,
+                             size_t buf_len, bool absolute, size_t *length)
 {
     /* These printable bytes need a leading backslash. Other octets
      * outside the printable range use a backslash and three digits. */
@@ -766,6 +766,20 @@ mt_err_t mt_dns_name_to_string(const uint8_t *name, size_t name_len,
         if (buf_len < 2) { return MT_ERR_LIMIT; }
         buf[w++] = '.';
     }
+    if (!absolute) { w--; }
+    if (length) { *length = w; }
     buf[w] = '\0';
     return MT_OK;
+}
+
+mt_err_t mt_dns_name_to_string(const uint8_t *name, size_t name_len,
+                               char *buf, size_t buf_len)
+{
+    return present_name(name, name_len, buf, buf_len, true, NULL);
+}
+
+mt_err_t mt_dns_name_to_domain(const uint8_t *name, size_t name_len,
+                               char *buf, size_t buf_len, size_t *length)
+{
+    return present_name(name, name_len, buf, buf_len, false, length);
 }

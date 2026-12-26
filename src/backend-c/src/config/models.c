@@ -1,6 +1,7 @@
 #include "magitrickle/models.h"
 #include "magitrickle/lookup.h"
 #include "magitrickle/subparse.h"
+#include "rows.h"
 
 #include <arpa/inet.h>
 #include <stdio.h>
@@ -48,6 +49,7 @@ void mt_rule_free(mt_rule_t *r)
     if (r == NULL) {
         return;
     }
+    if (r->extra_refs) { r->extra_refs--; return; }
     free(r->name);
     free(r->type);
     free(r->rule);
@@ -65,15 +67,18 @@ mt_group_t *mt_group_new(void)
     return g;
 }
 
+void mt_group_clear_rules(mt_group_t *g)
+{
+    for (size_t i = 0; i < g->n_rules; i++) { mt_rule_free(g->rules[i]); }
+    free(g->rules);
+    g->rules = NULL;
+    g->n_rules = 0;
+}
+
 void mt_group_free(mt_group_t *g)
 {
-    if (g == NULL) {
-        return;
-    }
-    for (size_t i = 0; i < g->n_rules; i++) {
-        mt_rule_free(g->rules[i]);
-    }
-    free(g->rules);
+    if (!g) { return; }
+    mt_group_clear_rules(g);
     free(g->name);
     free(g->color);
     free(g->iface);
@@ -81,35 +86,74 @@ void mt_group_free(mt_group_t *g)
     free(g);
 }
 
-static mt_err_t grow_array(void ***arr, size_t n)
+#define INITIAL_ARRAY_CAP 8u
+
+mt_err_t mt_config_grow_array(void ***arr, size_t n)
 {
-    /* grow by doubling starting at 8 */
-    if ((n & (n - 1)) == 0 && n >= 8) {
-        void **na = realloc(*arr, n * 2 * sizeof(void *));
-        if (na == NULL) {
-            return MT_ERR_NOMEM;
-        }
-        *arr = na;
-    } else if (n < 8) {
-        if (*arr == NULL) {
-            void **na = calloc(8, sizeof(void *));
-            if (na == NULL) {
-                return MT_ERR_NOMEM;
-            }
-            *arr = na;
-        }
+    if (n < INITIAL_ARRAY_CAP) {
+        if (!*arr) { *arr = calloc(INITIAL_ARRAY_CAP, sizeof(void *)); }
+        return *arr ? MT_OK : MT_ERR_NOMEM;
     }
+    if (n & (n - 1)) { return MT_OK; }
+    if (n > SIZE_MAX / 2 / sizeof(void *)) { return MT_ERR_LIMIT; }
+    void **next = realloc(*arr, n * 2 * sizeof(void *));
+    if (!next) { return MT_ERR_NOMEM; }
+    *arr = next;
     return MT_OK;
 }
 
 mt_err_t mt_group_add_rule(mt_group_t *g, mt_rule_t *r)
 {
-    mt_err_t err = grow_array((void ***)&g->rules, g->n_rules);
+    mt_err_t err = mt_config_grow_array((void ***)&g->rules, g->n_rules);
     if (err != MT_OK) {
         return err;
     }
     g->rules[g->n_rules++] = r;
     return MT_OK;
+}
+
+static void *rule_vector(size_t n, size_t element_size)
+{
+    /* Match the geometric capacity so a later append can reuse this vector. */
+    size_t cap = INITIAL_ARRAY_CAP;
+    while (cap < n) {
+        if (cap > SIZE_MAX / 2 / element_size) { return NULL; }
+        cap *= 2;
+    }
+    return malloc(cap * element_size);
+}
+
+mt_err_t mt_group_share_rules(mt_group_t *dst, const mt_group_t *source)
+{
+    if (dst->rules || dst->n_rules) { return MT_ERR_STATE; }
+    if (!source->n_rules) { return MT_OK; }
+    dst->rules = rule_vector(source->n_rules, sizeof(*dst->rules));
+    if (!dst->rules) { return MT_ERR_NOMEM; }
+    for (size_t i = 0; i < source->n_rules; i++) {
+        mt_rule_t *r = source->rules[i];
+        if (r->extra_refs == UINT16_MAX) { mt_group_clear_rules(dst); return MT_ERR_LIMIT; }
+        r->extra_refs++;
+        dst->rules[dst->n_rules++] = r;
+    }
+    return MT_OK;
+}
+
+mt_err_t mt_group_collect_rule_ids(const mt_group_t *group, mt_id_set_t *ids, bool unique)
+{
+    mt_err_t err = mt_id_set_reserve(ids, group->n_rules);
+    for (size_t i = 0; err == MT_OK && i < group->n_rules; i++) {
+        err = mt_id_set_add(ids, group->rules[i]->id);
+        if (err == MT_ERR_EXIST && !unique) { err = MT_OK; }
+    }
+    return err;
+}
+
+mt_err_t mt_group_check_rule_ids(const mt_group_t *group)
+{
+    mt_id_set_t ids = {0};
+    mt_err_t err = mt_group_collect_rule_ids(group, &ids, true);
+    mt_id_set_clear(&ids);
+    return err;
 }
 
 /* ---- subscription ---- */
@@ -124,9 +168,44 @@ void mt_sub_rule_free(mt_sub_rule_t *r)
     if (r == NULL) {
         return;
     }
+    if (r->extra_refs) { r->extra_refs--; return; }
     free(r->rule);
     free(r->type);
     free(r);
+}
+
+mt_err_t mt_sub_rule_detach(mt_sub_rule_t **slot)
+{
+    mt_sub_rule_t *old = *slot;
+    if (!old->extra_refs) { return MT_OK; }
+    mt_sub_rule_t *copy = malloc(sizeof(*copy));
+    if (!copy) { return MT_ERR_NOMEM; }
+    *copy = (mt_sub_rule_t){.id = old->id, .enable = old->enable};
+    mt_err_t err = mt_strset(&copy->rule, old->rule);
+    if (err == MT_OK) { err = mt_strset(&copy->type, old->type); }
+    if (err != MT_OK) { mt_sub_rule_free(copy); return err; }
+    *slot = copy;
+    mt_sub_rule_free(old);
+    return MT_OK;
+}
+
+mt_err_t mt_subscription_share_rules(mt_subscription_t *dst, const mt_subscription_t *source)
+{
+    if (dst->rules || dst->n_rules) { return MT_ERR_STATE; }
+    if (!source->n_rules) { return MT_OK; }
+    dst->rules = rule_vector(source->n_rules, sizeof(*dst->rules));
+    if (!dst->rules) { return MT_ERR_NOMEM; }
+    for (size_t i = 0; i < source->n_rules; i++) {
+        mt_sub_rule_t *r = source->rules[i];
+        if (r->extra_refs == UINT16_MAX) {
+            while (dst->n_rules) { mt_sub_rule_free(dst->rules[--dst->n_rules]); }
+            free(dst->rules); dst->rules = NULL;
+            return MT_ERR_LIMIT;
+        }
+        r->extra_refs++;
+        dst->rules[dst->n_rules++] = r;
+    }
+    return MT_OK;
 }
 
 mt_subscription_t *mt_subscription_new(void)
@@ -164,7 +243,7 @@ void mt_subscription_free(mt_subscription_t *s)
 
 mt_err_t mt_subscription_add_rule(mt_subscription_t *s, mt_sub_rule_t *r)
 {
-    mt_err_t err = grow_array((void ***)&s->rules, s->n_rules);
+    mt_err_t err = mt_config_grow_array((void ***)&s->rules, s->n_rules);
     if (err != MT_OK) {
         return err;
     }
@@ -174,11 +253,13 @@ mt_err_t mt_subscription_add_rule(mt_subscription_t *s, mt_sub_rule_t *r)
 
 static mt_err_t build_override_index(const mt_subscription_t *s, mt_lookup_t *index)
 {
+    mt_err_t err = mt_lookup_reserve(index, s->n_overrides);
+    if (err != MT_OK) { return err; }
     for (size_t i = 0; i < s->n_overrides; i++) {
         const mt_sub_override_t *entry = s->overrides[i];
         if (!entry || !entry->rule || !*entry->rule) { return MT_ERR_INVAL; }
         bool inserted = false;
-        mt_err_t err = mt_lookup_put(index, entry->rule, strlen(entry->rule), i, &inserted);
+        err = mt_lookup_put(index, entry->rule, strlen(entry->rule), i, &inserted);
         if (err != MT_OK) { return err; }
         if (!inserted) { return MT_ERR_EXIST; }
     }
@@ -220,7 +301,7 @@ mt_err_t mt_subscription_override_set(mt_subscription_t *s, const char *rule,
     if (!entry) { return MT_ERR_NOMEM; }
     mt_err_t err = mt_strset(&entry->rule, rule);
     if (err == MT_OK) { err = mt_strset(&entry->type, type); }
-    if (err == MT_OK) { err = grow_array((void ***)&s->overrides, s->n_overrides); }
+    if (err == MT_OK) { err = mt_config_grow_array((void ***)&s->overrides, s->n_overrides); }
     if (err == MT_OK) {
         err = mt_lookup_put(&s->override_index, rule, strlen(rule), s->n_overrides, NULL);
     }
@@ -293,6 +374,7 @@ mt_err_t mt_subscription_apply_overrides(const mt_subscription_t *sub,
                                         mt_sub_rule_t **rules, size_t count)
 {
     if (!sub || (count && !rules)) { return MT_ERR_INVAL; }
+    if (!sub->n_overrides) { return MT_OK; }
     mt_lookup_t temporary = {0};
     const mt_lookup_t *index = &sub->override_index;
     mt_err_t err = MT_OK;
@@ -305,6 +387,9 @@ mt_err_t mt_subscription_apply_overrides(const mt_subscription_t *sub,
         size_t j;
         if (!rule || !rule->rule || !mt_lookup_get(index, rule->rule, strlen(rule->rule), &j)) { continue; }
         const mt_sub_override_t *override = sub->overrides[j];
+        err = mt_sub_rule_detach(&rules[i]);
+        if (err != MT_OK) { break; }
+        rule = rules[i];
         if (override->type) { err = mt_strset(&rule->type, override->type); }
         if (err == MT_OK && override->enable >= 0) { rule->enable = override->enable != 0; }
     }
@@ -318,6 +403,9 @@ mt_err_t mt_subscription_restore_cached_rules(mt_subscription_t *sub)
     for (size_t i = 0; i < sub->n_rules; i++) {
         mt_sub_rule_t *rule = sub->rules[i];
         if (!rule || !rule->rule || !*rule->rule) { continue; }
+        mt_err_t detach = mt_sub_rule_detach(&sub->rules[i]);
+        if (detach != MT_OK) { return detach; }
+        rule = sub->rules[i];
         const char *type = mt_sub_detect_type(rule->rule);
         if (!rule->type || strcmp(rule->type, type) != 0) {
             mt_err_t err = mt_strset(&rule->type, type);
@@ -600,24 +688,28 @@ void mt_config_clear(mt_config_t *c)
 mt_err_t mt_config_check_route_id_collisions(const mt_config_t *c)
 {
     if (c->n_groups == 0 || c->n_subscriptions == 0) { return MT_OK; }
-    mt_lookup_t ids = {0};
-    mt_err_t err = MT_OK;
-    for (size_t i = 0; i < c->n_groups && err == MT_OK; i++) {
-        const mt_id_t *id = &c->groups[i]->id;
-        err = mt_lookup_put(&ids, id->b, sizeof(id->b), i, NULL);
+    mt_id_set_t ids = {0};
+    mt_err_t err = mt_id_set_reserve(&ids, c->n_groups);
+    for (size_t i = 0; err == MT_OK && i < c->n_groups; i++) {
+        err = mt_id_set_add(&ids, c->groups[i]->id);
+        if (err == MT_ERR_EXIST) { err = MT_OK; }
     }
-    for (size_t i = 0; i < c->n_subscriptions && err == MT_OK; i++) {
-        const mt_id_t *id = &c->subscriptions[i]->id;
-        size_t index;
-        if (mt_lookup_get(&ids, id->b, sizeof(id->b), &index)) { err = MT_ERR_EXIST; }
-    }
-    mt_lookup_clear(&ids);
+    if (err == MT_OK) { err = mt_config_check_subscription_ids(c, &ids); }
+    mt_id_set_clear(&ids);
     return err;
+}
+
+mt_err_t mt_config_check_subscription_ids(const mt_config_t *c, const mt_id_set_t *group_ids)
+{
+    for (size_t i = 0; i < c->n_subscriptions; i++) {
+        if (mt_id_set_has(group_ids, c->subscriptions[i]->id)) { return MT_ERR_EXIST; }
+    }
+    return MT_OK;
 }
 
 mt_err_t mt_config_add_group(mt_config_t *c, mt_group_t *g)
 {
-    mt_err_t err = grow_array((void ***)&c->groups, c->n_groups);
+    mt_err_t err = mt_config_grow_array((void ***)&c->groups, c->n_groups);
     if (err != MT_OK) {
         return err;
     }
@@ -646,7 +738,7 @@ void mt_config_clear_groups(mt_config_t *c)
 
 mt_err_t mt_config_add_subscription(mt_config_t *c, mt_subscription_t *s)
 {
-    mt_err_t err = grow_array((void ***)&c->subscriptions, c->n_subscriptions);
+    mt_err_t err = mt_config_grow_array((void ***)&c->subscriptions, c->n_subscriptions);
     if (err != MT_OK) {
         return err;
     }
@@ -654,13 +746,15 @@ mt_err_t mt_config_add_subscription(mt_config_t *c, mt_subscription_t *s)
     return MT_OK;
 }
 
-void mt_config_remove_subscription_by_index(mt_config_t *c, size_t idx)
+mt_subscription_t *mt_config_detach_subscription(mt_config_t *c, size_t idx)
 {
-    mt_subscription_free(c->subscriptions[idx]);
-    for (size_t i = idx; i + 1 < c->n_subscriptions; i++) {
-        c->subscriptions[i] = c->subscriptions[i + 1];
-    }
+    mt_subscription_t *removed = c->subscriptions[idx];
     c->n_subscriptions--;
+    if (idx < c->n_subscriptions) {
+        memmove(c->subscriptions + idx, c->subscriptions + idx + 1,
+                (c->n_subscriptions - idx) * sizeof(*c->subscriptions));
+    }
+    return removed;
 }
 
 void mt_config_clear_subscriptions(mt_config_t *c)
@@ -727,7 +821,7 @@ mt_err_t mt_profile_add_interface(mt_profile_t *p, const char *name)
     if (p->n_interfaces >= SIZE_MAX / (2 * sizeof(char *))) { return MT_ERR_LIMIT; }
     char *copy = strdup(name);
     if (!copy) { return MT_ERR_NOMEM; }
-    mt_err_t err = grow_array((void ***)&p->interfaces, p->n_interfaces);
+    mt_err_t err = mt_config_grow_array((void ***)&p->interfaces, p->n_interfaces);
     if (err != MT_OK) { free(copy); return err; }
     p->interfaces[p->n_interfaces++] = copy;
     return MT_OK;
@@ -737,7 +831,7 @@ mt_err_t mt_config_add_profile(mt_config_t *c, mt_profile_t *p)
 {
     if (!c || !p) { return MT_ERR_INVAL; }
     if (c->n_profiles >= SIZE_MAX / (2 * sizeof(void *))) { return MT_ERR_LIMIT; }
-    mt_err_t err = grow_array((void ***)&c->profiles, c->n_profiles);
+    mt_err_t err = mt_config_grow_array((void ***)&c->profiles, c->n_profiles);
     if (err != MT_OK) { return err; }
     c->profiles[c->n_profiles++] = p;
     return MT_OK;

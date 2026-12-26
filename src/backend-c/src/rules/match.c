@@ -2,7 +2,7 @@
 
 #include "magitrickle/match.h"
 #include "magitrickle/domain_hash.h"
-#include "magitrickle/lookup.h"
+#include "magitrickle/byte_pool.h"
 
 #include <pcre2.h>
 #include <stdlib.h>
@@ -296,9 +296,8 @@ static bool rule_matches(const compiled_rule_t *m, regex_workspace_t *w,
 }
 
 static const mt_id_t *scan_rules(const compiled_rule_t *rules, size_t count, regex_workspace_t *w,
-                                 const char *domain)
+                                 const char *domain, size_t len)
 {
-    size_t len = strlen(domain);
     char folded[KEYWORD_BUFFER];
     folded[0] = '\0';
     for (size_t i = 0; i < count; i++) {
@@ -309,7 +308,7 @@ static const mt_id_t *scan_rules(const compiled_rule_t *rules, size_t count, reg
 
 bool mt_rule_matcher_match(mt_rule_matcher_t *m, const char *domain)
 {
-    return scan_rules(&m->compiled, 1, &m->regex, domain) != NULL;
+    return scan_rules(&m->compiled, 1, &m->regex, domain, strlen(domain)) != NULL;
 }
 
 /* ---------------- per-group index ---------------- */
@@ -319,15 +318,18 @@ typedef struct exact_rule {
     mt_id_t id;
     char domain[];
 } exact_rule_t;
+_Static_assert(_Alignof(exact_rule_t) == 1, "exact keys must be byte-aligned");
 
 typedef struct exact_set {
     exact_rule_t **slots;
+    mt_byte_block_t *keys;
     size_t cap; /* power of two */
     size_t len;
 } exact_set_t;
 
 static mt_err_t exact_set_grow(exact_set_t *set)
 {
+    if (set->cap > SIZE_MAX / 2 / sizeof(*set->slots)) { return MT_ERR_NOMEM; }
     size_t new_cap = set->cap == 0 ? 16 : set->cap * 2;
     exact_rule_t **old_slots = set->slots;
     size_t old_cap = set->cap;
@@ -338,7 +340,6 @@ static mt_err_t exact_set_grow(exact_set_t *set)
         return MT_ERR_NOMEM;
     }
     set->cap = new_cap;
-    set->len = 0;
     for (size_t i = 0; i < old_cap; i++) {
         if (old_slots[i] != NULL) {
             /* re-insert existing pointer (no re-dup) */
@@ -347,31 +348,37 @@ static mt_err_t exact_set_grow(exact_set_t *set)
                 idx = (idx + 1) & (set->cap - 1);
             }
             set->slots[idx] = old_slots[i];
-            set->len++;
         }
     }
     free(old_slots);
     return MT_OK;
 }
 
+static size_t exact_slot(const exact_set_t *set, const char *s, size_t hash)
+{
+    size_t idx = hash & (set->cap - 1);
+    while (set->slots[idx] && strcmp(set->slots[idx]->domain, s) != 0) {
+        idx = (idx + 1) & (set->cap - 1);
+    }
+    return idx;
+}
+
 static mt_err_t exact_set_insert(exact_set_t *set, const char *s, mt_id_t id)
 {
-    if (set->cap == 0 || set->len * 4 >= set->cap * 3) {
-        mt_err_t err = exact_set_grow(set);
-        if (err != MT_OK) {
-            return err;
-        }
+    size_t hash = mt_domain_hash(s);
+    size_t idx = 0;
+    if (set->cap) {
+        idx = exact_slot(set, s, hash);
+        if (set->slots[idx]) { return MT_OK; }
     }
-    size_t idx = mt_domain_hash(s) & (set->cap - 1);
-    while (set->slots[idx] != NULL) {
-        if (strcmp(set->slots[idx]->domain, s) == 0) {
-            return MT_OK; /* dedup */
-        }
-        idx = (idx + 1) & (set->cap - 1);
+    if (set->len >= set->cap - set->cap / 4) {
+        mt_err_t err = exact_set_grow(set);
+        if (err != MT_OK) { return err; }
+        idx = exact_slot(set, s, hash);
     }
     size_t len = strlen(s);
     if (len >= SIZE_MAX - sizeof(exact_rule_t)) { return MT_ERR_NOMEM; }
-    exact_rule_t *entry = malloc(sizeof(*entry) + len + 1);
+    exact_rule_t *entry = mt_byte_pool_alloc(&set->keys, sizeof(*entry) + len + 1, set->len);
     if (!entry) { return MT_ERR_NOMEM; }
     entry->id = id;
     memcpy(entry->domain, s, len + 1);
@@ -380,26 +387,9 @@ static mt_err_t exact_set_insert(exact_set_t *set, const char *s, mt_id_t id)
     return MT_OK;
 }
 
-static const mt_id_t *exact_set_find(const exact_set_t *set, const char *s)
-{
-    if (set->cap == 0) {
-        return NULL;
-    }
-    size_t idx = mt_domain_hash(s) & (set->cap - 1);
-    while (set->slots[idx] != NULL) {
-        if (strcmp(set->slots[idx]->domain, s) == 0) {
-            return &set->slots[idx]->id;
-        }
-        idx = (idx + 1) & (set->cap - 1);
-    }
-    return NULL;
-}
-
 static void exact_set_clear(exact_set_t *set)
 {
-    for (size_t i = 0; i < set->cap; i++) {
-        free(set->slots[i]);
-    }
+    mt_byte_pool_clear(set->keys);
     free(set->slots);
     memset(set, 0, sizeof(*set));
 }
@@ -467,7 +457,7 @@ static size_t ns_slot(const ns_trie_t *t, uint32_t parent,
  * Every edge is also indexed, so crossing the 8-child threshold is atomic
  * and needs no separate migration/allocation. */
 static uint32_t ns_find(const ns_trie_t *t, uint32_t parent,
-                        const char *label, size_t len)
+                        const char *label, size_t len, size_t *insertion_slot)
 {
     uint8_t count = parent ? t->nodes[parent - 1].child_count : t->child_count;
     if (count <= 8) {
@@ -482,7 +472,9 @@ static uint32_t ns_find(const ns_trie_t *t, uint32_t parent,
         }
         return 0;
     }
-    return t->slots[ns_slot(t, parent, label, len, ns_hash(parent, label, len))];
+    size_t slot = ns_slot(t, parent, label, len, ns_hash(parent, label, len));
+    if (insertion_slot) { *insertion_slot = slot; }
+    return t->slots[slot];
 }
 
 static mt_err_t ns_grow_slots(ns_trie_t *t)
@@ -519,7 +511,8 @@ static size_t checked_capacity(size_t current, size_t needed, size_t limit, size
 static mt_err_t ns_child(ns_trie_t *t, uint32_t parent,
                          const char *label, size_t len, uint32_t *out)
 {
-    uint32_t id = ns_find(t, parent, label, len);
+    size_t slot = SIZE_MAX;
+    uint32_t id = ns_find(t, parent, label, len, &slot);
     if (id != 0) { *out = id; return MT_OK; }
     /* Exhaustion is an error, never truncation, eviction, or a false success.
      * Limits describe the representation, not a small configured rule cap. */
@@ -529,6 +522,7 @@ static mt_err_t ns_child(ns_trie_t *t, uint32_t parent,
     if (t->cap_slots == 0 || t->n_nodes >= t->cap_slots / 2) {
         mt_err_t err = ns_grow_slots(t);
         if (err != MT_OK) { return err; }
+        slot = SIZE_MAX;
     }
     if (t->n_nodes == t->cap_nodes) {
         size_t limit = SIZE_MAX / sizeof(*t->nodes);
@@ -552,7 +546,7 @@ static mt_err_t ns_child(ns_trie_t *t, uint32_t parent,
     /* Publish an edge only after its storage is ready. A failed insertion
      * may leave nonterminal prefixes/capacity, but cannot create a match or
      * remove any previously accepted rule. Retrying the insertion is safe. */
-    size_t slot = ns_slot(t, parent, label, len, ns_hash(parent, label, len));
+    if (slot == SIZE_MAX) { slot = ns_slot(t, parent, label, len, ns_hash(parent, label, len)); }
     uint32_t *first = parent ? &t->nodes[parent - 1].first_child : &t->first_child;
     uint8_t *count = parent ? &t->nodes[parent - 1].child_count : &t->child_count;
     ns_node_t *node = &t->nodes[t->n_nodes];
@@ -599,9 +593,8 @@ static mt_err_t ns_trie_insert(ns_trie_t *t, const char *rule, mt_id_t id)
     return MT_OK;
 }
 
-static const mt_id_t *ns_trie_find(const ns_trie_t *t, const char *domain)
+static const mt_id_t *ns_trie_find(const ns_trie_t *t, const char *domain, size_t len)
 {
-    size_t len = strlen(domain);
     if (t->has_empty_rule && (len == 0 || domain[len - 1] == '.')) { return &t->empty_rule_id; }
     if (t->cap_slots == 0) { return NULL; }
     uint32_t node = 0;
@@ -610,7 +603,7 @@ static const mt_id_t *ns_trie_find(const ns_trie_t *t, const char *domain)
         const char *start = end;
         while (start > domain && start[-1] != '.') { start--; }
         size_t label_len = (size_t)(end - start);
-        node = ns_find(t, node, start, label_len);
+        node = ns_find(t, node, start, label_len, NULL);
         if (node == 0) { return NULL; }
         if (t->nodes[node - 1].terminal) { return &t->nodes[node - 1].rule_id; }
         end = start > domain ? start - 1 : domain;
@@ -671,15 +664,28 @@ mt_err_t mt_matcher_add_rule(mt_matcher_t *m, const char *type, const char *rule
     return err;
 }
 
-const mt_id_t *mt_matcher_find_rule(mt_matcher_t *m, const char *domain)
+const mt_id_t *mt_matcher_find_query(mt_matcher_t *m, mt_match_query_t *query)
 {
-    const mt_id_t *id = exact_set_find(&m->exact, domain);
-    if (id) { return id; }
-    if (m->ns.cap_slots || m->ns.has_empty_rule) {
-        id = ns_trie_find(&m->ns, domain);
+    const char *domain = query->domain;
+    if (m->exact.cap) {
+        if (!query->hash) { query->hash = mt_domain_hash(domain); }
+        size_t i = exact_slot(&m->exact, domain, query->hash);
+        if (m->exact.slots[i]) { return &m->exact.slots[i]->id; }
+    }
+    bool suffixes = m->ns.cap_slots || m->ns.has_empty_rule;
+    if (!suffixes && !m->n_scan) { return NULL; }
+    if (!query->length) { query->length = strlen(domain); }
+    if (suffixes) {
+        const mt_id_t *id = ns_trie_find(&m->ns, domain, query->length);
         if (id) { return id; }
     }
-    return m->n_scan ? scan_rules(m->scan, m->n_scan, &m->regex, domain) : NULL;
+    return m->n_scan ? scan_rules(m->scan, m->n_scan, &m->regex, domain, query->length) : NULL;
+}
+
+const mt_id_t *mt_matcher_find_rule(mt_matcher_t *m, const char *domain)
+{
+    mt_match_query_t query = {.domain = domain};
+    return mt_matcher_find_query(m, &query);
 }
 
 bool mt_matcher_match(mt_matcher_t *m, const char *domain)

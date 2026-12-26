@@ -5,6 +5,7 @@
 #define MAGITRICKLE_ID_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "magitrickle/err.h"
@@ -24,7 +25,20 @@ void mt_id_format(mt_id_t id, char *buf);
 bool mt_id_is_zero(mt_id_t id);
 bool mt_id_equal(mt_id_t a, mt_id_t b);
 
-/* Cryptographically random ID (getrandom, /dev/urandom fallback). */
+/* Random four-byte ID from the system entropy source. */
 mt_id_t mt_id_random(void);
+
+/* Membership only. Empty slots use zero, with explicit zero IDs tracked
+ * separately for legacy configurations. Initialize with {0}. */
+typedef struct mt_id_set {
+    uint32_t *slots;
+    size_t cap, count;
+    bool has_zero;
+} mt_id_set_t;
+
+mt_err_t mt_id_set_reserve(mt_id_set_t *set, size_t count);
+mt_err_t mt_id_set_add(mt_id_set_t *set, mt_id_t id); /* MT_ERR_EXIST on duplicate */
+bool mt_id_set_has(const mt_id_set_t *set, mt_id_t id);
+void mt_id_set_clear(mt_id_set_t *set);
 
 #endif /* MAGITRICKLE_ID_H */

@@ -58,7 +58,7 @@ def build_binaries(directory):
     directory.mkdir(parents=True, exist_ok=True)
     baseline = directory / "baseline-ruleset.c"
     baseline.write_bytes(subprocess.check_output(["git", "show", BASELINE_COMMIT + ":" + RULESET], cwd=ROOT))
-    inputs = {ROOT / RULESET, ROOT / HARNESS, baseline}
+    inputs = {ROOT / RULESET, (ROOT / RULESET).with_name("subnet.h"), ROOT / HARNESS, baseline}
     inputs.update(ROOT / name for name in COMMON_SOURCES)
     inputs.update((ROOT / "src/backend-c/include").rglob("*.h"))
     hashes = {str(path): sha256(path) for path in sorted(inputs)}

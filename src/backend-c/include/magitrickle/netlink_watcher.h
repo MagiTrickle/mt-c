@@ -15,11 +15,7 @@ typedef void (*mt_nl_link_cb)(const char *iface_name, bool up, void *ud);
 typedef void (*mt_nl_addr_cb)(const char *iface_name, void *ud);
 typedef void (*mt_nl_change_cb)(void *ud);
 
-/* Backward-compatible link/address subscriber. */
-mt_err_t mt_nl_watcher_create(mt_loop_t *loop, mt_nl_link_cb link_cb, void *link_ud,
-                              mt_nl_addr_cb addr_cb, void *addr_ud, mt_nl_watcher_t **out);
-
-/* Extended watcher: route_cb is notified on every IPv4/IPv6 route change.
+/* route_cb is notified on every IPv4/IPv6 route change.
  * resync_cb handles overflow, malformed messages, socket loss and reconnect.
  * All callbacks run on the event-loop thread. */
 mt_err_t mt_nl_watcher_create_with_routes(mt_loop_t *loop, mt_nl_link_cb link_cb,
