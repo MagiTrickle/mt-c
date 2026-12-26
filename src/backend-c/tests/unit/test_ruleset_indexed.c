@@ -64,9 +64,9 @@ static mt_err_t observed_known(const mt_cache_t *cache, mt_cache_names_t *out) {
 /* Address reads no longer allocate. Exercise failures while inserting their
  * results in the first and second blocks instead. */
 static mt_err_t observed_put(mt_lookup_t *map, const void *key, size_t len,
-                             size_t value, bool *inserted) {
+                             size_t *value, bool *inserted) {
     if (++observed.puts == observed.fail_put) { return MT_ERR_NOMEM; }
-    return mt_lookup_put(map, key, len, value, inserted);
+    return mt_lookup_get_or_put(map, key, len, value, inserted);
 }
 static void *observed_realloc(void *ptr, size_t size) {
     if (++observed.grows == observed.fail_grow) { return NULL; }
@@ -79,14 +79,14 @@ static void *observed_realloc(void *ptr, size_t size) {
 #define mt_matcher_match observed_matcher_match
 #define mt_rule_matcher_new observed_single_new
 #define mt_cache_view_addresses observed_addresses
-#define mt_lookup_put observed_put
+#define mt_lookup_get_or_put observed_put
 #define mt_cache_view_domains observed_known
 #define realloc observed_realloc
 #include "../../src/netfilter/ruleset.c"
 #undef realloc
 #undef mt_cache_view_domains
 #undef mt_cache_view_addresses
-#undef mt_lookup_put
+#undef mt_lookup_get_or_put
 #undef mt_rule_matcher_new
 #undef mt_matcher_match
 #undef mt_matcher_add
@@ -116,10 +116,10 @@ static void reference_build_new_lists(mt_ruleset_t *rs, mt_cache_t *cache, int64
                  * splitting into two /1 halves; see decisions.md. */
                 mt_ipv4_subnet_t a = {.addr = {0x00, 0, 0, 0}, .cidr = 1};
                 mt_ipv4_subnet_t b = {.addr = {0x80, 0, 0, 0}, .cidr = 1};
-                *err = new4_upsert(new4, a, false, 0, false);
-                if (*err == MT_OK) { *err = new4_upsert(new4, b, false, 0, false); }
+                *err = new4_upsert(new4, a, false, 0);
+                if (*err == MT_OK) { *err = new4_upsert(new4, b, false, 0); }
             } else {
-                *err = new4_upsert(new4, subnet, false, 0, false);
+                *err = new4_upsert(new4, subnet, false, 0);
             }
             continue;
         }
@@ -133,10 +133,10 @@ static void reference_build_new_lists(mt_ruleset_t *rs, mt_cache_t *cache, int64
                 mt_ipv6_subnet_t b = {0};
                 b.addr[0] = 0x80;
                 b.cidr = 1;
-                *err = new6_upsert(new6, a, false, 0, false);
-                if (*err == MT_OK) { *err = new6_upsert(new6, b, false, 0, false); }
+                *err = new6_upsert(new6, a, false, 0);
+                if (*err == MT_OK) { *err = new6_upsert(new6, b, false, 0); }
             } else {
-                *err = new6_upsert(new6, subnet, false, 0, false);
+                *err = new6_upsert(new6, subnet, false, 0);
             }
             continue;
         }
@@ -161,11 +161,11 @@ static void reference_build_new_lists(mt_ruleset_t *rs, mt_cache_t *cache, int64
                 if (addrs[a].addr_len == 4) {
                     mt_ipv4_subnet_t subnet = {.cidr = 0};
                     memcpy(subnet.addr, addrs[a].addr, 4);
-                    *err = new4_upsert(new4, subnet, true, ttl, true);
+                    *err = new4_upsert(new4, subnet, true, ttl);
                 } else if (addrs[a].addr_len == 16) {
                     mt_ipv6_subnet_t subnet = {.cidr = 0};
                     memcpy(subnet.addr, addrs[a].addr, 16);
-                    *err = new6_upsert(new6, subnet, true, ttl, true);
+                    *err = new6_upsert(new6, subnet, true, ttl);
                 }
                 if (*err != MT_OK) { break; }
             }
@@ -314,25 +314,49 @@ static mt_cache_t *mixed_cache(void) {
     mt_cache_add_alias(cache, "cycle-b", "cycle-a", 100, 1000);
     return cache;
 }
+TEST subnet_masks_cover_each_ipv4_and_ipv6_prefix(void) {
+    mt_ipv4_subnet_t a;
+    mt_ipv6_subnet_t b;
+    ASSERT(parse_ipv4_rule("255.255.255.255", &a)); ASSERT_EQ(32, a.cidr);
+    ASSERT(parse_ipv6_rule("::1", &b)); ASSERT_EQ(128, b.cidr);
+    ASSERT(!parse_ipv4_rule("192.0.2.1/33", &a));
+    ASSERT(!parse_ipv6_rule("::1/129", &b));
+    ASSERT(!parse_ipv4_rule("192.0.2.1/", &a));
+    ASSERT(!parse_ipv6_rule("::1/64/64", &b));
+    for (unsigned bits = 0; bits <= 128; bits++) {
+        char text[64];
+        snprintf(text, sizeof(text), "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/%u", bits);
+        ASSERT(parse_ipv6_rule(text, &b)); ASSERT_EQ(bits, b.cidr);
+        for (unsigned i = 0; i < 128; i++) {
+            ASSERT_EQ(i < bits, (b.addr[i / 8] & (0x80u >> (i % 8))) != 0);
+        }
+        if (bits <= 32) {
+            snprintf(text, sizeof(text), "255.255.255.255/%u", bits);
+            ASSERT(parse_ipv4_rule(text, &a)); ASSERT_EQ(bits, a.cidr);
+            ASSERT_MEM_EQ(b.addr, a.addr, sizeof(a.addr));
+        }
+    }
+    PASS();
+}
 TEST fifty_thousand_subnet_entries_are_indexed_and_ordered(void) {
     new4_list_t a = {0}; new6_list_t b = {0};
     for (uint32_t i = 0; i < 50000; i++) {
         mt_ipv4_subnet_t key = {.addr = {10, (uint8_t)(i >> 8), (uint8_t)i, 0}, .cidr = 24};
-        ASSERT_EQ(MT_OK, new4_upsert(&a, key, true, 60, false));
-        ASSERT_EQ(MT_OK, new4_upsert(&a, key, true, 30, true));
-        ASSERT_EQ(MT_OK, new4_upsert(&a, key, true, 90, true));
+        ASSERT_EQ(MT_OK, new4_upsert(&a, key, true, 60));
+        ASSERT_EQ(MT_OK, new4_upsert(&a, key, true, 30));
+        ASSERT_EQ(MT_OK, new4_upsert(&a, key, true, 90));
     }
     ASSERT_EQ(50000u, a.n); ASSERT_EQ(50000u, a.index.len);
     for (size_t i = 0; i < a.n; i++) {
         ASSERT_EQ((uint8_t)(i >> 8), a.items[i].subnet.addr[1]);
         ASSERT_EQ(90u, a.items[i].timeout);
     }
-    ASSERT_EQ(MT_OK, new4_upsert(&a, a.items[0].subnet, false, 0, false));
-    ASSERT_EQ(MT_OK, new4_upsert(&a, a.items[0].subnet, true, 999, true));
+    ASSERT_EQ(MT_OK, new4_upsert(&a, a.items[0].subnet, false, 0));
+    ASSERT_EQ(MT_OK, new4_upsert(&a, a.items[0].subnet, true, 999));
     ASSERT(!a.items[0].has_timeout);
     mt_ipv6_subnet_t six; ASSERT(parse_ipv6_rule("2001:db8::ffff/64", &six));
-    ASSERT_EQ(MT_OK, new6_upsert(&b, six, true, 60, false));
-    ASSERT_EQ(MT_OK, new6_upsert(&b, six, true, 120, true)); ASSERT_EQ(1u, b.n);
+    ASSERT_EQ(MT_OK, new6_upsert(&b, six, true, 60));
+    ASSERT_EQ(MT_OK, new6_upsert(&b, six, true, 120)); ASSERT_EQ(1u, b.n);
     ASSERT_EQ(120u, b.items[0].timeout); ASSERT_EQ(0u, b.items[0].subnet.addr[15]);
     lists_clear(&a, &b); PASS();
 }
@@ -769,6 +793,7 @@ GREATEST_MAIN_DEFS();
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     mt_log_set_level(MT_LOG_DISABLED);
+    RUN_TEST(subnet_masks_cover_each_ipv4_and_ipv6_prefix);
     RUN_TEST(fifty_thousand_subnet_entries_are_indexed_and_ordered);
     RUN_TEST(mixed_rules_keep_alias_expiry_max_ttl_and_static_entries);
     RUN_TEST(namespace_edge_cases_keep_single_rule_semantics);

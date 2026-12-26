@@ -320,13 +320,6 @@ mt_err_t mt_nl_watcher_create_with_routes(mt_loop_t *loop, mt_nl_link_cb link_cb
     return MT_OK;
 }
 
-mt_err_t mt_nl_watcher_create(mt_loop_t *loop, mt_nl_link_cb link_cb, void *link_ud,
-                              mt_nl_addr_cb addr_cb, void *addr_ud, mt_nl_watcher_t **out)
-{
-    return mt_nl_watcher_create_with_routes(loop, link_cb, link_ud, addr_cb, addr_ud,
-                                           NULL, NULL, NULL, NULL, out);
-}
-
 void mt_nl_watcher_destroy(mt_nl_watcher_t *w)
 {
     if (!w) { return; }

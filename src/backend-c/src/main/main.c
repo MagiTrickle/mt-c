@@ -633,11 +633,9 @@ static void log_routing_response(struct daemon *d, const mt_dns_msg_t *msg, int6
             if ((len != 0 && rr->rdata_len != len) ||
                 (len == 0 && rr->rtype != MT_DNS_TYPE_CNAME)) { continue; }
             char domain[1100];
-            if (mt_dns_name_to_string(rr->name, rr->name_len, domain, sizeof(domain)) != MT_OK) {
+            if (mt_dns_name_to_domain(rr->name, rr->name_len, domain, sizeof(domain), NULL) != MT_OK) {
                 continue;
             }
-            size_t n = strlen(domain);
-            if (n != 0 && domain[n - 1] == '.') { domain[n - 1] = '\0'; }
             if (len != 0) {
                 log_routing_address(&ctx, rr->rdata, len, domain,
                                     len == 4 ? "A" : "AAAA");
@@ -766,28 +764,25 @@ static void refresh_policy_addresses(struct daemon *d)
 }
 #endif
 
-static void on_link_up(const char *iface_name, bool up, void *ud)
+static void on_topology_change(struct daemon *d)
 {
-    struct daemon *d = ud;
-    /* The watcher logs notification attributes at TRACE. up is not a
-     * transition; do not misreport repeat notifications as changes. */
-    (void)iface_name;
-    (void)up;
 #ifdef MT_ENTWARE_KN
     refresh_policy_addresses(d);
 #endif
     schedule_route_reconcile(d);
 }
 
+static void on_link_change(const char *iface_name, bool up, void *ud)
+{
+    (void)iface_name;
+    (void)up;
+    on_topology_change(ud);
+}
+
 static void on_addr_change(const char *iface_name, void *ud)
 {
-    struct daemon *d = ud;
-    /* Detail is logged by the watcher before the unchanged reconciliation. */
     (void)iface_name;
-#ifdef MT_ENTWARE_KN
-    refresh_policy_addresses(d);
-#endif
-    schedule_route_reconcile(d);
+    on_topology_change(ud);
 }
 
 static void on_route_change(void *ud)
@@ -801,9 +796,8 @@ static void on_netlink_resync(void *ud)
     MT_WARN("netlink notification lost or watcher reconnected; resynchronizing routes");
 #ifdef MT_ENTWARE_KN
     mt_kn_ifstate_service_resync(d->interface_service);
-    refresh_policy_addresses(d);
 #endif
-    schedule_route_reconcile(d);
+    on_topology_change(d);
 }
 
 /* Collects the local addresses of the configured `link` interfaces for the
@@ -1079,7 +1073,7 @@ static mt_err_t daemon_start(struct daemon *d, mt_config_t *cfg, const char *con
         return err != MT_OK ? err : MT_ERR_SYS;
     }
 
-    if (mt_nl_watcher_create_with_routes(d->loop, on_link_up, d,
+    if (mt_nl_watcher_create_with_routes(d->loop, on_link_change, d,
                                           on_addr_change, d, on_route_change, d,
                                           on_netlink_resync, d, &d->watcher) != MT_OK) {
         MT_ERROR("failed to subscribe to link/address/route updates");

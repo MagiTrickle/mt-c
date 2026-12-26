@@ -14,8 +14,9 @@
  *
  * mt_matcher_t is the per-group index (decisions D-12 consumer arrives in
  * Phase 4): exact domains in a hash table, namespaces in a reversed-label
- * trie, other matchers scanned linearly (only regex is compiled). Group-level
- * matching is an OR over enabled rules, so index order is free.
+ * trie, other matchers scanned linearly (only regex is compiled). The DNS
+ * journal returns the first ID in this order, including the first matching
+ * suffix encountered from the root of the trie.
  */
 #ifndef MAGITRICKLE_MATCH_H
 #define MAGITRICKLE_MATCH_H
@@ -55,6 +56,14 @@ mt_err_t mt_matcher_add(mt_matcher_t *m, const char *type, const char *rule);
  * The returned ID is borrowed until the next insertion or destruction. */
 mt_err_t mt_matcher_add_rule(mt_matcher_t *m, const char *type, const char *rule, mt_id_t id);
 const mt_id_t *mt_matcher_find_rule(mt_matcher_t *m, const char *domain);
+
+/* Share derived values across groups for one unmodified name. Zero means
+ * compute lazily. A caller may supply mt_domain_hash(domain) from the cache. */
+typedef struct mt_match_query {
+    const char *domain;
+    size_t hash, length;
+} mt_match_query_t;
+const mt_id_t *mt_matcher_find_query(mt_matcher_t *m, mt_match_query_t *query);
 
 /* True when any indexed rule matches the domain. */
 bool mt_matcher_match(mt_matcher_t *m, const char *domain);

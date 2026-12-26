@@ -591,10 +591,10 @@ TEST applied_interface_diagnostics_are_family_specific_and_do_no_kernel_work(voi
     ASSERT_STR_EQ("blackhole", mt_ipset_to_link_active_interface(direct, AF_INET));
     ASSERT_EQ(before, route_reads);
     route_read_error = MT_ERR_IO;
-    ASSERT_EQ(MT_ERR_IO, mt_ipset_to_link_on_link_up(direct));
+    ASSERT_EQ(MT_ERR_IO, mt_ipset_to_link_reconcile_routes(direct));
     ASSERT(mt_ipset_to_link_active_interface(direct, AF_INET) == NULL);
     route_read_error = MT_OK;
-    ASSERT_EQ(MT_OK, mt_ipset_to_link_on_link_up(direct));
+    ASSERT_EQ(MT_OK, mt_ipset_to_link_reconcile_routes(direct));
     ASSERT_STR_EQ("blackhole", mt_ipset_to_link_active_interface(direct, AF_INET));
     PASS();
 }

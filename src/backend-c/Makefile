@@ -310,7 +310,7 @@ $(BUILDDIR)/tests/test_port_remap: tests/unit/test_port_remap.c $(LIB_OBJS) $(TE
 $(BUILDDIR)/tests/test_dns_pipeline: tests/unit/test_dns_pipeline.c $(MAIN_SRC) $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) \
-	    -Wl,--wrap=mt_matcher_match \
+	    -Wl,--wrap=mt_matcher_match -Wl,--wrap=mt_matcher_find_query \
 	    -Wl,--wrap=mt_app_find_group_by_id -Wl,--wrap=mt_app_find_subscription_ruleset_by_id \
 	    -Wl,--wrap=mt_ruleset_add_ipv4 -Wl,--wrap=mt_ruleset_add_ipv6 \
 	    -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
@@ -578,6 +578,11 @@ $(BUILDDIR)/bench-large-rules: ../../tools/bench/large-rules.c $(LIB_OBJS)
 .PHONY: bench_subscription_overrides
 bench_subscription_overrides: $(BUILDDIR)/bench-subscription-overrides
 $(BUILDDIR)/bench-subscription-overrides: ../../tools/bench/subscription-overrides.c $(LIB_OBJS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIB_OBJS) $(LDLIBS) $(DEP_LIBS)
+
+.PHONY: bench_config_io
+bench_config_io: $(BUILDDIR)/bench-config-io
+$(BUILDDIR)/bench-config-io: ../../tools/bench/config-io.c $(LIB_OBJS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIB_OBJS) $(LDLIBS) $(DEP_LIBS)
 
 # ---- analysis ---------------------------------------------------------

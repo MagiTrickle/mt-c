@@ -219,8 +219,11 @@ static int cmp_str(const void *a, const void *b)
 static void dump_section(const char *tag, const mt_dns_rr_t *rrs, size_t n,
                          bool sorted)
 {
-    char **lines = calloc(n > 0 ? n : 1, sizeof(char *));
-    size_t count = 0;
+    char **lines = NULL;
+    if (sorted && n > 1) {
+        lines = calloc(n, sizeof(*lines));
+        if (!lines) { perror("calloc"); exit(EXIT_FAILURE); }
+    }
     for (size_t i = 0; i < n; i++) {
         char name[1024], rdata[2200], tbuf[16];
         name_lower(rrs[i].name, rrs[i].name_len, name, sizeof(name));
@@ -229,13 +232,14 @@ static void dump_section(const char *tag, const mt_dns_rr_t *rrs, size_t n,
         char line[3600];
         snprintf(line, sizeof(line), "%s %s %u %s %s", tag, name,
                  rrs[i].ttl, tn, rdata);
-        lines[count++] = strdup(line);
+        if (!lines) { puts(line); continue; }
+        lines[i] = strdup(line);
+        if (!lines[i]) { perror("strdup"); exit(EXIT_FAILURE); }
     }
-    if (sorted) {
-        qsort(lines, count, sizeof(char *), cmp_str);
-    }
-    for (size_t i = 0; i < count; i++) {
-        printf("%s\n", lines[i]);
+    if (!lines) { return; }
+    qsort(lines, n, sizeof(*lines), cmp_str);
+    for (size_t i = 0; i < n; i++) {
+        puts(lines[i]);
         free(lines[i]);
     }
     free(lines);

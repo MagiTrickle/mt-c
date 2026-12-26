@@ -25,8 +25,7 @@
  * modified — mirroring Go's LoadConfig, callers treat it as poisoned. */
 mt_err_t mt_config_load_buffer(mt_config_t *cfg, const char *buf, size_t len);
 
-/* Convenience: read whole file. Missing file == MT_ERR_NOENT (Go treats
- * it as "keep defaults" — that decision is the caller's). */
+/* Missing file == MT_ERR_NOENT. The caller decides whether to keep defaults. */
 mt_err_t mt_config_load_file(mt_config_t *cfg, const char *path);
 
 /* Serialize the full tree exactly like Go SaveConfig (configVersion is

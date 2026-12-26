@@ -76,6 +76,7 @@ static void *moving_realloc(void *ptr, size_t size)
 #define mt_matcher_match compact_matcher_match
 #define mt_matcher_add_rule compact_matcher_add_rule
 #define mt_matcher_find_rule compact_matcher_find_rule
+#define mt_matcher_find_query compact_matcher_find_query
 #define malloc moving_malloc
 #define calloc moving_calloc
 #define realloc moving_realloc
@@ -95,6 +96,7 @@ static void *moving_realloc(void *ptr, size_t size)
 #undef mt_matcher_match
 #undef mt_matcher_add_rule
 #undef mt_matcher_find_rule
+#undef mt_matcher_find_query
 
 #define trie_node legacy_trie_node
 #define trie_node_t legacy_trie_node_t
@@ -123,11 +125,16 @@ static void clear_pair(ns_trie_t *current, legacy_ns_trie_t *old)
     CHECK(live_blocks == 0 && live_bytes == 0);
 }
 
+static bool contains_namespace(const ns_trie_t *t, const char *name)
+{
+    return ns_trie_find(t, name, strlen(name)) != NULL;
+}
+
 static void same_match(const ns_trie_t *current, const legacy_ns_trie_t *old,
                          const char *name)
 {
     bool want = legacy_ns_match(old, name);
-    bool got = ns_trie_find(current, name);
+    bool got = contains_namespace(current, name);
     if (got != want) { fprintf(stderr, "namespace mismatch for '%s'\n", name); }
     CHECK(got == want);
 }
@@ -216,13 +223,13 @@ static void every_large_rule_survives_growth(void)
     size_t calls = allocation_calls;
     for (size_t i = 0; i < 20000; i++) {
         snprintf(pattern, sizeof(pattern), "host%zu.site%zu.tld%zu", i, i / 8, i % 31);
-        CHECK(ns_trie_find(&current, pattern));
+        CHECK(contains_namespace(&current, pattern));
         same_match(&current, &old, pattern);
         snprintf(query, sizeof(query), "child.%s", pattern);
-        CHECK(ns_trie_find(&current, query));
+        CHECK(contains_namespace(&current, query));
         same_match(&current, &old, query);
         snprintf(query, sizeof(query), "host%zu.site%zu.tld%zu", i, i / 8, (i + 1) % 31);
-        CHECK(!ns_trie_find(&current, query));
+        CHECK(!contains_namespace(&current, query));
         same_match(&current, &old, query);
     }
     CHECK(allocation_calls == calls); /* no query-path allocation */
@@ -241,14 +248,14 @@ static void hash_collisions_are_not_matches(void)
     }
     CHECK(current.child_count == 9); /* exercise hashing, not the small fanout path */
     CHECK(ns_trie_insert(&current, one, (mt_id_t){0}) == MT_OK);
-    CHECK(ns_trie_find(&current, one));
-    CHECK(!ns_trie_find(&current, two));
+    CHECK(contains_namespace(&current, one));
+    CHECK(!contains_namespace(&current, two));
     CHECK(ns_trie_insert(&current, two, (mt_id_t){0}) == MT_OK);
-    CHECK(ns_trie_find(&current, one) && ns_trie_find(&current, two));
+    CHECK(contains_namespace(&current, one) && contains_namespace(&current, two));
     CHECK(ns_trie_insert(&current, "shared.first", (mt_id_t){0}) == MT_OK);
     CHECK(ns_trie_insert(&current, "other.second", (mt_id_t){0}) == MT_OK);
-    CHECK(!ns_trie_find(&current, "shared.second"));
-    CHECK(!ns_trie_find(&current, "other.first"));
+    CHECK(!contains_namespace(&current, "shared.second"));
+    CHECK(!contains_namespace(&current, "other.first"));
     ns_trie_clear(&current);
     CHECK(live_blocks == 0);
 }
@@ -261,16 +268,16 @@ static void long_labels_and_deep_names(void)
     memset(long_name, 'x', 70000); long_name[70000] = '\0';
     CHECK(ns_trie_insert(&current, long_name, (mt_id_t){0}) == MT_OK);
     CHECK(legacy_ns_insert(&old, long_name) == MT_OK);
-    CHECK(ns_trie_find(&current, long_name));
+    CHECK(contains_namespace(&current, long_name));
     same_match(&current, &old, long_name);
     long_name[69999] = 'y';
-    CHECK(!ns_trie_find(&current, long_name));
+    CHECK(!contains_namespace(&current, long_name));
     same_match(&current, &old, long_name);
     clear_pair(&current, &old);
     /* Destruction is iterative in the compact representation. */
     for (size_t i = 0; i < 70000; i++) { long_name[i] = i % 2 ? '.' : 'a'; }
     CHECK(ns_trie_insert(&current, long_name, (mt_id_t){0}) == MT_OK);
-    CHECK(ns_trie_find(&current, long_name));
+    CHECK(contains_namespace(&current, long_name));
     ns_trie_clear(&current);
     free(long_name);
     CHECK(live_blocks == 0 && live_bytes == 0);
@@ -362,6 +369,43 @@ static void mixed_rules_keep_their_semantics(void)
     CHECK(live_blocks == 0 && live_bytes == 0);
 }
 
+static void exact_growth_and_retry(void)
+{
+    size_t calls = 0;
+    for (size_t failure = 0; failure == 0 || failure <= calls; failure++) {
+        mt_matcher_t *m = compact_matcher_new();
+        CHECK(m != NULL);
+        allocation_calls = 0;
+        fail_at = failure;
+        for (unsigned i = 0; i < 513; i++) {
+            char name[64];
+            snprintf(name, sizeof(name), "host%u.example", i);
+            mt_id_t id = {{(uint8_t)i, (uint8_t)(i >> 8)}};
+            mt_err_t err = compact_matcher_add_rule(m, MT_RULE_DOMAIN, name, id);
+            if (err != MT_OK) {
+                CHECK(err == MT_ERR_NOMEM && fail_at != 0);
+                CHECK(!compact_matcher_match(m, name));
+                fail_at = 0;
+                CHECK(compact_matcher_add_rule(m, MT_RULE_DOMAIN, name, id) == MT_OK);
+            }
+            /* A duplicate, even at a growth threshold, needs no allocation. */
+            size_t before = allocation_calls;
+            CHECK(compact_matcher_add(m, MT_RULE_DOMAIN, name) == MT_OK);
+            CHECK(before == allocation_calls);
+        }
+        if (!failure) { calls = allocation_calls; }
+        CHECK(fail_at == 0);
+        for (unsigned i = 0; i < 513; i++) {
+            char name[64];
+            snprintf(name, sizeof(name), "host%u.example", i);
+            const mt_id_t *id = compact_matcher_find_rule(m, name);
+            CHECK(id && id->b[0] == (uint8_t)i && id->b[1] == i >> 8);
+        }
+        compact_matcher_free(m);
+        CHECK(live_blocks == 0 && live_bytes == 0);
+    }
+}
+
 static void scan_growth_and_retry(void)
 {
     /* Move every vector growth and fail each vector or wildcard allocation
@@ -427,8 +471,9 @@ int main(void)
     failure_sweep();
     checked_arithmetic();
     mixed_rules_keep_their_semantics();
+    exact_growth_and_retry();
     scan_growth_and_retry();
     compact_storage_bound();
-    printf("PASS: 10 compact matcher test groups, %zu checks\n", checks);
+    printf("PASS: 11 compact matcher test groups, %zu checks\n", checks);
     return 0;
 }

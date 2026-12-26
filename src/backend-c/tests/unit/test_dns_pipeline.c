@@ -23,6 +23,14 @@ typedef struct capture {
 } capture_t;
 static capture_t actual, reference;
 static size_t match_calls;
+const mt_id_t *__real_mt_matcher_find_query(mt_matcher_t *m, mt_match_query_t *query);
+const mt_id_t *__wrap_mt_matcher_find_query(mt_matcher_t *m, mt_match_query_t *query);
+const mt_id_t *__wrap_mt_matcher_find_query(mt_matcher_t *m, mt_match_query_t *query)
+{
+    match_calls++;
+    return __real_mt_matcher_find_query(m, query);
+}
+
 bool __real_mt_matcher_match(mt_matcher_t *m, const char *domain);
 bool __wrap_mt_matcher_match(mt_matcher_t *m, const char *domain);
 bool __wrap_mt_matcher_match(mt_matcher_t *m, const char *domain)

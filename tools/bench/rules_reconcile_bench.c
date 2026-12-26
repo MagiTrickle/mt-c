@@ -20,6 +20,15 @@
 #include <sys/resource.h>
 #include <time.h>
 
+#ifdef MT_BENCH_LEGACY_RULESET
+/* Unused hooks referenced only by the archived ruleset.c. */
+#include "magitrickle/ruleset.h"
+mt_err_t mt_ruleset_on_link_up(mt_ruleset_t *rs);
+mt_err_t mt_ruleset_on_addr_change(mt_ruleset_t *rs);
+mt_err_t mt_ipset_to_link_on_link_up(mt_ipset_to_link_t *link);
+mt_err_t mt_ipset_to_link_on_addr_change(mt_ipset_to_link_t *link);
+#endif
+
 #ifndef MT_BENCH_RULESET_SOURCE
 #define MT_BENCH_RULESET_SOURCE "../../src/backend-c/src/netfilter/ruleset.c"
 #endif

@@ -54,7 +54,14 @@ TEST direct_json_has_the_same_schema_and_scalar_types_as_canonical_yaml(void) {
         "rules: [{id: abcdef01, rule: example.net, type: domain, enable: false}]}]\n",
         "configVersion: 0.8\napp: {dnsProxy: {timeout: 1m30s, maxConcurrent: 65535}, "
         "netfilter: {ipset: {additionalTTL: 2h}}}\n"
-        "groups: [{id: abcdef12, name: \"line 1\\nline 2\", enable: false, rules: []}]\n"
+        "groups: [{id: abcdef12, name: \"line 1\\nline 2\", enable: false, rules: []}]\n",
+        "configVersion: 0.8\nhosts:\n"
+        "  groups: [{id: '10000001', name: 'true', color: '#ffffff', enable: true, "
+        "rules: [{id: '10000002', rule: example.test, address: '2001:db8::1', enable: true}]}]\n"
+        "  subscriptions: [{id: '20000001', name: '01', url: 'https://example.test/list', "
+        "fetch_interface: lo, interval: 86400, last_update: 100, enable: true, "
+        "rules: [{id: '20000002', rule: a.test, address: 192.0.2.5, enable: false}], "
+        "overrides: [{rule: a.test, address: 192.0.2.5, enable: false}]}]\n"
     };
     for (size_t i = 0; i < sizeof(fixtures)/sizeof(fixtures[0]); i++) {
         mt_config_t cfg = {0}; ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
@@ -80,9 +87,29 @@ TEST direct_json_has_the_same_schema_and_scalar_types_as_canonical_yaml(void) {
     }
     PASS();
 }
+TEST json_integer_boundary_and_owned_values(void) {
+    mt_config_t cfg;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    cfg.app.dns_proxy.max_idle_conns = UINT64_C(999999999999999);
+    cfg.app.dns_proxy.max_concurrent = UINT64_C(1000000000000000);
+    cJSON *json = NULL;
+    ASSERT_EQ(MT_OK, mt_config_save_json(&cfg, "0.8.6", &json));
+    mt_config_clear(&cfg);
+    cJSON *app = cJSON_GetObjectItemCaseSensitive(json, "app");
+    cJSON *dns = cJSON_GetObjectItemCaseSensitive(app, "dnsProxy");
+    cJSON *idle = cJSON_GetObjectItemCaseSensitive(dns, "maxIdleConns");
+    cJSON *max = cJSON_GetObjectItemCaseSensitive(dns, "maxConcurrent");
+    ASSERT(cJSON_IsNumber(idle));
+    ASSERT_EQ(UINT64_C(999999999999999), (uint64_t)idle->valuedouble);
+    ASSERT(cJSON_IsString(max));
+    ASSERT_STR_EQ("1000000000000000", max->valuestring);
+    cJSON_Delete(json);
+    PASS();
+}
 GREATEST_MAIN_DEFS();
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
+    RUN_TEST(json_integer_boundary_and_owned_values);
     RUN_TEST(direct_json_has_the_same_schema_and_scalar_types_as_canonical_yaml);
     GREATEST_MAIN_END();
 }

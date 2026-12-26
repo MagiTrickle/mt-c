@@ -589,6 +589,25 @@ static greatest_test_res expect_addresses(mt_hosts_snapshot_t *snapshot,
     mt_dns_msg_free(reply); PASS();
 }
 
+TEST higher_priority_replaces_a_grown_list_with_one_ipv6_address(void)
+{
+    mt_hosts_record_t a = {.rule = "example.test", .address = "192.0.2.1", .enable = true};
+    mt_hosts_record_t b = {.rule = "example.test", .address = "2001:db8::2", .enable = true};
+    mt_hosts_record_t c = {.rule = "example.test", .address = "192.0.2.3", .enable = true};
+    mt_hosts_record_t winner = {.rule = "EXAMPLE.TEST.", .address = " ::ffff:192.0.2.1 ", .enable = true};
+    mt_hosts_record_t *first[] = {&a, &b, &c}, *second[] = {&winner};
+    mt_hosts_subscription_t s1 = {.enable = true, .priority = 100, .rules = first, .n_rules = 3};
+    mt_hosts_subscription_t s2 = {.enable = true, .priority = 200, .rules = second, .n_rules = 1};
+    mt_hosts_subscription_t *subs[] = {&s1, &s2};
+    mt_hosts_config_t config = {.subscriptions = subs, .n_subscriptions = 2};
+    mt_hosts_snapshot_t *snapshot = NULL;
+    ASSERT_EQ(MT_OK, mt_hosts_snapshot_build(&config, &snapshot));
+    const char *v6[] = {"::ffff:c000:201"};
+    CHECK_CALL(expect_addresses(snapshot, "example.test", MT_DNS_TYPE_AAAA, v6, 1));
+    CHECK_CALL(expect_addresses(snapshot, "example.test", MT_DNS_TYPE_A, NULL, 0));
+    mt_hosts_snapshot_free(snapshot); PASS();
+}
+
 TEST namespace_covers_apex_arbitrary_depth_and_only_label_boundaries(void)
 {
     mt_hosts_rule_t rows[] = {
@@ -823,6 +842,7 @@ int main(int argc, char **argv)
     RUN_TEST(pattern_snapshot_owns_compiled_data_and_rejects_bad_runtime_patterns);
     RUN_TEST(discord_rows_return_all_four_addresses_and_disable_independently);
     RUN_TEST(namespace_covers_apex_arbitrary_depth_and_only_label_boundaries);
+    RUN_TEST(higher_priority_replaces_a_grown_list_with_one_ipv6_address);
     RUN_TEST(specific_namespace_and_domain_replace_broad_answers_in_any_row_order);
     RUN_TEST(equal_priority_specificity_precedes_group_order_but_explicit_priority_wins);
     RUN_TEST(identical_patterns_use_one_group_and_all_its_addresses);

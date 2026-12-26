@@ -123,6 +123,20 @@ definitions:
         items:
           $ref: '#/definitions/types.RuleReq'
         type: array
+      ruleChanges:
+        description: Changed rows only. Requires the existing ID and previous field values. Mutually exclusive with rules.
+        type: array
+        items:
+          allOf:
+          - $ref: '#/definitions/types.RuleReq'
+          - type: object
+            required: [id, name, type, rule, enable, previous]
+            properties:
+              previous:
+                $ref: '#/definitions/types.RuleReq'
+      rulesRevision:
+        type: string
+        description: Opaque revision from the last groups response. Only used with ruleChanges and the compact-rules preference.
     type: object
   types.GroupRes:
     properties:
@@ -151,6 +165,12 @@ definitions:
         items:
           $ref: '#/definitions/types.RuleRes'
         type: array
+      rulesRevision:
+        type: string
+        description: Runtime revision of this group's returned or acknowledged rules.
+      rulesBase:
+        type: string
+        description: Present instead of rules when the submitted revision matched. Keep the submitted edits and use rulesRevision for the next save.
     type: object
   types.GroupsReq:
     properties:
@@ -717,6 +737,11 @@ paths:
         in: query
         name: with_rules
         type: boolean
+      - description: При with_rules=true добавляет версию правил каждой группы.
+        in: header
+        name: Prefer
+        type: string
+        enum: [compact-rules]
       produces:
       - application/json
       responses:
@@ -773,6 +798,11 @@ paths:
       - application/json
       description: Обновляет список групп
       parameters:
+      - description: Для ruleChanges с совпадающей rulesRevision возвращает rulesBase вместо массива правил. При ошибке записи на диск возвращает полные группы.
+        in: header
+        name: Prefer
+        type: string
+        enum: [compact-rules]
       - description: Сохранить изменения в конфигурационный файл
         in: query
         name: save
@@ -795,7 +825,7 @@ paths:
           schema:
             $ref: '#/definitions/types.ErrorRes'
         "409":
-          description: Conflict - повторяющиеся идентификаторы групп или совпадение с подпиской
+          description: Conflict - устаревшая правка, повторяющиеся идентификаторы групп или совпадение с подпиской
           schema:
             $ref: '#/definitions/types.ErrorRes'
         "500":

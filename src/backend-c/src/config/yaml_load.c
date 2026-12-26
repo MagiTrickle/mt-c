@@ -1,8 +1,8 @@
 #include "magitrickle/profiles.h"
-#include "magitrickle/lookup.h"
 #include "magitrickle/hosts_json.h"
-/* Config loader: libyaml document API + yaml.v2 typing semantics +
+/* Config loader: libyaml events + yaml.v2 typing semantics +
  * Go LoadConfig overlay behaviour (config.go). */
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +11,7 @@
 #include "magitrickle/log.h"
 #include "magitrickle/yamlio.h"
 #include "yaml_scalar.h"
+#include "rows.h"
 
 typedef yaml_node_t node_t;
 
@@ -39,7 +40,7 @@ static bool scalar_is_plain(const node_t *n)
 static bool node_is_null(const node_t *n)
 {
     return n->type == YAML_SCALAR_NODE && scalar_is_plain(n) &&
-           mt_yaml_resolve_plain(scalar_text(n)).kind == MT_SCALAR_NULL;
+           mt_yaml_plain_is_null(scalar_text(n));
 }
 
 /* map lookup by key (scalar keys only) */
@@ -650,6 +651,16 @@ static mt_err_t load_rule(yaml_document_t *doc, node_t *n, mt_rule_t *r)
     return MT_OK;
 }
 
+static mt_err_t add_rule(yaml_document_t *doc, node_t *item, mt_group_t *g)
+{
+    mt_rule_t *rule = mt_rule_new();
+    if (!rule) { return MT_ERR_NOMEM; }
+    mt_err_t err = load_rule(doc, item, rule);
+    if (err == MT_OK) { err = mt_group_add_rule(g, rule); }
+    if (err != MT_OK) { mt_rule_free(rule); }
+    return err;
+}
+
 static mt_err_t load_group(yaml_document_t *doc, node_t *n, mt_group_t *g)
 {
     mt_err_t err = MT_OK;
@@ -680,22 +691,8 @@ static mt_err_t load_group(yaml_document_t *doc, node_t *n, mt_group_t *g)
         }
         for (yaml_node_item_t *it = rules->data.sequence.items.start;
              it < rules->data.sequence.items.top; it++) {
-            node_t *item = node_of(doc, *it);
-            if (item == NULL) {
-                return MT_ERR_INVAL;
-            }
-            mt_rule_t *rule = mt_rule_new();
-            if (rule == NULL) {
-                return MT_ERR_NOMEM;
-            }
-            err = load_rule(doc, item, rule);
-            if (err == MT_OK) {
-                err = mt_group_add_rule(g, rule);
-            }
-            if (err != MT_OK) {
-                mt_rule_free(rule);
-                return err;
-            }
+            err = add_rule(doc, node_of(doc, *it), g);
+            if (err != MT_OK) { return err; }
         }
     }
     return MT_OK;
@@ -719,6 +716,33 @@ static mt_err_t load_sub_rule(yaml_document_t *doc, node_t *n,
         return err;
     }
     return MT_OK;
+}
+
+static mt_err_t add_sub_rule(yaml_document_t *doc, node_t *item, mt_subscription_t *s)
+{
+    mt_sub_rule_t *rule = mt_sub_rule_new();
+    if (!rule) { return MT_ERR_NOMEM; }
+    mt_err_t err = load_sub_rule(doc, item, rule);
+    if (err == MT_OK) { err = mt_subscription_add_rule(s, rule); }
+    if (err != MT_OK) { mt_sub_rule_free(rule); }
+    return err;
+}
+
+static mt_err_t add_override(yaml_document_t *doc, node_t *item, mt_subscription_t *s)
+{
+    if (!item || item->type != YAML_MAPPING_NODE) { return MT_ERR_INVAL; }
+    node_t *pattern = map_get(doc, item, "rule");
+    node_t *type = map_get(doc, item, "type");
+    if (!pattern || pattern->type != YAML_SCALAR_NODE || node_is_null(pattern) ||
+        (type && type->type != YAML_SCALAR_NODE)) { return MT_ERR_INVAL; }
+    bool flag = false;
+    mt_err_t err = MT_OK;
+    getter_res_t rv = get_bool(map_get(doc, item, "enable"), &flag, &err);
+    if (rv == GET_ERR) { return err; }
+    if (mt_subscription_override_find(s, scalar_text(pattern))) { return MT_ERR_EXIST; }
+    return mt_subscription_override_set(s, scalar_text(pattern),
+                                        type && !node_is_null(type) ? scalar_text(type) : NULL,
+                                        rv == GET_OK ? (int)flag : -1);
 }
 
 static mt_err_t load_subscription(yaml_document_t *doc, node_t *n,
@@ -777,60 +801,22 @@ static mt_err_t load_subscription(yaml_document_t *doc, node_t *n,
         }
         for (yaml_node_item_t *it = rules->data.sequence.items.start;
              it < rules->data.sequence.items.top; it++) {
-            node_t *item = node_of(doc, *it);
-            if (item == NULL) {
-                return MT_ERR_INVAL;
-            }
-            mt_sub_rule_t *rule = mt_sub_rule_new();
-            if (rule == NULL) {
-                return MT_ERR_NOMEM;
-            }
-            err = load_sub_rule(doc, item, rule);
-            if (err == MT_OK) {
-                err = mt_subscription_add_rule(s, rule);
-            }
-            if (err != MT_OK) {
-                mt_sub_rule_free(rule);
-                return err;
-            }
+            err = add_sub_rule(doc, node_of(doc, *it), s);
+            if (err != MT_OK) { return err; }
         }
     }
     node_t *overrides = map_get(doc, n, "overrides");
     if (overrides && !node_is_null(overrides)) {
-        if (overrides->type != YAML_SEQUENCE_NODE) return MT_ERR_INVAL;
+        if (overrides->type != YAML_SEQUENCE_NODE) { return MT_ERR_INVAL; }
         s->overrides_present = true;
         for (yaml_node_item_t *it = overrides->data.sequence.items.start;
              it < overrides->data.sequence.items.top; it++) {
-            node_t *item = node_of(doc, *it);
-            if (!item || item->type != YAML_MAPPING_NODE) return MT_ERR_INVAL;
-            char *pattern = NULL, *type = NULL;
-            int enable = -1;
-            getter_res_t rv = get_string(map_get(doc, item, "rule"), &pattern, &err);
-            if (rv != GET_OK || err != MT_OK) { free(pattern); return MT_ERR_INVAL; }
-            node_t *type_node = map_get(doc, item, "type");
-            if (type_node && !node_is_null(type_node)) {
-                rv = get_string(type_node, &type, &err);
-                if (rv != GET_OK || err != MT_OK) { free(pattern); free(type); return MT_ERR_INVAL; }
-            }
-            node_t *enable_node = map_get(doc, item, "enable");
-            if (enable_node && !node_is_null(enable_node)) {
-                bool flag;
-                rv = get_bool(enable_node, &flag, &err);
-                if (rv != GET_OK || err != MT_OK) { free(pattern); free(type); return MT_ERR_INVAL; }
-                enable = flag ? 1 : 0;
-            }
-            if (mt_subscription_override_find(s, pattern)) err = MT_ERR_EXIST;
-            if (err == MT_OK) err = mt_subscription_override_set(s, pattern, type, enable);
-            free(pattern); free(type);
-            if (err != MT_OK) return err;
+            err = add_override(doc, node_of(doc, *it), s);
+            if (err != MT_OK) { return err; }
         }
-        err = mt_subscription_restore_cached_rules(s);
-        if (err != MT_OK) return err;
-    } else {
-        err = mt_subscription_migrate_overrides(s);
-        if (err != MT_OK) return err;
+        return mt_subscription_restore_cached_rules(s);
     }
-    return MT_OK;
+    return mt_subscription_migrate_overrides(s);
 }
 
 static mt_err_t load_profile(yaml_document_t *doc, node_t *n, mt_profile_t *p)
@@ -858,19 +844,6 @@ static mt_err_t load_profile(yaml_document_t *doc, node_t *n, mt_profile_t *p)
     return err;
 }
 
-static mt_err_t group_ids_check(mt_config_t *cfg, mt_group_t *g) {
-    for (size_t i = 0; i < cfg->n_groups; i++) {
-        if (mt_id_equal(cfg->groups[i]->id, g->id)) { return MT_ERR_EXIST; }
-    }
-    mt_lookup_t ids = {0}; mt_err_t err = MT_OK;
-    for (size_t i = 0; i < g->n_rules; i++) {
-        bool inserted;
-        err = mt_lookup_put(&ids, g->rules[i]->id.b, sizeof(g->rules[i]->id.b), i, &inserted);
-        if (err != MT_OK || !inserted) { if (err == MT_OK) { err = MT_ERR_EXIST; } break; }
-    }
-    mt_lookup_clear(&ids); return err;
-}
-
 /* Convert only the new Hosts section, keeping identity/domain/IP scalars as
  * text like the existing typed YAML getters. Bounded recursion rejects aliases
  * which cycle rather than recursing indefinitely. */
@@ -895,7 +868,8 @@ static cJSON *hosts_yaml_json(yaml_document_t *doc, node_t *node, const char *ke
             if (!scalar_is_plain(node) || v.kind != MT_SCALAR_INT) { return NULL; }
             return cJSON_CreateNumber(v.is_uint ? (double)v.u : (double)v.i);
         }
-        return cJSON_CreateString(text);
+        /* The row/document outlives this temporary JSON view. */
+        return cJSON_CreateStringReference(text);
     }
     cJSON *out = node->type == YAML_MAPPING_NODE ? cJSON_CreateObject() :
                  node->type == YAML_SEQUENCE_NODE ? cJSON_CreateArray() : NULL;
@@ -905,7 +879,7 @@ static cJSON *hosts_yaml_json(yaml_document_t *doc, node_t *node, const char *ke
             node_t *name = node_of(doc, p->key);
             if (!name || name->type != YAML_SCALAR_NODE) { goto fail; }
             cJSON *value = hosts_yaml_json(doc, node_of(doc, p->value), scalar_text(name), depth + 1, budget);
-            if (!value || !cJSON_AddItemToObject(out, scalar_text(name), value)) { cJSON_Delete(value); goto fail; }
+            if (!value || !cJSON_AddItemToObjectCS(out, scalar_text(name), value)) { cJSON_Delete(value); goto fail; }
         }
     } else {
         for (yaml_node_item_t *p = node->data.sequence.items.start; p < node->data.sequence.items.top; p++) {
@@ -918,22 +892,16 @@ fail:
     cJSON_Delete(out); return NULL;
 }
 
-mt_err_t mt_config_load_buffer(mt_config_t *cfg, const char *buf, size_t len)
-{
-    yaml_parser_t parser;
-    yaml_document_t doc;
-    if (!yaml_parser_initialize(&parser)) {
-        return MT_ERR_NOMEM;
-    }
-    yaml_parser_set_input_string(&parser, (const unsigned char *)buf, len);
-    if (!yaml_parser_load(&parser, &doc)) {
-        yaml_parser_delete(&parser);
-        return MT_ERR_PROTO; /* malformed YAML */
-    }
-    yaml_parser_delete(&parser);
+#include "yaml_stream.inc"
 
-    mt_err_t err = MT_OK;
-    mt_hosts_config_t hosts = {0};
+static mt_err_t load_yaml(mt_config_t *cfg, FILE *file, const char *buf, size_t len)
+{
+    yaml_document_t doc = {0};
+    rows_t rows = {0};
+    mt_err_t err = parse_yaml(&doc, &rows, file, buf, len);
+    if (err != MT_OK) { return err; }
+    mt_hosts_config_t *hosts = &rows.data.hosts;
+    mt_id_set_t group_ids = {0};
     bool have_hosts = false;
     node_t *root = doc_root(&doc);
 
@@ -970,16 +938,16 @@ mt_err_t mt_config_load_buffer(mt_config_t *cfg, const char *buf, size_t len)
     node_t *hosts_node = NULL;
     if (!map_get_unique(&doc, root, "hosts", &hosts_node)) { err = MT_ERR_INVAL; goto out; }
     if (hosts_node) {
-        size_t budget = 2000000;
-        cJSON *json = hosts_yaml_json(&doc, hosts_node, NULL, 0, &budget);
-        err = json ? mt_hosts_config_parse_json(json, &hosts, true, NULL, 0) : MT_ERR_INVAL;
+        if (rows.hosts_error) { err = rows.hosts_error; goto out; }
+        cJSON *json = hosts_yaml_json(&doc, hosts_node, NULL, 0, &rows.hosts_budget);
+        err = json ? mt_hosts_read_config(json, hosts, true, &rows.group_ids, &rows.sub_ids) : MT_ERR_INVAL;
         cJSON_Delete(json);
         if (err != MT_OK) { goto out; }
         have_hosts = true;
     }
 
     node_t *app = root != NULL ? map_get(&doc, root, "app") : NULL;
-    if (mt_hosts_config_active(have_hosts ? &hosts : &cfg->hosts)) {
+    if (mt_hosts_config_active(have_hosts ? hosts : &cfg->hosts)) {
         mt_dns_mode_t mode = cfg->app.dns_proxy.mode;
         uint16_t queue = cfg->app.dns_proxy.nfqueue.queue_num;
         node_t *dns = app && app->type == YAML_MAPPING_NODE ? map_get(&doc, app, "dnsProxy") : NULL;
@@ -1019,11 +987,7 @@ mt_err_t mt_config_load_buffer(mt_config_t *cfg, const char *buf, size_t len)
             err = MT_ERR_INVAL;
             goto out;
         }
-        /* replace existing groups */
-        for (size_t i = 0; i < cfg->n_groups; i++) {
-            mt_group_free(cfg->groups[i]);
-        }
-        cfg->n_groups = 0;
+        mt_config_clear_groups(cfg);
         cfg->groups_present = true;
         for (yaml_node_item_t *it = groups->data.sequence.items.start;
              it < groups->data.sequence.items.top; it++) {
@@ -1032,7 +996,10 @@ mt_err_t mt_config_load_buffer(mt_config_t *cfg, const char *buf, size_t len)
                 err = MT_ERR_INVAL;
                 goto out;
             }
-            mt_group_t *g = mt_group_new();
+            size_t pos = (size_t)(it - groups->data.sequence.items.start);
+            if (rows.groups.error && rows.groups.panel == pos) { err = rows.groups.error; goto out; }
+            mt_group_t *g = rows.data.n_groups ? rows.data.groups[pos] : mt_group_new();
+            if (rows.data.n_groups) { rows.data.groups[pos] = NULL; }
             if (g == NULL) {
                 err = MT_ERR_NOMEM;
                 goto out;
@@ -1041,7 +1008,8 @@ mt_err_t mt_config_load_buffer(mt_config_t *cfg, const char *buf, size_t len)
             if (err == MT_OK) {
                 err = mt_group_normalize_color(g);
             }
-            if (err == MT_OK) { err = group_ids_check(cfg, g); }
+            if (err == MT_OK) { err = mt_id_set_add(&group_ids, g->id); }
+            if (err == MT_OK) { err = mt_group_check_rule_ids(g); }
             if (err == MT_OK) {
                 err = mt_config_add_group(cfg, g);
             }
@@ -1055,10 +1023,7 @@ mt_err_t mt_config_load_buffer(mt_config_t *cfg, const char *buf, size_t len)
     node_t *subs = root != NULL ? map_get(&doc, root, "subscriptions") : NULL;
     /* Go: present -> replace, absent -> clear (asymmetry with groups,
      * documented in compatibility-contract §1 / phase-0-report) */
-    for (size_t i = 0; i < cfg->n_subscriptions; i++) {
-        mt_subscription_free(cfg->subscriptions[i]);
-    }
-    cfg->n_subscriptions = 0;
+    mt_config_clear_subscriptions(cfg);
     if (subs != NULL && !node_is_null(subs)) {
         if (subs->type != YAML_SEQUENCE_NODE) {
             err = MT_ERR_INVAL;
@@ -1072,7 +1037,10 @@ mt_err_t mt_config_load_buffer(mt_config_t *cfg, const char *buf, size_t len)
                 err = MT_ERR_INVAL;
                 goto out;
             }
-            mt_subscription_t *s = mt_subscription_new();
+            size_t pos = (size_t)(it - subs->data.sequence.items.start);
+            if (rows.subs.error && rows.subs.panel == pos) { err = rows.subs.error; goto out; }
+            mt_subscription_t *s = rows.data.n_subscriptions ? rows.data.subscriptions[pos] : mt_subscription_new();
+            if (rows.data.n_subscriptions) { rows.data.subscriptions[pos] = NULL; }
             if (s == NULL) {
                 err = MT_ERR_NOMEM;
                 goto out;
@@ -1088,55 +1056,36 @@ mt_err_t mt_config_load_buffer(mt_config_t *cfg, const char *buf, size_t len)
         }
     }
 
-    err = mt_config_check_route_id_collisions(cfg);
+    err = groups && !node_is_null(groups)
+        ? mt_config_check_subscription_ids(cfg, &group_ids)
+        : mt_config_check_route_id_collisions(cfg);
     if (err == MT_OK) { err = mt_profiles_normalize(cfg); }
     if (err == MT_OK && cfg->app.dns_proxy.mode == MT_DNS_MODE_NFQUEUE &&
-        mt_hosts_config_active(have_hosts ? &hosts : &cfg->hosts)) {
+        mt_hosts_config_active(have_hosts ? hosts : &cfg->hosts)) {
         MT_ERROR("Domain addresses require DNS proxy mode; NFQUEUE is passive");
         err = MT_ERR_INVAL;
     }
     if (err == MT_OK && have_hosts) {
-        mt_hosts_config_clear(&cfg->hosts); cfg->hosts = hosts; memset(&hosts, 0, sizeof(hosts));
+        mt_hosts_config_clear(&cfg->hosts); cfg->hosts = *hosts; memset(hosts, 0, sizeof(*hosts));
     }
 out:
-    mt_hosts_config_clear(&hosts);
+    mt_id_set_clear(&group_ids);
+    clear_rows(&rows);
     free(version_owned);
     yaml_document_delete(&doc);
     return err;
 }
 
+mt_err_t mt_config_load_buffer(mt_config_t *cfg, const char *buf, size_t len)
+{
+    return load_yaml(cfg, NULL, buf, len);
+}
+
 mt_err_t mt_config_load_file(mt_config_t *cfg, const char *path)
 {
-    FILE *f = fopen(path, "rb");
-    if (f == NULL) {
-        return MT_ERR_NOENT;
-    }
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        return MT_ERR_IO;
-    }
-    long size = ftell(f);
-    if (size < 0) {
-        fclose(f);
-        return MT_ERR_IO;
-    }
-    if (fseek(f, 0, SEEK_SET) != 0) {
-        fclose(f);
-        return MT_ERR_IO;
-    }
-    char *buf = malloc((size_t)size + 1);
-    if (buf == NULL) {
-        fclose(f);
-        return MT_ERR_NOMEM;
-    }
-    size_t got = fread(buf, 1, (size_t)size, f);
-    fclose(f);
-    if (got != (size_t)size) {
-        free(buf);
-        return MT_ERR_IO;
-    }
-    buf[size] = '\0';
-    mt_err_t err = mt_config_load_buffer(cfg, buf, (size_t)size);
-    free(buf);
+    FILE *file = fopen(path, "rb");
+    if (!file) { return MT_ERR_NOENT; }
+    mt_err_t err = load_yaml(cfg, file, NULL, 0);
+    fclose(file);
     return err;
 }

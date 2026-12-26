@@ -62,7 +62,7 @@ Routes (all under `/api/v1`):
 | GET /auth | 200 `{"enabled":bool}` |
 | POST /auth | auth disabled → 404; bad JSON/missing creds → 400; bad creds → 403; ok → 200 `{"token":...}` |
 | GET /groups?with_rules=bool | 200 `{"groups":[...]}` (rules omitted unless with_rules) |
-| PUT /groups?save=bool | replace all groups; no `groups` key → 400; ID conflicts → 400; enable failure → 500; 200 = new groups with rules |
+| PUT /groups?save=bool | replace all groups; no `groups` key → 400; stale rule changes → 409; enable failure → 500; 200 = new groups with rules. With `Prefer: compact-rules`, a matching `rulesRevision` and `ruleChanges` allow `rulesBase` instead of the array for that group. |
 | POST /groups?save=bool | create; 200 group with rules |
 | GET/PUT/DELETE /groups/{id} | invalid hex id → 400; unknown → 404 (middleware); PUT keeps rules if `rules` absent; ID mismatch in body → 400 |
 | GET /groups/{id}/rules … | same pattern per-rule; unknown rule → 404 |

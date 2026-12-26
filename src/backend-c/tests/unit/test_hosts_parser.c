@@ -1,6 +1,7 @@
 #include "greatest.h"
 
 #include <arpa/inet.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -79,6 +80,27 @@ TEST empty_cancelled_and_oversized_sources_are_distinct(void)
     PASS();
 }
 
+TEST duplicate_at_record_limit_is_accepted_but_new_pair_is_atomic_error(void)
+{
+    size_t cap = (MT_HOSTS_MAX_RECORDS + 1) * 40, off = 0;
+    char *text = malloc(cap);
+    ASSERT(text);
+    for (size_t i = 0; i < MT_HOSTS_MAX_RECORDS; i++) {
+        int len = snprintf(text + off, cap - off, "192.0.2.1 h%zu.test\n", i);
+        ASSERT(len > 0 && (size_t)len < cap - off);
+        off += (size_t)len;
+    }
+    strcpy(text + off, "192.0.2.1 H0.TEST.");
+    mt_hosts_record_t **rows; size_t n;
+    ASSERT_EQ(MT_OK, mt_hosts_parse(text, &rows, &n, NULL));
+    ASSERT_EQ(MT_HOSTS_MAX_RECORDS, n);
+    mt_hosts_records_free(rows, n);
+    strcpy(text + off, "192.0.2.2 h0.test");
+    ASSERT_EQ(MT_ERR_LIMIT, mt_hosts_parse(text, &rows, &n, NULL));
+    ASSERT(!rows); ASSERT_EQ(0u, n);
+    free(text); PASS();
+}
+
 TEST domain_limits_and_failed_normalization_preserve_input(void)
 {
     char *name = strdup(" \tEXAMPLE.COM. \n");
@@ -141,6 +163,7 @@ int main(int argc, char **argv)
     RUN_TEST(hosts_aliases_normalization_multiple_addresses_and_ids);
     RUN_TEST(malformed_subscription_never_returns_partial_records);
     RUN_TEST(empty_cancelled_and_oversized_sources_are_distinct);
+    RUN_TEST(duplicate_at_record_limit_is_accepted_but_new_pair_is_atomic_error);
     RUN_TEST(domain_limits_and_failed_normalization_preserve_input);
     RUN_TEST(address_families_are_validated_and_canonicalized);
     GREATEST_MAIN_END();

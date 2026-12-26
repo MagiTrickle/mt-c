@@ -1,8 +1,9 @@
 #include "magitrickle/lookup.h"
+#include "magitrickle/byte_pool.h"
 #include <stdlib.h>
 #include <string.h>
 
-static uint64_t hash_bytes(const void *key, size_t len) {
+static uint32_t hash_bytes(const void *key, size_t len) {
     const unsigned char *p = key;
     uint64_t h = UINT64_C(14695981039346656037);
     for (size_t i = 0; i < len; i++) {
@@ -13,10 +14,10 @@ static uint64_t hash_bytes(const void *key, size_t len) {
     h ^= h >> 33;
     h *= UINT64_C(0xff51afd7ed558ccd);
     h ^= h >> 33;
-    return h ? h : 1;
+    return (uint32_t)h ? (uint32_t)h : 1;
 }
 
-static size_t find_slot(const mt_lookup_t *map, const void *key, size_t len, uint64_t hash) {
+static size_t find_slot(const mt_lookup_t *map, const void *key, size_t len, uint32_t hash) {
     size_t i = (size_t)hash & (map->cap - 1);
     while (map->entries[i].hash) {
         const mt_lookup_entry_t *e = &map->entries[i];
@@ -30,7 +31,7 @@ static size_t find_slot(const mt_lookup_t *map, const void *key, size_t len, uin
 }
 
 bool mt_lookup_get(const mt_lookup_t *map, const void *key, size_t len, size_t *value) {
-    if (!map->cap) { return false; }
+    if (!map->cap || len > UINT32_MAX) { return false; }
     const mt_lookup_entry_t *e = &map->entries[find_slot(map, key, len, hash_bytes(key, len))];
     if (!e->hash) { return false; }
     if (value) { *value = e->value; }
@@ -61,12 +62,21 @@ mt_err_t mt_lookup_reserve(mt_lookup_t *map, size_t count) {
 
 mt_err_t mt_lookup_put(mt_lookup_t *map, const void *key, size_t len, size_t value,
                        bool *inserted) {
+    return mt_lookup_get_or_put(map, key, len, &value, inserted);
+}
+
+mt_err_t mt_lookup_get_or_put(mt_lookup_t *map, const void *key, size_t len, size_t *value,
+                              bool *inserted) {
     if (inserted) { *inserted = false; }
-    uint64_t hash = hash_bytes(key, len);
+    if (len > UINT32_MAX) { return MT_ERR_NOMEM; }
+    uint32_t hash = hash_bytes(key, len);
     size_t slot = 0;
     if (map->cap) {
         slot = find_slot(map, key, len, hash);
-        if (map->entries[slot].hash) { return MT_OK; }
+        if (map->entries[slot].hash) {
+            *value = map->entries[slot].value;
+            return MT_OK;
+        }
     }
     if (map->len >= map->cap / 2) {
         mt_err_t err = mt_lookup_reserve(map, map->len + 1);
@@ -75,14 +85,14 @@ mt_err_t mt_lookup_put(mt_lookup_t *map, const void *key, size_t len, size_t val
     }
     mt_lookup_entry_t *entry = &map->entries[slot];
     if (len > sizeof(entry->small)) {
-        entry->key = malloc(len);
+        entry->key = mt_byte_pool_alloc(&map->keys, len, map->len);
         if (!entry->key) { return MT_ERR_NOMEM; }
         memcpy(entry->key, key, len);
     } else if (len) {
         memcpy(entry->small, key, len);
     }
-    entry->key_len = len;
-    entry->value = value;
+    entry->key_len = (uint32_t)len;
+    entry->value = *value;
     entry->hash = hash;
     map->len++;
     if (inserted) { *inserted = true; }
@@ -90,10 +100,7 @@ mt_err_t mt_lookup_put(mt_lookup_t *map, const void *key, size_t len, size_t val
 }
 
 void mt_lookup_clear(mt_lookup_t *map) {
-    for (size_t i = 0; i < map->cap; i++) {
-        mt_lookup_entry_t *e = &map->entries[i];
-        if (e->key_len > sizeof(e->small)) { free(e->key); }
-    }
+    mt_byte_pool_clear(map->keys);
     free(map->entries);
     memset(map, 0, sizeof(*map));
 }

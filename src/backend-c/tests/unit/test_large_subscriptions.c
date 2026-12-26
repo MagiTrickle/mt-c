@@ -238,6 +238,30 @@ TEST refresh_preserves_first_existing_and_repairs_duplicate_ids(void) {
     mt_sub_rules_free(fresh, nf); mt_sub_rules_free(old, n); PASS();
 }
 
+TEST new_rule_cannot_take_a_later_survivors_id(void) {
+    mt_subscription_t *sub = mt_subscription_new(); ASSERT(sub);
+    sub->overrides_present = true;
+    ASSERT_EQ(MT_OK, mt_sub_parse_rules("kept.test", &sub->rules, &sub->n_rules));
+    mt_id_t saved = sub->rules[0]->id;
+    for (int fail = 1; fail >= 0; fail--) {
+        mt_sub_rule_t **fresh; size_t n; bool changed;
+        ASSERT_EQ(MT_OK, mt_sub_parse_rules("new.test,kept.test", &fresh, &n));
+        fresh[0]->id = saved;
+        entropy_mode = fail;
+        mt_err_t err = mt_sub_prepare_refresh(sub, fresh, n, &changed);
+        entropy_mode = 0;
+        ASSERT_EQ(fail ? MT_ERR_SYS : MT_OK, err);
+        ASSERT(mt_id_equal(saved, sub->rules[0]->id));
+        if (!fail) {
+            ASSERT(changed);
+            ASSERT(mt_id_equal(saved, fresh[1]->id));
+            ASSERT(!mt_id_equal(saved, fresh[0]->id) && !mt_id_is_zero(fresh[0]->id));
+        }
+        mt_sub_rules_free(fresh, n);
+    }
+    mt_subscription_free(sub); PASS();
+}
+
 TEST lookup_binary_keys_growth_and_first_value_wins(void) {
     mt_lookup_t map = {0};
     ASSERT(!mt_lookup_get(&map, NULL, 0, NULL));
@@ -278,6 +302,7 @@ int main(int argc, char **argv) {
     RUN_TEST(mixed_unique_rule_limit_ignores_duplicates_and_comments);
     RUN_TEST(mixed_comma_line_cancellation_interrupts_before_later_errors);
     RUN_TEST(refresh_preserves_first_existing_and_repairs_duplicate_ids);
+    RUN_TEST(new_rule_cannot_take_a_later_survivors_id);
     RUN_TEST(lookup_binary_keys_growth_and_first_value_wins);
     GREATEST_MAIN_END();
 }

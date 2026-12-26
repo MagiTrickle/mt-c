@@ -120,12 +120,12 @@ TEST real_profile_failover_and_failback(void) {
         bool resync = false;
         ASSERT_EQ(MT_OK, mt_kn_ifstate_event(states, &event, &resync));
         ASSERT_FALSE(resync);
-        ASSERT_EQ(MT_OK, mt_ipset_to_link_on_link_up(link));
+        ASSERT_EQ(MT_OK, mt_ipset_to_link_reconcile_routes(link));
         const char *expected = i == 0 ? "fp1" : i == 1 ? "fp2" : NULL;
         ASSERT(route_is(AF_INET, expected)); ASSERT(route_is(AF_INET6, expected));
         unsigned writes = route_writes;
         ASSERT_EQ(MT_OK, mt_kn_ifstate_event(states, &event, &resync));
-        ASSERT_EQ(MT_OK, mt_ipset_to_link_on_link_up(link));
+        ASSERT_EQ(MT_OK, mt_ipset_to_link_reconcile_routes(link));
         ASSERT_EQ(writes, route_writes);
     }
     /* A direct interface is not subject to the new profile-only veto. */
@@ -136,17 +136,17 @@ TEST real_profile_failover_and_failback(void) {
     ASSERT_EQ(MT_OK, mt_ipset_to_link_disable(direct)); mt_ipset_to_link_free(direct);
     ASSERT(route_is(AF_INET, NULL)); ASSERT(route_is(AF_INET6, NULL));
     ASSERT_EQ(MT_OK, mt_kn_ifstate_snapshot(states, inventory, 3, mt_kn_ifstate_revision(states)));
-    ASSERT_EQ(MT_OK, mt_ipset_to_link_on_link_up(link));
+    ASSERT_EQ(MT_OK, mt_ipset_to_link_reconcile_routes(link));
     ASSERT(route_is(AF_INET, "fp0")); ASSERT(route_is(AF_INET6, "fp0"));
     mt_kn_ifevent_t v6_down = {.kind = MT_KN_IF_LAYER, .info = {.id = "Wireguard0", .name = "fp0"}};
     v6_down.info.fields[MT_KN_IF_IPV6] = MT_KN_IF_BLOCKED;
     bool resync = false;
     ASSERT_EQ(MT_OK, mt_kn_ifstate_event(states, &v6_down, &resync));
-    ASSERT_EQ(MT_OK, mt_ipset_to_link_on_link_up(link));
+    ASSERT_EQ(MT_OK, mt_ipset_to_link_reconcile_routes(link));
     ASSERT(route_is(AF_INET, "fp0")); ASSERT(route_is(AF_INET6, "fp1"));
     v6_down.info.fields[MT_KN_IF_IPV6] = MT_KN_IF_RUNNING;
     ASSERT_EQ(MT_OK, mt_kn_ifstate_event(states, &v6_down, &resync));
-    ASSERT_EQ(MT_OK, mt_ipset_to_link_on_link_up(link));
+    ASSERT_EQ(MT_OK, mt_ipset_to_link_reconcile_routes(link));
     ASSERT(route_is(AF_INET, "fp0")); ASSERT(route_is(AF_INET6, "fp0"));
     /* Leave positive NDM state attached below: it cannot bypass a missing
      * kernel address/gateway or down link in the pre-existing scenarios. */
@@ -158,53 +158,53 @@ TEST real_profile_failover_and_failback(void) {
     ASSERT_EQ(0, system("ip -6 route del table 1000 blackhole default metric 20 && "
                        "ip -6 route add table 1000 unreachable default metric 20 && "
                        "ip -4 route del default via 10.220.0.1 dev fp0 metric 100"));
-    ASSERT_EQ(MT_ERR_STATE, mt_ipset_to_link_on_link_up(link));
+    ASSERT_EQ(MT_ERR_STATE, mt_ipset_to_link_reconcile_routes(link));
     ASSERT(route_is(AF_INET,"fp1"));
     ASSERT_EQ(0, system("ip -6 route del table 1000 unreachable default metric 20 && "
                        "ip -6 route add table 1000 blackhole default metric 20 && "
                        "ip -4 route add default via 10.220.0.1 dev fp0 metric 100"));
-    ASSERT_EQ(MT_OK, mt_ipset_to_link_on_link_up(link));
+    ASSERT_EQ(MT_OK, mt_ipset_to_link_reconcile_routes(link));
     ASSERT(route_is(AF_INET,"fp0")); ASSERT(route_is(AF_INET6,"fp0"));
     ASSERT_EQ(0, system("ip -4 route del table 1000 blackhole default metric 20 && "
                        "ip -4 route add table 1000 unreachable default metric 20 && "
                        "ip -6 route del default via fd42:1::1 dev fp0 metric 100"));
-    ASSERT_EQ(MT_ERR_STATE, mt_ipset_to_link_on_link_up(link));
+    ASSERT_EQ(MT_ERR_STATE, mt_ipset_to_link_reconcile_routes(link));
     ASSERT(route_is(AF_INET6,"fp1"));
     ASSERT_EQ(0, system("ip -4 route del table 1000 unreachable default metric 20 && "
                        "ip -4 route add table 1000 blackhole default metric 20 && "
                        "ip -6 route add default via fd42:1::1 dev fp0 metric 100"));
-    ASSERT_EQ(MT_OK, mt_ipset_to_link_on_link_up(link));
+    ASSERT_EQ(MT_OK, mt_ipset_to_link_reconcile_routes(link));
     ASSERT(route_is(AF_INET,"fp0")); ASSERT(route_is(AF_INET6,"fp0"));
 
     /* Family readiness is independent. */
     ASSERT_EQ(0, system("ip -6 addr del fd42:1::2/64 dev fp0"));
-    ASSERT_EQ(MT_OK, mt_ipset_to_link_on_addr_change(link));
+    ASSERT_EQ(MT_OK, mt_ipset_to_link_reconcile_routes(link));
     ASSERT(route_is(AF_INET,"fp0")); ASSERT(route_is(AF_INET6,"fp1"));
     ASSERT_EQ(0, system("ip -6 addr add fd42:1::2/64 dev fp0 nodad"));
-    ASSERT_EQ(MT_OK, mt_ipset_to_link_on_addr_change(link));
+    ASSERT_EQ(MT_OK, mt_ipset_to_link_reconcile_routes(link));
     ASSERT(route_is(AF_INET6,"fp0"));
 
     /* A vanished upstream default must not be resurrected from our own table. */
     ASSERT_EQ(0, system("ip -4 route del default via 10.220.0.1 dev fp0 metric 100"));
-    ASSERT_EQ(MT_OK, mt_ipset_to_link_on_link_up(link));
+    ASSERT_EQ(MT_OK, mt_ipset_to_link_reconcile_routes(link));
     ASSERT(route_is(AF_INET,"fp1")); ASSERT(route_is(AF_INET6,"fp0"));
     ASSERT_EQ(0, system("ip -4 route add default via 10.220.0.1 dev fp0 metric 100"));
-    ASSERT_EQ(MT_OK, mt_ipset_to_link_on_link_up(link)); ASSERT(route_is(AF_INET,"fp0"));
+    ASSERT_EQ(MT_OK, mt_ipset_to_link_reconcile_routes(link)); ASSERT(route_is(AF_INET,"fp0"));
 
     ASSERT_EQ(0, system("ip link set fp0 down"));
-    ASSERT_EQ(MT_OK, mt_ipset_to_link_on_link_up(link));
+    ASSERT_EQ(MT_OK, mt_ipset_to_link_reconcile_routes(link));
     ASSERT(route_is(AF_INET,"fp1")); ASSERT(route_is(AF_INET6,"fp1"));
     ASSERT_EQ(0, system("ip link set fp1 down"));
-    ASSERT_EQ(MT_OK, mt_ipset_to_link_on_link_up(link)); ASSERT(route_is(AF_INET,"fp2"));
+    ASSERT_EQ(MT_OK, mt_ipset_to_link_reconcile_routes(link)); ASSERT(route_is(AF_INET,"fp2"));
     ASSERT_EQ(0, system("ip link set fp2 down"));
-    ASSERT_EQ(MT_OK, mt_ipset_to_link_on_link_up(link));
+    ASSERT_EQ(MT_OK, mt_ipset_to_link_reconcile_routes(link));
     ASSERT(route_is(AF_INET,NULL)); ASSERT(route_is(AF_INET6,NULL));
     ASSERT(system("ip -4 route get 198.51.100.9 mark 1000 >/dev/null 2>&1") != 0);
     ASSERT(system("ip -6 route get fdff::9 mark 1000 >/dev/null 2>&1") != 0);
 
     /* Recreated link keeps its configured name but gets a different ifindex. */
     ASSERT_EQ(0, system("ip link del fp0")); ASSERT_EQ(0, create_link(0));
-    ASSERT_EQ(MT_OK, mt_ipset_to_link_on_link_up(link));
+    ASSERT_EQ(MT_OK, mt_ipset_to_link_reconcile_routes(link));
     ASSERT(route_is(AF_INET,"fp0")); ASSERT(route_is(AF_INET6,"fp0"));
     ASSERT_EQ(0, system("ip link del fp2")); ASSERT_EQ(0, create_link(2));
     const char *reordered[] = {"fp2", "fp0", "fp1"};
@@ -214,17 +214,17 @@ TEST real_profile_failover_and_failback(void) {
 
     /* An external removal or replacement must be repaired by an event-driven pass. */
     ASSERT_EQ(0, system("ip -4 route del table 1000 default metric 10"));
-    ASSERT_EQ(MT_OK, mt_ipset_to_link_on_link_up(link)); ASSERT(route_is(AF_INET,"fp2"));
+    ASSERT_EQ(MT_OK, mt_ipset_to_link_reconcile_routes(link)); ASSERT(route_is(AF_INET,"fp2"));
     ASSERT_EQ(0, system("ip -4 route replace table 1000 default dev fp0 metric 10"));
-    ASSERT_EQ(MT_OK, mt_ipset_to_link_on_link_up(link)); ASSERT(route_is(AF_INET,"fp2"));
+    ASSERT_EQ(MT_OK, mt_ipset_to_link_reconcile_routes(link)); ASSERT(route_is(AF_INET,"fp2"));
     /* The permanent blackhole is also recreated if removed externally. */
     ASSERT_EQ(0, system("ip -4 route del table 1000 blackhole default metric 20"));
-    ASSERT_EQ(MT_OK, mt_ipset_to_link_on_link_up(link)); ASSERT(route_is(AF_INET,"fp2"));
+    ASSERT_EQ(MT_OK, mt_ipset_to_link_reconcile_routes(link)); ASSERT(route_is(AF_INET,"fp2"));
     /* Count actual RTM_NEWROUTE/DELROUTE sends, not merely an OK return. */
     ASSERT(route_writes > 0);
     unsigned stable_writes = route_writes;
     for (unsigned i = 0; i < 3; i++) {
-        ASSERT_EQ(MT_OK, mt_ipset_to_link_on_link_up(link));
+        ASSERT_EQ(MT_OK, mt_ipset_to_link_reconcile_routes(link));
         ASSERT_EQ(stable_writes, route_writes);
     }
     ASSERT_EQ(MT_OK, mt_ipset_to_link_disable(link));

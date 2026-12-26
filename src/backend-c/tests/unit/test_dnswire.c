@@ -271,12 +271,20 @@ TEST presentation_checks_every_octet_and_buffer_boundary(void)
         }
         ASSERT_EQ(MT_OK, mt_dns_name_to_string(name, sizeof(name), out, size));
         ASSERT_STR_EQ(expected, out);
+        size_t len;
+        ASSERT_EQ(MT_OK, mt_dns_name_to_domain(name, sizeof(name), out, size, &len));
+        ASSERT_EQ(size - 2, len);
+        expected[size - 2] = '\0';
+        ASSERT_STR_EQ(expected, out);
     }
     const uint8_t root[] = {0}, short_label[] = {2, 'a'};
     char out[2];
     ASSERT_EQ(MT_ERR_LIMIT, mt_dns_name_to_string(root, 1, out, 1));
     ASSERT_EQ(MT_OK, mt_dns_name_to_string(root, 1, out, 2));
     ASSERT_STR_EQ(".", out);
+    size_t len = SIZE_MAX;
+    ASSERT_EQ(MT_OK, mt_dns_name_to_domain(root, 1, out, 2, &len));
+    ASSERT_STR_EQ("", out); ASSERT_EQ(0u, len);
     ASSERT_EQ(MT_ERR_PROTO, mt_dns_name_to_string(short_label, 2, out, 0));
     PASS();
 }

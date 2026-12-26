@@ -19,14 +19,13 @@ static bool in_list(const char *s, const char *const *list, size_t n)
 }
 
 static const char *const TRUE_WORDS[] = {
-    "y", "Y", "yes", "Yes", "YES", "true", "True", "TRUE",
+    "true", "True", "TRUE", "y", "Y", "yes", "Yes", "YES",
     "on", "On", "ON",
 };
 static const char *const FALSE_WORDS[] = {
-    "n", "N", "no", "No", "NO", "false", "False", "FALSE",
+    "false", "False", "FALSE", "n", "N", "no", "No", "NO",
     "off", "Off", "OFF",
 };
-static const char *const NULL_WORDS[] = {"", "~", "null", "Null", "NULL"};
 static const char *const FLOAT_WORDS[] = {
     ".nan", ".NaN", ".NAN", ".inf", ".Inf", ".INF",
     "+.inf", "+.Inf", "+.INF", "-.inf", "-.Inf", "-.INF",
@@ -248,6 +247,13 @@ static bool parse_timestamp(const char *s)
     return *p == '\0';
 }
 
+bool mt_yaml_plain_is_null(const char *s)
+{
+    if (!*s || (*s == '~' && !s[1])) { return true; }
+    if (*s == 'n') { return !strcmp(s, "null"); }
+    return *s == 'N' && (!strcmp(s, "Null") || !strcmp(s, "NULL"));
+}
+
 mt_scalar_value_t mt_yaml_resolve_plain(const char *s)
 {
     mt_scalar_value_t v;
@@ -256,41 +262,26 @@ mt_scalar_value_t mt_yaml_resolve_plain(const char *s)
 
     char first = s[0];
     /* resolveTable hints */
-    bool hint_map = (first == '\0') || strchr("yYnNtTfFoO~", first) != NULL;
     bool hint_digit = (first >= '0' && first <= '9');
     bool hint_sign = (first == '-' || first == '+');
     bool hint_dot = (first == '.');
-    bool hint_special = strchr("<", first) != NULL;
-
-    if (!(hint_map || hint_digit || hint_sign || hint_dot || hint_special)) {
-        return v; /* no hint -> plain string */
-    }
-
-    /* map lookups (apply for every hinted char) */
-    if (in_list(s, TRUE_WORDS, COUNT(TRUE_WORDS))) {
-        v.kind = MT_SCALAR_BOOL;
-        v.b = true;
+    if (!hint_digit && !hint_sign && !hint_dot) {
+        if (mt_yaml_plain_is_null(s)) { v.kind = MT_SCALAR_NULL; }
+        else if (first == '<' && !strcmp(s, "<<")) { v.kind = MT_SCALAR_MERGE; }
+        else if (strchr("yYtToO", first) && in_list(s, TRUE_WORDS, COUNT(TRUE_WORDS))) {
+            v.kind = MT_SCALAR_BOOL;
+            v.b = true;
+        } else if (strchr("nNfFoO", first) && in_list(s, FALSE_WORDS, COUNT(FALSE_WORDS))) {
+            v.kind = MT_SCALAR_BOOL;
+        }
         return v;
     }
-    if (in_list(s, FALSE_WORDS, COUNT(FALSE_WORDS))) {
-        v.kind = MT_SCALAR_BOOL;
-        v.b = false;
-        return v;
-    }
-    if (in_list(s, NULL_WORDS, COUNT(NULL_WORDS))) {
-        v.kind = MT_SCALAR_NULL;
-        return v;
-    }
-    if (in_list(s, FLOAT_WORDS, COUNT(FLOAT_WORDS))) {
+    if (!hint_digit && in_list(s, FLOAT_WORDS, COUNT(FLOAT_WORDS))) {
         v.kind = MT_SCALAR_FLOAT;
         v.f = strtod(strstr(s, "nan") || strstr(s, "NaN") || strstr(s, "NAN")
                          ? "nan"
                          : (first == '-' ? "-inf" : "inf"),
                      NULL);
-        return v;
-    }
-    if (strcmp(s, "<<") == 0) {
-        v.kind = MT_SCALAR_MERGE;
         return v;
     }
 

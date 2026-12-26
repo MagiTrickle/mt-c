@@ -50,6 +50,7 @@ struct mt_cache {
     rev_node_t **rev_buckets;
     size_t rev_cap;
     domain_node_t *last_address; /* owned by dom_buckets until cleanup */
+    size_t last_address_hash;
     size_t n_domains;
     size_t n_targets;
     size_t max_domains;
@@ -122,9 +123,9 @@ static domain_node_t *dom_find(const mt_cache_t *c, const char *domain, size_t h
 }
 
 /* The caller counts drops on capacity or allocation failure. */
-static domain_node_t *dom_find_or_create(mt_cache_t *c, const char *domain)
+static domain_node_t *dom_find_or_create(mt_cache_t *c, const char *domain, size_t hash)
 {
-    size_t h = mt_domain_hash(domain) % DOM_BUCKETS;
+    size_t h = hash % DOM_BUCKETS;
     domain_node_t *n = dom_find(c, domain, h);
     if (n != NULL) {
         return n;
@@ -283,14 +284,16 @@ static bool grow_addresses(domain_node_t *n)
     return true;
 }
 
-void mt_cache_add_address(mt_cache_t *c, const char *domain,
-                          const uint8_t *addr, uint8_t addr_len,
-                          uint32_t ttl_seconds, int64_t now)
+size_t mt_cache_add_address(mt_cache_t *c, const char *domain,
+                            const uint8_t *addr, uint8_t addr_len,
+                            uint32_t ttl_seconds, int64_t now)
 {
     domain_node_t *n = c->last_address;
     if (!n || strcmp(n->domain, domain) != 0) {
-        n = dom_find_or_create(c, domain);
-        if (!n) { c->dropped++; return; }
+        size_t hash = mt_domain_hash(domain);
+        n = dom_find_or_create(c, domain, hash);
+        if (!n) { c->dropped++; return hash; }
+        c->last_address_hash = hash;
         c->last_address = n;
     }
     int64_t deadline = now + (int64_t)ttl_seconds;
@@ -299,7 +302,7 @@ void mt_cache_add_address(mt_cache_t *c, const char *domain,
     for (size_t i = 0; i < count; i++) {
         if (items[i].addr_len == addr_len && memcmp(items[i].addr, addr, addr_len) == 0) {
             items[i].deadline = deadline;
-            return;
+            return c->last_address_hash;
         }
     }
     mt_cache_addr_t *slot;
@@ -307,13 +310,14 @@ void mt_cache_add_address(mt_cache_t *c, const char *domain,
         n->cap_addrs = 1;
         slot = &n->single;
     } else {
-        if (count == n->cap_addrs && !grow_addresses(n)) { c->dropped++; return; }
+        if (count == n->cap_addrs && !grow_addresses(n)) { c->dropped++; return c->last_address_hash; }
         slot = &n->addrs[n->n_addrs++];
     }
     memset(slot, 0, sizeof(*slot));
     memcpy(slot->addr, addr, addr_len);
     slot->addr_len = addr_len;
     slot->deadline = deadline;
+    return c->last_address_hash;
 }
 
 void mt_cache_add_alias(mt_cache_t *c, const char *domain, const char *alias,
@@ -322,7 +326,7 @@ void mt_cache_add_alias(mt_cache_t *c, const char *domain, const char *alias,
     if (strcmp(domain, alias) == 0) {
         return; /* self-alias ignored, like Go */
     }
-    domain_node_t *n = dom_find_or_create(c, domain);
+    domain_node_t *n = dom_find_or_create(c, domain, mt_domain_hash(domain));
     if (!n || (n->cap_addrs == 1 && !grow_addresses(n))) {
         c->dropped++;
         return;

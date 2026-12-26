@@ -106,10 +106,6 @@ mt_err_t mt_dns_client_table_add_owned(mt_dns_client_table_t *t, const char *ip,
     t->items[t->count++] = row;
     return MT_OK;
 }
-mt_err_t mt_dns_client_table_add(mt_dns_client_table_t *t, const char *ip, const char *name)
-{
-    return mt_dns_client_table_add_owned(t, ip, name, NULL, NULL);
-}
 static int compare_clients(const void *a, const void *b)
 {
     return strcmp(((const mt_dns_client_observation_t *)a)->client.ip,

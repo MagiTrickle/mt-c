@@ -5627,3 +5627,29 @@ switches and while remapping is disabled.
 Tests cover strict types, duplicate keys, CIDR masking, IPv4/IPv6 host prefixes,
 source-list limits, cross-field listener validation, dormant settings, owned
 copies, YAML/JSON roundtrips, omitted older-client fields and restart previews.
+
+## Subscription refresh identity (2026-12-25)
+
+Keep the first cached ID per surviving source text, even if an earlier new row
+drew the same random ID. Reserve survivors before repairing missing or duplicate
+IDs. A reordered download alone still leaves the live order and last_update
+unchanged. Explicit overrides remain authoritative as in D-82.
+
+## Optional compact group acknowledgements (2026-12-26)
+
+With `Prefer: compact-rules`, GET with rules and successful bulk PUT return
+per-group runtime revisions. Only an acknowledged `ruleChanges` list based
+on the current revision can omit the array. The client reuses its submitted
+rows when `rulesBase` matches, and accepts canonical metadata and the new
+revision. An unrelated concurrent edit, reload or full replacement can force
+a full reply. Stale edited fields still fail with 409. Legacy responses and
+post-apply persistence errors keep the full collection and assigned IDs.
+
+## YAML rule sequences (2026-12-26)
+
+Read routing and Hosts rules and overrides one row at a time with libyaml
+events. Keep the headers and empty sequence markers until syntax, version and
+priority checks finish. This preserves overlay order and distinguishes missing
+overrides from an explicit empty list. Hosts uses the same row validators as
+the JSON API. Anchors, duplicate collection keys and deeply nested extensions
+fall back to the document loader. Non-seekable files use it from the start.

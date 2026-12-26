@@ -48,7 +48,6 @@ mt_err_t mt_queue_pop(mt_queue_t *q, void **item, int timeout_ms);
 void mt_queue_close(mt_queue_t *q);
 
 size_t mt_queue_len(mt_queue_t *q);
-size_t mt_queue_capacity(const mt_queue_t *q);
 uint64_t mt_queue_dropped(mt_queue_t *q);
 
 #endif /* MAGITRICKLE_QUEUE_H */

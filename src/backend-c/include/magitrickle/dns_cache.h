@@ -48,11 +48,11 @@ typedef struct mt_cache_addr {
 mt_cache_t *mt_cache_create(size_t max_domains); /* 0 -> MT_CACHE_DEFAULT_MAX_DOMAINS */
 void mt_cache_destroy(mt_cache_t *c);
 
-/* ttl_seconds is the *total* TTL (record TTL + additionalTTL), matching
- * Go's ttlDuration; deadline is computed as now+ttl_seconds internally. */
-void mt_cache_add_address(mt_cache_t *c, const char *domain,
-                          const uint8_t *addr, uint8_t addr_len,
-                          uint32_t ttl_seconds, int64_t now);
+/* ttl_seconds includes additionalTTL. Return mt_domain_hash(domain) for
+ * the exact matcher even when the cache drops the address. */
+size_t mt_cache_add_address(mt_cache_t *c, const char *domain,
+                            const uint8_t *addr, uint8_t addr_len,
+                            uint32_t ttl_seconds, int64_t now);
 
 /* Self-alias (domain == alias) is silently ignored, like Go. */
 void mt_cache_add_alias(mt_cache_t *c, const char *domain, const char *alias,
