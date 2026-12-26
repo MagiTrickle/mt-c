@@ -238,19 +238,18 @@ mt_err_t mt_hosts_parse(const char *text, mt_hosts_record_t ***records,
     if (length > HOSTS_MAX_BYTES) { return MT_ERR_LIMIT; }
     if (cancel && atomic_load(cancel)) { return MT_ERR_CANCELED; }
     if (length >= 3 && memcmp(text, "\xef\xbb\xbf", 3) == 0) { text += 3; }
-    char *copy = strdup(text);
-    if (!copy) { return MT_ERR_NOMEM; }
+    char line[MT_HOSTS_MAX_LINE_BYTES + 1];
     parse_state_t state = {0};
     mt_err_t err = MT_OK;
-    for (char *line = copy; line && *line && err == MT_OK;) {
+    while (*text && err == MT_OK) {
         if (cancel && atomic_load(cancel)) { err = MT_ERR_CANCELED; break; }
-        char *end = strpbrk(line, "\r\n"), *next = NULL;
-        if (end) {
-            next = end + 1;
-            if (*end == '\r' && *next == '\n') { next++; }
-            *end = '\0';
-        }
-        if (strlen(line) > MT_HOSTS_MAX_LINE_BYTES) { err = MT_ERR_LIMIT; break; }
+        size_t len = strcspn(text, "\r\n");
+        if (len > MT_HOSTS_MAX_LINE_BYTES) { err = MT_ERR_LIMIT; break; }
+        memcpy(line, text, len);
+        line[len] = '\0';
+        text += len;
+        if (*text == '\r') { text++; }
+        if (*text == '\n') { text++; }
         char *comment = strchr(line, '#');
         if (comment) { *comment = '\0'; }
         char *cursor = line, *ip = next_word(&cursor);
@@ -266,10 +265,8 @@ mt_err_t mt_hosts_parse(const char *text, mt_hosts_record_t ***records,
                 name = next_word(&cursor);
             }
         }
-        line = next;
     }
     if (err == MT_OK && cancel && atomic_load(cancel)) { err = MT_ERR_CANCELED; }
-    free(copy);
     mt_lookup_clear(&state.seen);
     mt_id_set_clear(&state.pool.used);
     if (err != MT_OK) { mt_hosts_records_free(state.records, state.count); return err; }
