@@ -1,0 +1,8 @@
+#!/bin/sh
+
+[ "${IPKG_NO_SCRIPT:-}" = "1" ] && exit 0
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+[ "${1:-}" = remove ] && [ "${PKG_UPGRADE:-0}" != 1 ] || exit 0
+pidof magitrickled >/dev/null 2>&1 || exit 0
+
+exec /opt/etc/init.d/S99magitrickle stop

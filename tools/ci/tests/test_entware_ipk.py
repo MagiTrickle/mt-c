@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate Entware packages and the packaged postinst contract."""
+"""Validate Entware packages and the packaged maintainer scripts."""
 
 from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "check-entware-ipk.py"
 POSTINST = SCRIPT.parents[2] / "files/entware/_ipk/control/postinst"
+PRERM = POSTINST.with_name("prerm")
 SPEC = importlib.util.spec_from_file_location("entware_ipk", SCRIPT)
 package = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(package)
@@ -58,7 +59,8 @@ class EntwareIPKTest(unittest.TestCase):
 
     def create_package(self, container=make_tar, nested=False, hook=POSTINST.read_bytes(),
                        name="mt-c", prefix="opt", extra_control=(), extra_data=(),
-                       hook_mode=0o755, architecture="mipsel-3.4"):
+                       hook_mode=0o755, architecture="mipsel-3.4",
+                       prerm=PRERM.read_bytes(), prerm_mode=0o755):
         control = [
             ("control", (f"Package: {name}\nVersion: 0.8.6-r1\n"
                          f"Architecture: {architecture}\nDepends: libc, socat\n"
@@ -67,7 +69,7 @@ class EntwareIPKTest(unittest.TestCase):
         ]
         control.extend([
             ("postinst", hook, hook_mode),
-            ("prerm", SDK_PRERM, 0o751),
+            ("prerm", prerm, prerm_mode),
             ("conffiles", b"/opt/var/lib/magitrickle/config.yaml\n", 0o644),
             ("postrm", b"#!/bin/sh\nexit 0\n", 0o755),
             ("files-sha256sum", b"existing checksums stay unchanged\n", 0o644),
@@ -126,15 +128,28 @@ class EntwareIPKTest(unittest.TestCase):
                                   expected_architecture="mipsel-3.4")
 
     def test_canonical_hook_runs_install_upgrade_failure_and_skip_contracts(self):
-        package.check_postinst_runtime(POSTINST.read_bytes())
+        package.check_hook_runtime("postinst", POSTINST.read_bytes())
 
     def test_original_sdk_wrapper_fails_runtime_check_without_functions_sh(self):
         with self.assertRaisesRegex(package.PackageError, r"postinst install:.*init calls \[\]"):
-            package.check_postinst_runtime(SDK_POSTINST)
+            package.check_hook_runtime("postinst", SDK_POSTINST)
+
+    def test_prerm_stops_only_on_removal_and_propagates_failures(self):
+        package.check_hook_runtime("prerm", PRERM.read_bytes())
+        with self.assertRaisesRegex(package.PackageError, r"prerm remove:.*init calls \[\]"):
+            package.check_hook_runtime("prerm", SDK_PRERM)
+
+    def test_check_rejects_default_nested_or_nonexecutable_prerm(self):
+        for changes in ({"prerm": SDK_PRERM}, {"prerm_mode": 0o644},
+                        {"extra_control": [("prerm-pkg", SDK_PRERM, 0o755)]}):
+            with self.subTest(changes=changes):
+                self.create_package(**changes)
+                with self.assertRaisesRegex(package.PackageError, "prerm"):
+                    package.check_package(self.input, POSTINST)
 
     def test_runtime_check_rejects_hook_which_hides_a_restart_failure(self):
         with self.assertRaisesRegex(package.PackageError, "postinst restart failure: exit 0"):
-            package.check_postinst_runtime(OLD_RAW_POSTINST)
+            package.check_hook_runtime("postinst", OLD_RAW_POSTINST)
 
     def test_cli_validates_sdk_artifact_without_rewriting_it(self):
         self.create_package()

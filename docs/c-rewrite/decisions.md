@@ -5653,3 +5653,10 @@ priority checks finish. This preserves overlay order and distinguishes missing
 overrides from an explicit empty list. Hosts uses the same row validators as
 the JSON API. Anchors, duplicate collection keys and deeply nested extensions
 fall back to the document loader. Non-seekable files use it from the start.
+
+## Entware package removal (2026-12-26)
+
+The SDK's default prerm exits silently without /opt/lib/functions.sh. On
+KN-1910 this leaves the deleted daemon and its firewall rules active.
+Stop a running daemon on removal only. Upgrades keep the single postinst
+restart and offline installs leave the host untouched.

@@ -67,10 +67,13 @@ define Package/mt-c/conffiles
 /opt/var/lib/magitrickle/config.yaml
 endef
 
-# Fixed Entware SDKs install this definition directly as postinst.
-# Use the same guarded hook as root packaging, including restart error status.
+# Entware may lack /opt/lib/functions.sh required by the SDK defaults.
 define Package/mt-c/postinst
 $(file <$(CURDIR)/postinst)
+endef
+
+define Package/mt-c/prerm
+$(file <$(CURDIR)/prerm)
 endef
 
 define Build/Compile

@@ -82,11 +82,13 @@ class TestCIOrchestration(unittest.TestCase):
     def test_real_emulator_runs_for_pr_and_push(self):
         build = workflow("build.yml")
         mode = "(github.event_name == 'push' || github.event_name == 'pull_request')"
-        gate = build.split("RUN_EMULATOR: ", 1)[1].splitlines()[0]
+        gate = build.split("RUN_OPENWRT: ", 1)[1].splitlines()[0]
         self.assertIn(mode, gate)
         self.assertIn("matrix.name == 'aarch64_cortex-a53'", gate)
-        self.assertIn("submodules: ${{ env.RUN_EMULATOR }}", build)
-        self.assertEqual(build.count("env.RUN_EMULATOR == 'true'"), 5)
+        both = "env.RUN_OPENWRT == 'true' || env.RUN_KEENETIC == 'true'"
+        self.assertIn("submodules: ${{ " + both + " }}", build)
+        self.assertIn("if: " + both + "\n        uses: ./src/frontend", build)
+        self.assertEqual(build.count("if: env.RUN_OPENWRT == 'true'"), 4)
         self.assertIn("--baseline-package", build)
         self.assertIn("tools/ci/router-emulator-smoke.py", build)
         self.assertIn("Prepare published baseline and current WebUI update candidate", build)
@@ -106,6 +108,26 @@ class TestCIOrchestration(unittest.TestCase):
             self.assertIn(f"startsWith(matrix.openwrt_version, '{family}')", gate)
         self.assertNotIn("matrix.openwrt_version ==", build)
         self.assertIn("Upload router-emulator smoke evidence", build)
+
+    def test_emulators_run_in_the_matching_package_job_without_matrix_barrier(self):
+        build = workflow("build.yml")
+        self.assertNotIn("needs: build", build)
+        self.assertNotIn("  keenetic:\n", build)
+        gate = build.split("RUN_KEENETIC: ", 1)[1].splitlines()[0]
+        self.assertIn("(github.event_name == 'push' || github.event_name == 'pull_request')", gate)
+        self.assertIn("matrix.name == 'mipsel-3.4_kn'", gate)
+        tests = build.split("      - name: Upload package artifact 1\n", 1)[1].split(
+            "      - name: Upload package to release\n", 1
+        )[0]
+        self.assertNotIn("actions/download-artifact", tests)
+        self.assertNotIn("secrets.", tests)
+        self.assertNotIn("continue-on-error", tests)
+        self.assertIn("preset: keenetic-kn-1910", tests)
+        self.assertRegex(tests, r"spatiumstas/router-emulator@[a-f0-9]{40}\b")
+        self.assertEqual(tests.count("if: env.RUN_KEENETIC == 'true'"), 2)
+        self.assertIn("PACKAGE: ${{ steps.package_outputs.outputs.package_1_path }}", tests)
+        self.assertIn('keenetic-smoke.mjs .build/keenetic/baseline.ipk "$PACKAGE"', tests)
+        self.assertIn("tools/ci/router-emulator-smoke.py", tests)
 
     def test_declared_matrix_cannot_succeed_without_a_package(self):
         build = workflow("build.yml")
