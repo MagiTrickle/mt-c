@@ -55,7 +55,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
         with:
-          fetch-depth: 0
           persist-credentials: false
           submodules: ${{ env.RUN_EMULATOR }}
 
