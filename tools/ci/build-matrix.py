@@ -23,6 +23,7 @@ NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*")
 SDK_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
 # Attach emulator inputs to the matching package job. The configs still select the builds.
+CUDY_MODELS = {"24.10": "tr3000-v1", "25.12": "wr3000p-v1"}
 FILOGIC = "https://downloads.openwrt.org/releases/25.12.5/targets/mediatek/filogic/openwrt-25.12.5-mediatek-filogic"
 KEENETIC = {
     "mipsel-3.4_kn": {
@@ -124,12 +125,14 @@ def build_matrix(config_dir=ROOT / "config"):
         if not releases or len(set(releases)) != len(releases):
             raise ConfigError(f"{path}: OPENWRT_RELEASES must contain distinct supported releases")
         for release in releases:
+            model = CUDY_MODELS.get(release.rsplit(".", 1)[0], "") if name == "aarch64_cortex-a53" else ""
             matrix.append({
                 **item,
                 "label": f"{name} / OpenWrt {release}",
                 "openwrt_target": values["OPENWRT_TARGET"],
                 "openwrt_subtarget": values["OPENWRT_SUBTARGET"],
                 "openwrt_version": release,
+                "cudy_model": model,
                 "package_ext": package_extension(release, path),
             })
 

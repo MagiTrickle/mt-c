@@ -84,7 +84,11 @@ class TestCIOrchestration(unittest.TestCase):
         mode = "(github.event_name == 'push' || github.event_name == 'pull_request')"
         gate = build.split("RUN_OPENWRT: ", 1)[1].splitlines()[0]
         self.assertIn(mode, gate)
-        self.assertIn("matrix.name == 'aarch64_cortex-a53'", gate)
+        self.assertIn("matrix.cudy_model != ''", gate)
+        runner = build.split("  build:\n", 1)[1].split("runs-on: ", 1)[1].split("permissions:", 1)[0]
+        self.assertIn(mode, runner)
+        self.assertIn("&& (matrix.kn_model != '' || matrix.cudy_model != '')", runner)
+        self.assertIn("&& 'ubuntu-26.04' || 'ubuntu-24.04'", runner)
         both = "env.RUN_OPENWRT == 'true' || env.RUN_KEENETIC == 'true'"
         self.assertIn("submodules: ${{ " + both + " }}", build)
         self.assertIn("if: " + both + "\n        uses: ./src/frontend", build)
@@ -104,8 +108,8 @@ class TestCIOrchestration(unittest.TestCase):
         self.assertIn('"$SDK_DIR/staging_dir/host/bin/fakeroot" python3 tools/ci/build-upgrade-fixture.py', build)
         self.assertNotIn('            fakeroot python3 tools/ci/build-upgrade-fixture.py', build)
         self.assertIn("--version 999.999.999 --revision 1", build)
-        for family in ("24.10.", "25.12."):
-            self.assertIn(f"startsWith(matrix.openwrt_version, '{family}')", gate)
+        self.assertIn("PRESET: cudy-${{ matrix.cudy_model }}", build)
+        self.assertIn("PROFILE: cudy_${{ matrix.cudy_model }}", build)
         self.assertNotIn("matrix.openwrt_version ==", build)
         self.assertIn("Upload router-emulator smoke evidence", build)
 
