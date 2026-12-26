@@ -1,5 +1,6 @@
 /* Exercise the real system-package handoff, never a real package manager. */
 #define _GNU_SOURCE
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <assert.h>
@@ -8,15 +9,9 @@
 #include <string.h>
 #include <unistd.h>
 
-/* Test the real pidof guard without depending on any running host daemon.
- * Distinct names also allow the platform variants to run concurrently. */
-#if defined(MT_PLATFORM_ENTWARE)
-#define MT_UPDATE_PROCESS_NAME "mt-up-live-e"
-#elif defined(MT_PLATFORM_OPENWRT)
-#define MT_UPDATE_PROCESS_NAME "mt-up-live-o"
-#else
-#define MT_UPDATE_PROCESS_NAME "mt-up-live-h"
-#endif
+/* The shell receives the unique result directory as $6. Scope pidof
+ * to this handoff, even across simultaneous runs of the same suite. */
+#define MT_UPDATE_PROCESS_NAME "mt-up-${6##*-}"
 
 #if defined(MT_TEST_ENTWARE_SHELL)
 /* Keep the production Entware path selection, but execute a real host shell.
@@ -157,14 +152,16 @@ static void saved_result_validation(void) {
     assert(rmdir(root) == 0);
 }
 
-static pid_t healthy_daemon(void) {
+static pid_t healthy_daemon(const char *root) {
+    char name[16];
+    snprintf(name, sizeof(name), "mt-up-%s", strrchr(root, '-') + 1);
     int ready[2];
     assert(pipe2(ready, O_CLOEXEC) == 0);
     pid_t pid = fork();
     assert(pid >= 0);
     if (pid == 0) {
         close(ready[0]);
-        execl("/bin/sleep", MT_UPDATE_PROCESS_NAME, "60", (char *)NULL);
+        execl("/bin/sleep", name, "60", (char *)NULL);
         (void)write_all(ready[1], "x", 1);
         _exit(127);
     }
@@ -212,7 +209,7 @@ static void handoff(bool apk, int manager_status, int init_status, unsigned clos
         "  restart) touch '%s'; echo service-restart-diagnostics >&2;;\n"
         "  *) exit 99;;\nesac\nexit %d\n", started, restarted, init_status);
     script(init, text);
-    pid_t healthy = keep_running ? healthy_daemon() : 0;
+    pid_t healthy = keep_running ? healthy_daemon(root) : 0;
     int notice[2];
     assert(pipe2(notice, O_CLOEXEC) == 0);
     pid_t daemon = fork();
@@ -347,6 +344,9 @@ static void repeated_failure_cleanup(bool apk, int manager_status) {
 }
 
 int main(void) {
+    /* Detached installers would otherwise accumulate under PID 1 on CI
+     * hosts without an init process to reap them. */
+    assert(prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0);
     download_write_failure();
     saved_result_validation();
 #if defined(MT_TEST_ENTWARE_SHELL)
@@ -395,6 +395,8 @@ int main(void) {
     atomic_store(&stopping, true);
     assert(cancel_transfer(NULL, 0, 0, 0, 0) == 1);
     mt_update_shutdown();
+    while (waitpid(-1, NULL, 0) > 0 || errno == EINTR) {}
+    assert(errno == ECHILD);
     puts("system package handoff, parent death, descriptor isolation, failure and cleanup: passed");
     return 0;
 }
