@@ -126,7 +126,7 @@ class TestCIOrchestration(unittest.TestCase):
         self.assertIn("fip-url: ${{ matrix.kn_fip }}", tests)
         self.assertIn("KN_TARGET: ${{ matrix.name }}", tests)
         self.assertIn('--suffix "entware_${KN_TARGET}.ipk"', tests)
-        self.assertRegex(tests, r"spatiumstas/router-emulator@[a-f0-9]{40}\b")
+        self.assertRegex(tests, r"spatiumstas/action-router-emulator@[a-f0-9]{40}\b")
         self.assertEqual(tests.count("if: env.RUN_KEENETIC == 'true'"), 2)
         self.assertIn("PACKAGE: ${{ steps.package_outputs.outputs.package_1_path }}", tests)
         self.assertIn('keenetic-smoke.mjs .build/keenetic/baseline.ipk "$PACKAGE"', tests)

@@ -596,7 +596,7 @@ jobs:
         id: router
         if: env.RUN_KEENETIC == 'true'
         timeout-minutes: 15
-        uses: spatiumstas/router-emulator@3516e3c3f8d68fac02ae3829d5de54354c8b8e3f # v1
+        uses: spatiumstas/action-router-emulator@aa0328f40450126a7a89bade77ee166dee2b9bd9 # v1
         with:
           preset: keenetic-kn-${{ matrix.kn_model }}
           boot-url: ${{ matrix.kn_boot }}
