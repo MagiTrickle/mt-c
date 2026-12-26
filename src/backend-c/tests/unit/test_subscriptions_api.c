@@ -724,7 +724,8 @@ TEST subscription_priority_survives_fetch_sync_compact_save_and_reload(void) {
     synth = mt_app_find_subscription_ruleset_by_id(h->app, id);
     ASSERT(synth);
     ASSERT_EQ(999, mt_ruleset_group(synth)->priority);
-    ASSERT_EQ(3, mt_ruleset_group(synth)->n_rules);
+    ASSERT(mt_ruleset_group(synth)->subscription);
+    ASSERT_EQ(3, mt_ruleset_group(synth)->subscription->n_rules);
     snprintf(body, sizeof(body), "{\"subscriptions\":[{\"id\":\"aabbccdd\","
         "\"name\":\"renamed\",\"url\":\"%s\",\"ruleChanges\":[]}]}", stub_url("/list-updated"));
     ASSERT_EQ(200, do_request("PUT", "/api/v1/subscriptions", body, NULL));

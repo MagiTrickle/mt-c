@@ -507,6 +507,33 @@ static void refresh(size_t iterations, bool reverse)
     mt_subscription_free(sub);
 }
 
+/* A refresh keeps the previous route group alive for rollback. */
+static void route_refresh(size_t iterations, bool mixed)
+{
+    mt_subscription_t *sub = subscription_fixture(100000, NULL, false);
+    if (mixed) {
+        for (size_t i = 1; i < sub->n_rules; i += 2) {
+            char text[64];
+            bool keyword = i % 10 == 1;
+            snprintf(text, sizeof(text), "%s,host%zu.example.org",
+                     keyword ? "DOMAIN-KEYWORD" : "DOMAIN-SUFFIX", i);
+            CHECK(mt_strset(&sub->rules[i]->rule, text) == MT_OK);
+            if (keyword) { CHECK(mt_strset(&sub->rules[i]->type, MT_RULE_WILDCARD) == MT_OK); }
+        }
+    }
+    mt_group_t *live = mt_sub_runtime_group(sub);
+    CHECK(live);
+    begin();
+    for (size_t k = 0; k < iterations; k++) {
+        mt_group_t *next = mt_sub_runtime_group(sub);
+        CHECK(next && same_group(live, next));
+        mt_group_free(next);
+    }
+    end();
+    mt_group_free(live);
+    mt_subscription_free(sub);
+}
+
 static void hosts_done(void *ud, mt_id_t id, mt_err_t err, bool changed)
 {
     (void)id;
@@ -665,6 +692,8 @@ int main(int argc, char **argv)
     CHECK(iterations > 0 && iterations <= 10000000);
     if (!strncmp(mode, "watch", 5)) {
         watches(iterations, strtoul(mode + 5, NULL, 10));
+    } else if (!strcmp(mode, "routes") || !strcmp(mode, "routesmixed")) {
+        route_refresh(iterations, !strcmp(mode, "routesmixed"));
     } else if (!strcmp(mode, "wire")) {
         wire_pair(iterations);
     } else if (!strcmp(mode, "name") || !strcmp(mode, "escaped")) {

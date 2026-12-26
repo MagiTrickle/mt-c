@@ -7,6 +7,7 @@
 #include "magitrickle/match.h"
 #include "magitrickle/dns_cache.h"
 #include "magitrickle/lookup.h"
+#include "magitrickle/subparse.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -246,17 +247,55 @@ static int equivalent_lists(const new4_list_t *want4, const new6_list_t *want6,
     PASS();
 }
 
-static int compare_builders(mt_group_t *group, mt_cache_t *cache, int64_t now) {
+static int compare_projection(mt_group_t *expected, mt_group_t *group,
+                              mt_cache_t *cache, int64_t now) {
     new4_list_t want4 = {0}, got4 = {0}; new6_list_t want6 = {0}, got6 = {0};
-    mt_ruleset_t rs = {.group = group}; mt_err_t err = MT_OK;
+    mt_ruleset_t rs = {.group = expected}; mt_err_t err = MT_OK;
     reference_build_new_lists(&rs, cache, now, &want4, &want6, &err);
     ASSERT_EQ(MT_OK, err);
+    rs.group = group;
     memset(&observed, 0, sizeof(observed));
     sync_build_new_lists(&rs, cache, now, &got4, &got6, &err);
     ASSERT_EQ(MT_OK, err); ASSERT_EQ(0u, observed.live);
     ASSERT(observed.max_live <= 1); ASSERT(observed.max_rules <= 4096);
     CHECK_CALL(equivalent_lists(&want4, &want6, &got4, &got6));
     lists_clear(&want4, &want6); lists_clear(&got4, &got6);
+    PASS();
+}
+
+static int compare_builders(mt_group_t *group, mt_cache_t *cache, int64_t now) {
+    return compare_projection(group, group, cache, now);
+}
+
+TEST retained_subscription_sync_matches_explicit_group(void) {
+    mt_subscription_t *sub = mt_subscription_new();
+    mt_group_t *g = mt_group_new();
+    mt_cache_t *cache = mt_cache_create(0);
+    ASSERT(sub && g && cache);
+    ASSERT_EQ(MT_OK, mt_sub_parse_rules(
+        "DOMAIN-KEYWORD,needle\nDOMAIN-WILDCARD,cdn?.test\nIP-CIDR,192.0.2.0/24\n"
+        "DOMAIN-SUFFIX,zone.test\nDOMAIN,exact.test\nIP-CIDR6,2001:db8::/32\nDOMAIN,off.test",
+        &sub->rules, &sub->n_rules));
+    ASSERT_EQ(7u, sub->n_rules);
+    sub->rules[6]->enable = false;
+    mt_group_t *runtime = mt_sub_runtime_group(sub);
+    mt_subscription_free(sub);
+    ASSERT(runtime);
+    ASSERT(add_rule(g, MT_RULE_WILDCARD, "@mtc:*needle*", true));
+    ASSERT(add_rule(g, MT_RULE_WILDCARD, "@mtc:cdn?.test", true));
+    ASSERT(add_rule(g, MT_RULE_SUBNET, "192.0.2.0/24", true));
+    ASSERT(add_rule(g, MT_RULE_NAMESPACE, "zone.test", true));
+    ASSERT(add_rule(g, MT_RULE_DOMAIN, "exact.test", true));
+    ASSERT(add_rule(g, MT_RULE_SUBNET6, "2001:db8::/32", true));
+    CHECK_CALL(compare_projection(g, runtime, cache, 1000));
+    cache4(cache, "preNEEDLEpost", 1, 60, 1000);
+    cache6(cache, "CDN3.test", 2, 60, 1000);
+    cache4(cache, "sub.zone.test", 3, 60, 1000);
+    cache6(cache, "exact.test", 4, 60, 1000);
+    cache4(cache, "off.test", 5, 60, 1000);
+    CHECK_CALL(compare_projection(g, runtime, cache, 1000));
+    CHECK_CALL(compare_projection(g, runtime, cache, 1061));
+    mt_group_free(runtime); mt_group_free(g); mt_cache_destroy(cache);
     PASS();
 }
 
@@ -795,6 +834,7 @@ int main(int argc, char **argv) {
     mt_log_set_level(MT_LOG_DISABLED);
     RUN_TEST(subnet_masks_cover_each_ipv4_and_ipv6_prefix);
     RUN_TEST(fifty_thousand_subnet_entries_are_indexed_and_ordered);
+    RUN_TEST(retained_subscription_sync_matches_explicit_group);
     RUN_TEST(mixed_rules_keep_alias_expiry_max_ttl_and_static_entries);
     RUN_TEST(namespace_edge_cases_keep_single_rule_semantics);
     RUN_TEST(static_host_keys_keep_first_insertion_and_last_kernel_write_order);

@@ -194,6 +194,28 @@ TEST reordered_subscription_only_advances_last_check(void) {
     fixture_clear(&f); PASS();
 }
 
+TEST identical_full_save_shares_current_rows_without_kernel_changes(void) {
+    fixture_t f; ASSERT(fixture_init(&f));
+    mt_ruleset_t *rs = mt_app_subscription_ruleset_at(f.app, 0);
+    const mt_group_t *group = mt_ruleset_group(rs);
+    size_t before, after;
+    (void)mt_fake_ipset_nl_calls(f.sub, &before);
+    mt_subscription_t **next = calloc(2, sizeof(*next)); ASSERT(next);
+    next[0] = subscription_model("11223344", 1);
+    next[1] = subscription_model("55667788", 9);
+    for (size_t i = 0; i < 2; i++) {
+        ASSERT(next[i]);
+        for (size_t j = 0; j < next[i]->n_rules; j++) {
+            next[i]->rules[j]->id = f.cfg.subscriptions[i]->rules[j]->id;
+        }
+    }
+    ASSERT_EQ(MT_OK, mt_app_replace_subscriptions(f.app, next, 2));
+    ASSERT(group == mt_ruleset_group(rs));
+    ASSERT(group->subscription->rules[0] == f.cfg.subscriptions[0]->rules[0]);
+    (void)mt_fake_ipset_nl_calls(f.sub, &after); ASSERT_EQ(before, after);
+    fixture_clear(&f); PASS();
+}
+
 TEST fetched_subscription_changes_only_its_contents_and_keeps_unrelated_set(void) {
     fixture_t f; ASSERT(fixture_init(&f));
     mt_ruleset_t *old = mt_app_subscription_ruleset_at(f.app, 0);
@@ -392,6 +414,7 @@ int main(int argc, char **argv) {
     RUN_TEST(bulk_group_contents_keep_live_ruleset_and_route);
     RUN_TEST(failed_group_fill_keeps_old_model_and_sets);
     RUN_TEST(reordered_subscription_only_advances_last_check);
+    RUN_TEST(identical_full_save_shares_current_rows_without_kernel_changes);
     RUN_TEST(fetched_subscription_changes_only_its_contents_and_keeps_unrelated_set);
     RUN_TEST(failed_subscription_fill_preserves_live_model_and_old_rules);
     RUN_TEST(failed_batch_restores_rules_and_timestamps_for_all_subscriptions);
