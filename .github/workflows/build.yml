@@ -402,7 +402,15 @@ jobs:
             sdk_phase "Clean mt-c"
             make package/mt-c/clean V=s > "$log_dir/clean.log" 2>&1
             sdk_phase "Compile mt-c"
-            make -j"$jobs" package/mt-c/compile V=s > "$log_dir/build.log" 2>&1
+            # Runtime-only dependencies pull in the kernel, iptables and rpcd.
+            # Use the staged libraries if their SDK package metadata is ready.
+            flags=()
+            if python3 "$GITHUB_WORKSPACE/tools/ci/openwrt-deps-ready.py"; then
+              flags+=(NO_DEPS=1)
+            else
+              sdk_phase "Use full SDK dependency graph"
+            fi
+            make -j"$jobs" package/mt-c/compile "${flags[@]}" V=s > "$log_dir/build.log" 2>&1
             sdk_phase "Package build complete"
           )
 
