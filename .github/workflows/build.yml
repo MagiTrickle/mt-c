@@ -357,7 +357,9 @@ jobs:
               feeds.conf.default feeds.conf
 
             sdk_phase "Update feeds"
-            : > "$log_dir/feeds-update.log"
+            pins="$GITHUB_WORKSPACE/tools/ci/pinned-openwrt-feeds.py"
+            python3 "$pins" prefetch > "$log_dir/feeds-update.log" 2>&1
+            cat "$log_dir/feeds-update.log"
             feeds_updated=false
             for attempt in 1 2 3 4; do
               echo "feeds update attempt $attempt/4" >> "$log_dir/feeds-update.log"
@@ -373,6 +375,7 @@ jobs:
               echo "feeds update failed after 4 attempts" >> "$log_dir/feeds-update.log"
               exit 1
             fi
+            python3 "$pins" verify
             sdk_phase "Install feed recipes"
             ./scripts/feeds install libyaml pcre2 libmnl libcurl libubus libubox rpcd-mod-luci \
               iptables-nft iptables-mod-conntrack-extra kmod-ipt-nat kmod-ipt-ipset ip6tables-nft libatomic \
