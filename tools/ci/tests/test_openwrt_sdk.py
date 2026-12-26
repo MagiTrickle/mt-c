@@ -224,6 +224,58 @@ class SdkTests(unittest.TestCase):
         p = self.work / "calls"
         return [args for cmd, args in map(json.loads, p.read_text().splitlines()) if cmd == name] if p.exists() else []
 
+    def compile_package(self, fail=""):
+        workflow = (ROOT / ".github/workflows/build.yml").read_text()
+        start = workflow.index('            : > "$log_dir/deps-build.log"')
+        end = workflow.index('            sdk_phase "Package build complete"', start)
+        script = """
+            jobs=2
+            sdk_phase() { :; }
+            make() {
+              echo "$*" >&3
+              [[ "$*" != *"$FAIL"* ]]
+            }
+            exec 3>&1
+        """ + workflow[start:end]
+        return subprocess.run(
+            ["bash", "-eu", "-c", script], cwd=self.sdk, text=True, capture_output=True,
+            env={**self.env, "GITHUB_WORKSPACE": str(ROOT), "log_dir": str(self.logs),
+                 "FAIL": fail or "unused"}, timeout=10,
+        )
+
+    def test_only_final_compile_reuses_verified_staging(self):
+        info = self.sdk / "tmp/.packageinfo"
+        info.parent.mkdir()
+        info.write_text("Package: mt-c\nDepends: +libmnl +kmod-ipt-nat\n\n"
+                        "Package: kmod-ipt-nat\n\nPackage: libmnl\nABI-Version: 0\n")
+        abi = self.sdk / "staging_dir/target-test_musl/pkginfo/libmnl.version"
+        abi.parent.mkdir(parents=True)
+        abi.write_text("0\n")
+        result = self.compile_package()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count("NO_DEPS"), 1)
+        self.assertEqual(result.stdout.splitlines()[-1], "-j2 package/mt-c/compile NO_DEPS=1 V=s")
+        for package in ("libubox", "ubus", "yaml", "pcre2", "libmnl", "curl", "libcjson"):
+            self.assertIn(f"package/{package}/compile", result.stdout)
+        for failure in ("package/ubus/compile", "package/mt-c/compile"):
+            failed = self.compile_package(failure)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn(failure, failed.stdout.splitlines()[-1])
+
+        # A missing/stale ABI or an unresolved runtime recipe needs the full graph.
+        abi.write_text("1\n")
+        stale = self.compile_package()
+        abi.unlink()
+        missing = self.compile_package()
+        abi.write_text("0\n")
+        info.write_text(info.read_text().replace("+kmod-ipt-nat", "+missing"))
+        unknown = self.compile_package()
+        info.unlink()
+        for result in (stale, missing, unknown, self.compile_package()):
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("NO_DEPS", result.stdout)
+            self.assertEqual(result.stdout.splitlines()[-1], "-j2 package/mt-c/compile V=s")
+
     def test_valid_download_does_not_build(self):
         self.download()
         self.assertTrue((self.sdk / "openwrt-sdk-fixture/Makefile").exists())
