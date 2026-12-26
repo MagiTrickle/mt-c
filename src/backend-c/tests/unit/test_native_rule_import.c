@@ -214,15 +214,64 @@ TEST typed_cache_restore_and_runtime(void)
     mt_group_t *group = mt_sub_runtime_group(sub);
     ASSERT(group != NULL);
     ASSERT(group->enable);
-    ASSERT_STR_EQ("openai", group->rules[0]->rule);
-    ASSERT_STR_EQ("openai", group->rules[1]->rule);
-    ASSERT_STR_EQ("namespace", group->rules[1]->type);
-    ASSERT_STR_EQ("@mtc:*.example.com", group->rules[2]->rule);
-    ASSERT_STR_EQ("wildcard", group->rules[2]->type);
-    ASSERT_STR_EQ("192.0.2.0/24", group->rules[3]->rule);
+    ASSERT(group->subscription && !group->rules && !group->n_rules);
+    ASSERT_EQ(4u, group->subscription->n_rules);
+    for (size_t i = 0; i < sub->n_rules; i++) {
+        ASSERT(group->subscription->rules[i] == sub->rules[i]);
+    }
+    const char *expected[] = {"openai", "openai", "@mtc:*.example.com", "192.0.2.0/24"};
+    for (size_t i = 0; i < 4; i++) {
+        char *owned;
+        const char *pattern = mt_sub_pattern_view(group->subscription->rules[i], &owned);
+        ASSERT_STR_EQ(expected[i], pattern);
+        ASSERT_EQ(i == 2, owned != NULL);
+        free(owned);
+    }
+    ASSERT_STR_EQ("namespace", group->subscription->rules[1]->type);
+    ASSERT_STR_EQ("wildcard", group->subscription->rules[2]->type);
     ASSERT_STR_EQ("DOMAIN-KEYWORD,openai", sub->rules[1]->rule);
     mt_group_free(group);
     mt_subscription_free(sub);
+    PASS();
+}
+
+TEST runtime_rows_survive_overrides_and_rollback(void)
+{
+    mt_subscription_t *s = mt_subscription_new();
+    ASSERT(s);
+    ASSERT_EQ(MT_OK, mt_sub_parse_rules("a.test,*.b.test", &s->rules, &s->n_rules));
+    ASSERT_EQ(2u, s->n_rules);
+    mt_group_t *before = mt_sub_runtime_group(s);
+    ASSERT(before);
+    ASSERT_EQ(MT_OK, mt_subscription_override_set(s, "a.test", "domain", 0));
+    ASSERT_EQ(MT_OK, mt_subscription_apply_overrides(s, s->rules, s->n_rules));
+    mt_group_t *after = mt_sub_runtime_group(s);
+    ASSERT(after);
+    ASSERT(before->subscription->rules[1] == after->subscription->rules[1]);
+    ASSERT(before->subscription->rules[0] != after->subscription->rules[0]);
+    mt_subscription_free(s);
+
+    const mt_sub_rule_t *saved = before->subscription->rules[0];
+    const mt_sub_rule_t *edited = after->subscription->rules[0];
+    ASSERT(mt_id_equal(saved->id, edited->id));
+    ASSERT(saved->enable && !edited->enable);
+    ASSERT_STR_EQ("namespace", saved->type);
+    ASSERT_STR_EQ("domain", edited->type);
+    mt_group_free(after);
+    ASSERT_STR_EQ("*.b.test", before->subscription->rules[1]->rule);
+    mt_group_free(before);
+    PASS();
+}
+
+TEST runtime_group_rolls_back_partial_row_retention(void)
+{
+    mt_sub_rule_t a = {.type = "domain", .rule = "first.test"};
+    mt_sub_rule_t b = {.type = "domain", .rule = "second.test", .extra_refs = UINT16_MAX};
+    mt_sub_rule_t *rows[] = {&a, &b};
+    mt_subscription_t s = {.rules = rows, .n_rules = 2};
+    ASSERT(mt_sub_runtime_group(&s) == NULL);
+    ASSERT_EQ(0u, a.extra_refs);
+    ASSERT_EQ(UINT16_MAX, b.extra_refs);
     PASS();
 }
 
@@ -286,6 +335,8 @@ int main(int argc, char **argv)
     RUN_TEST(typed_import_skips_invalid_records);
     RUN_TEST(typed_import_keeps_operational_errors_atomic);
     RUN_TEST(typed_cache_restore_and_runtime);
+    RUN_TEST(runtime_rows_survive_overrides_and_rollback);
+    RUN_TEST(runtime_group_rolls_back_partial_row_retention);
     RUN_TEST(typed_refresh_stable_ids_with_skipped_records);
     RUN_TEST(legacy_list_unchanged);
     GREATEST_MAIN_END();

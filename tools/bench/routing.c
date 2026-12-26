@@ -533,6 +533,46 @@ static void refresh(size_t iterations, bool reverse)
     mt_subscription_free(sub);
 }
 
+/* A refresh keeps the previous route group alive for rollback. */
+static void route_refresh(size_t iterations, const char *mode)
+{
+    mt_subscription_t *sub = subscription_fixture(100000, NULL, false);
+    if (strcmp(mode, "routes")) {
+        for (size_t i = 1; i < sub->n_rules; i += 2) {
+            char text[64];
+            bool keyword = i % 10 == 1;
+            snprintf(text, sizeof(text), "%s,host%zu.example.org",
+                     keyword ? "DOMAIN-KEYWORD" : "DOMAIN-SUFFIX", i);
+            CHECK(mt_strset(&sub->rules[i]->rule, text) == MT_OK);
+            if (keyword) { CHECK(mt_strset(&sub->rules[i]->type, MT_RULE_WILDCARD) == MT_OK); }
+        }
+    }
+    mt_group_t *live = mt_sub_runtime_group(sub);
+    CHECK(live);
+    bool empty = !strcmp(mode, "routesempty");
+    mt_cache_t *cache = mt_cache_create(0);
+    CHECK(cache);
+    begin();
+    for (size_t k = 0; k < iterations; k++) {
+        if (empty) {
+            mt_ruleset_t rs = {.group = live};
+            new4_list_t v4 = {0};
+            new6_list_t v6 = {0};
+            mt_err_t err;
+            sync_build_new_lists(&rs, cache, 1000, &v4, &v6, &err);
+            CHECK(err == MT_OK && !v4.n && !v6.n);
+            continue;
+        }
+        mt_group_t *next = mt_sub_runtime_group(sub);
+        CHECK(next && same_group(live, next));
+        mt_group_free(next);
+    }
+    end();
+    mt_cache_destroy(cache);
+    mt_group_free(live);
+    mt_subscription_free(sub);
+}
+
 static void hosts_done(void *ud, mt_id_t id, mt_err_t err, bool changed)
 {
     (void)id;
@@ -691,6 +731,8 @@ int main(int argc, char **argv)
     CHECK(iterations > 0 && iterations <= 10000000);
     if (!strncmp(mode, "watch", 5)) {
         watches(iterations, strtoul(mode + 5, NULL, 10));
+    } else if (!strcmp(mode, "routes") || !strcmp(mode, "routesmixed") || !strcmp(mode, "routesempty")) {
+        route_refresh(iterations, mode);
     } else if (!strcmp(mode, "wire")) {
         wire_pair(iterations);
     } else if (!strcmp(mode, "name") || !strcmp(mode, "escaped")) {

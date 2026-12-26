@@ -4,7 +4,6 @@
 #include <string.h>
 
 #include "magitrickle/sub_runtime.h"
-#include "magitrickle/subparse.h"
 
 static void group_snapshot_free(mt_group_snapshot_t *g)
 {
@@ -75,14 +74,8 @@ mt_ruleset_snapshot_t *mt_ruleset_snapshot_build(const mt_config_t *cfg)
         for (size_t j = 0; j < sub->n_rules; j++) {
             const mt_sub_rule_t *r = sub->rules[j];
             if (!r->enable) { continue; }
-            char *converted = NULL;
-            const char *pattern;
-            if (strcmp(r->type, MT_RULE_WILDCARD) == 0) {
-                converted = mt_sub_rule_runtime_pattern(r->rule, r->type);
-                pattern = converted;
-            } else {
-                pattern = mt_sub_rule_pattern(r->rule);
-            }
+            char *converted;
+            const char *pattern = mt_sub_pattern_view(r, &converted);
             if (!pattern) { goto fail; }
             mt_err_t err = mt_matcher_add_rule(m, r->type, pattern, r->id);
             free(converted);

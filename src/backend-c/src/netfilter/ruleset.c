@@ -13,6 +13,7 @@
 #include "magitrickle/lookup.h"
 #include "magitrickle/match.h"
 #include "magitrickle/profiles.h"
+#include "magitrickle/sub_runtime.h"
 #include "subnet.h"
 
 struct mt_ruleset {
@@ -353,17 +354,38 @@ static void sync_build_new_lists(mt_ruleset_t *rs, mt_cache_t *cache, int64_t no
     const mt_group_t *g = rs->group;
     mt_matcher_t *matcher = NULL;
     size_t n_indexed = 0;
-    for (size_t i = 0; i < g->n_rules && *err == MT_OK; i++) {
-        const mt_rule_t *rule = g->rules[i];
-        if (!rule->enable) { continue; }
+    const mt_subscription_t *sub = g->subscription;
+    size_t count = sub ? sub->n_rules : g->n_rules;
+    /* The loop owns the cache throughout this pass. With no names, only
+     * static subnets contribute and dynamic payloads need no conversion. */
+    const bool have_names = cache && mt_cache_domain_count(cache) != 0;
+    char *converted = NULL;
+    for (size_t i = 0; i < count && *err == MT_OK; i++) {
+        const char *type, *pattern;
+        if (sub) {
+            const mt_sub_rule_t *r = sub->rules[i];
+            if (!r->enable) { continue; }
+            type = r->type;
+        } else {
+            const mt_rule_t *r = g->rules[i];
+            if (!r->enable) { continue; }
+            type = r->type;
+        }
 
-        bool subnet4 = strcmp(rule->type, MT_RULE_SUBNET) == 0;
-        bool subnet6 = strcmp(rule->type, MT_RULE_SUBNET6) == 0;
+        bool subnet4 = strcmp(type, MT_RULE_SUBNET) == 0;
+        bool subnet6 = !subnet4 && strcmp(type, MT_RULE_SUBNET6) == 0;
+        if (!have_names && !subnet4 && !subnet6) { continue; }
+        if (sub) {
+            if (converted) { free(converted); }
+            pattern = mt_sub_pattern_view(sub->rules[i], &converted);
+            if (!pattern) { *err = MT_ERR_NOMEM; break; }
+        } else {
+            pattern = g->rules[i]->rule;
+        }
         /* The aggregate trie strips a leading dot from a namespace pattern;
          * the legacy single-rule suffix matcher does not. Preserve sync's
          * existing semantics for those patterns instead of changing matching. */
-        bool legacy_namespace = strcmp(rule->type, MT_RULE_NAMESPACE) == 0 &&
-                                rule->rule[0] == '.';
+        bool legacy_namespace = pattern[0] == '.' && strcmp(type, MT_RULE_NAMESPACE) == 0;
         if (subnet4 || subnet6 || legacy_namespace || n_indexed == SYNC_MATCH_RULES) {
             /* Static /32 and /128 keys differ from DNS's implicit-host cidr=0
              * in these lists, though the kernel treats them as the same host.
@@ -376,7 +398,7 @@ static void sync_build_new_lists(mt_ruleset_t *rs, mt_cache_t *cache, int64_t no
 
         if (subnet4) {
             mt_ipv4_subnet_t subnet;
-            if (!parse_ipv4_rule(rule->rule, &subnet)) { continue; }
+            if (!parse_ipv4_rule(pattern, &subnet)) { continue; }
             if (subnet.cidr == 0) {
                 /* CIDR zero denotes a host in ipset. Cover /0 with two /1s. */
                 mt_ipv4_subnet_t a = {.addr = {0x00, 0, 0, 0}, .cidr = 1};
@@ -391,7 +413,7 @@ static void sync_build_new_lists(mt_ruleset_t *rs, mt_cache_t *cache, int64_t no
 
         if (subnet6) {
             mt_ipv6_subnet_t subnet;
-            if (!parse_ipv6_rule(rule->rule, &subnet)) { continue; }
+            if (!parse_ipv6_rule(pattern, &subnet)) { continue; }
             if (subnet.cidr == 0) {
                 mt_ipv6_subnet_t a = {0};
                 a.cidr = 1;
@@ -410,10 +432,8 @@ static void sync_build_new_lists(mt_ruleset_t *rs, mt_cache_t *cache, int64_t no
          * A direct lookup follows CNAMEs with the normal TTL checks. Like
          * other dynamic matches this may commute within a block, but never
          * across a static subnet (flushed above). */
-        if (strcmp(rule->type, MT_RULE_DOMAIN) == 0) {
-            if (mt_cache_domain_count(cache)) {
-                *err = sync_collect_addresses(cache, rule->rule, now, new4, new6);
-            }
+        if (strcmp(type, MT_RULE_DOMAIN) == 0) {
+            *err = sync_collect_addresses(cache, pattern, now, new4, new6);
             continue;
         }
 
@@ -423,9 +443,8 @@ static void sync_build_new_lists(mt_ruleset_t *rs, mt_cache_t *cache, int64_t no
             *err = mt_cache_view_domains(cache, &names);
             if (*err != MT_OK) { break; }
         }
-        if (names.n == 0) { continue; }
         if (legacy_namespace) {
-            mt_rule_matcher_t *rm = mt_rule_matcher_new(rule->type, rule->rule);
+            mt_rule_matcher_t *rm = mt_rule_matcher_new(type, pattern);
             if (!rm) {
                 *err = MT_ERR_NOMEM;
                 break;
@@ -442,7 +461,7 @@ static void sync_build_new_lists(mt_ruleset_t *rs, mt_cache_t *cache, int64_t no
             matcher = mt_matcher_new();
             if (!matcher) { *err = MT_ERR_NOMEM; break; }
         }
-        *err = mt_matcher_add(matcher, rule->type, rule->rule);
+        *err = mt_matcher_add(matcher, type, pattern);
         n_indexed++;
     }
 
@@ -450,6 +469,7 @@ static void sync_build_new_lists(mt_ruleset_t *rs, mt_cache_t *cache, int64_t no
         *err = sync_flush_matches(&matcher, &names, cache, now, new4, new6);
     }
     mt_matcher_free(matcher);
+    free(converted);
     mt_cache_release_names(&names);
 }
 

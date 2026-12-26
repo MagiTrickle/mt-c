@@ -1,5 +1,3 @@
-/* See sub_runtime.h. Port of subscriptions/runtime_rule_sets.go's
- * subscriptionAsRuntimeRuleSet. */
 #include "magitrickle/sub_runtime.h"
 
 #include <stdio.h>
@@ -43,27 +41,21 @@ mt_group_t *mt_sub_runtime_group(const mt_subscription_t *sub) {
     }
     g->enable = mt_sub_runtime_enabled(sub);
 
-    for (size_t i = 0; i < sub->n_rules; i++) {
-        const mt_sub_rule_t *sr = sub->rules[i];
-        mt_rule_t *r = mt_rule_new();
-        if (!r) {
-            mt_group_free(g);
-            return NULL;
-        }
-        r->id = sr->id;
-        mt_err_t err = mt_strset(&r->name, "");
-        if (err == MT_OK) { err = mt_strset(&r->type, sr->type); }
-        if (err == MT_OK) {
-            /* mt_rule_new() zero-initializes and owns these fields. */
-            r->rule = mt_sub_rule_runtime_pattern(sr->rule, sr->type);
-            if (!r->rule) { err = MT_ERR_NOMEM; }
-        }
-        r->enable = sr->enable;
-        if (err != MT_OK || mt_group_add_rule(g, r) != MT_OK) {
-            mt_rule_free(r);
-            mt_group_free(g);
-            return NULL;
-        }
+    g->subscription = mt_subscription_new();
+    if (!g->subscription || mt_subscription_share_rules(g->subscription, sub) != MT_OK) {
+        mt_group_free(g);
+        return NULL;
     }
     return g;
+}
+
+const char *mt_sub_pattern_view(const mt_sub_rule_t *r, char **owned)
+{
+    *owned = NULL;
+    const char *pattern = mt_sub_rule_pattern(r->rule);
+    if (pattern != r->rule && strcmp(r->type, MT_RULE_WILDCARD) == 0) {
+        *owned = mt_sub_rule_runtime_pattern(r->rule, r->type);
+        return *owned;
+    }
+    return pattern;
 }

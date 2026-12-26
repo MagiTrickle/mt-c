@@ -58,6 +58,7 @@ typedef struct mt_group {
     bool enable;
     bool from_subscription; /* runtime only; user groups default to false */
     uint16_t priority;
+    struct mt_subscription *subscription; /* retained rows for synthesized groups only */
     mt_rule_t **rules;
     size_t n_rules;
     uint64_t rules_revision; /* runtime only, zero until a compact client reads this list */
