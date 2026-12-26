@@ -17,6 +17,7 @@ typedef struct mt_source_key {
 static inline mt_source_key_t mt_hosts_key(const void *array, size_t i)
 {
     mt_hosts_record_t *const *rows = array;
+    if (!rows || !rows[i]) { return (mt_source_key_t){0}; }
     return (mt_source_key_t){rows[i]->rule, rows[i]->address};
 }
 
@@ -40,8 +41,10 @@ static inline size_t mt_source_index_row(mt_source_index_t *index, const void *r
         size_t entry = index->rows[slot], row = entry & mask;
         if ((entry & ~mask) == (hash & ~mask)) {
             mt_source_key_t other = index->key_at(rows, row - 1);
-            if (!strcmp(other.rule, key.rule) &&
-                (!key.address || !strcmp(other.address, key.address))) { return row; }
+            if (other.rule && !strcmp(other.rule, key.rule) &&
+                (!key.address || (other.address && !strcmp(other.address, key.address)))) {
+                return row;
+            }
         }
         slot = (slot + 1) & mask;
     }

@@ -485,7 +485,7 @@ static mt_err_t canonical_typed_record(char *line, size_t size, const char **typ
 static mt_source_key_t sub_key(const void *array, size_t i)
 {
     mt_sub_rule_t *const *rows = array;
-    return (mt_source_key_t){.rule = rows[i] ? rows[i]->rule : NULL};
+    return (mt_source_key_t){.rule = rows && rows[i] ? rows[i]->rule : NULL};
 }
 
 typedef struct parse_state {
