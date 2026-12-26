@@ -92,7 +92,8 @@ class TestCIOrchestration(unittest.TestCase):
         both = "env.RUN_OPENWRT == 'true' || env.RUN_KEENETIC == 'true'"
         self.assertIn("submodules: ${{ " + both + " }}", build)
         self.assertIn("if: " + both + "\n        uses: ./src/frontend", build)
-        self.assertEqual(build.count("if: env.RUN_OPENWRT == 'true'"), 4)
+        self.assertEqual(build.count("if: " + both), 2)
+        self.assertEqual(build.count("if: env.RUN_OPENWRT == 'true'"), 5)
         self.assertIn("--baseline-package", build)
         self.assertIn("tools/ci/router-emulator-smoke.py", build)
         self.assertIn("Prepare published baseline and current WebUI update candidate", build)
@@ -111,7 +112,9 @@ class TestCIOrchestration(unittest.TestCase):
         self.assertIn("PRESET: cudy-${{ matrix.cudy_model }}", build)
         self.assertIn("PROFILE: cudy_${{ matrix.cudy_model }}", build)
         self.assertNotIn("matrix.openwrt_version ==", build)
-        self.assertIn("playwright install --with-deps --only-shell chromium", build)
+        self.assertNotIn("playwright install", build)
+        self.assertIn("command -v google-chrome || command -v chromium", build)
+        self.assertIn('echo "CHROME_PATH=$chrome_path" >> "$GITHUB_ENV"', build)
         self.assertIn("Upload router-emulator smoke evidence", build)
 
     def test_emulators_run_in_the_matching_package_job_without_matrix_barrier(self):
@@ -339,7 +342,6 @@ esac
             self.assertIn("uses: ./src/frontend\n", content)
             for duplicate in ("setup-bun", "bun install", "bun run build", "setup-node", "setup-deno", "npm ci", "npx "):
                 self.assertNotIn(duplicate, content)
-        self.assertIn("bun x --bun --no-install playwright", workflow("build.yml"))
 
 
     def test_release_source_guard_rejects_a_different_or_missing_tag(self):

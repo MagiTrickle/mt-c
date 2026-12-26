@@ -609,6 +609,13 @@ jobs:
         if: env.RUN_OPENWRT == 'true' || env.RUN_KEENETIC == 'true'
         uses: ./src/frontend
 
+      - name: Locate the runner browser
+        if: env.RUN_OPENWRT == 'true' || env.RUN_KEENETIC == 'true'
+        run: |
+          chrome_path="$(command -v google-chrome || command -v chromium)"
+          test -x "$chrome_path"
+          echo "CHROME_PATH=$chrome_path" >> "$GITHUB_ENV"
+
       - name: Test Keenetic upgrade, NDM recovery, RCI and WebUI
         if: env.RUN_KEENETIC == 'true'
         timeout-minutes: 15
@@ -625,8 +632,6 @@ jobs:
           python3 tools/ci/router_emulator_updates.py --destination .build/keenetic \
             --suffix "entware_${KN_TARGET}.ipk" --before-version "$PKG_VERSION" --before-revision "$PKG_REVISION"
           unset GITHUB_TOKEN
-          export CHROME_PATH="$(command -v google-chrome || command -v chromium)"
-          test -x "$CHROME_PATH"
           node tools/ci/keenetic-smoke.mjs .build/keenetic/baseline.ipk "$PACKAGE"
 
       # Boot the declared OpenWrt 24.10/opkg and 25.12/apk versions using the exact
@@ -690,7 +695,6 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mtd-utils unzip openssl
-          (cd src/frontend && bun x --bun --no-install playwright install --with-deps --only-shell chromium)
 
           test_root="$GITHUB_WORKSPACE/.build/router-emulator-smoke"
           mkdir -p "$test_root"
