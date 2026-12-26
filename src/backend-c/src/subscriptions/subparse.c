@@ -344,6 +344,13 @@ static bool line_comment(const char *line)
     return *line == '#' || *line == ';' || (line[0] == '/' && line[1] == '/');
 }
 
+static bool typed_record(const char *line, const char *comma)
+{
+    if (!comma) { return false; }
+    while (comma > line && isspace((unsigned char)comma[-1])) { comma--; }
+    return looks_typed(line, (size_t)(comma - line));
+}
+
 /* This scan only guards ambiguous unknown TYPE,value lines. It must not
  * select a tokenizer for the entire source or inspect comment payloads. */
 static bool has_typed_records(const char *list)
@@ -355,11 +362,7 @@ static bool has_typed_records(const char *list)
         while (line < end && isspace((unsigned char)*line)) { line++; }
         if (line < end && !line_comment(line)) {
             const char *comma = memchr(line, ',', (size_t)(end - line));
-            if (comma) {
-                const char *name_end = comma;
-                while (name_end > line && isspace((unsigned char)name_end[-1])) { name_end--; }
-                if (looks_typed(line, (size_t)(name_end - line))) { return true; }
-            }
+            if (typed_record(line, comma)) { return true; }
         }
         line = *end ? end + 1 : end;
     }
@@ -404,8 +407,7 @@ static bool typed_ip_family(const char *value, bool *ipv6)
 /* Input is one mutable physical line. Regex payloads are intentionally kept
  * whole, including commas (quantifiers, classes and literal commas): the
  * supported regex form is TYPE,expression, not an inline policy rule. */
-static mt_err_t canonical_typed_record(char *line, char *out, size_t out_size,
-                                       const char **type)
+static mt_err_t canonical_typed_record(char *line, size_t size, const char **type)
 {
     char *comma = strchr(line, ',');
     if (!comma) { return MT_ERR_INVAL; }
@@ -467,13 +469,14 @@ static mt_err_t canonical_typed_record(char *line, char *out, size_t out_size,
         return MT_ERR_INVAL;
     }
     size_t name_len = strlen(canonical), value_len = strlen(value);
-    if (name_len + 1 + value_len >= out_size) { return MT_ERR_LIMIT; }
-    memcpy(out, canonical, name_len);
-    out[name_len] = ',';
-    memcpy(out + name_len + 1, value, value_len + 1);
+    if (name_len + 1 + value_len >= size) { return MT_ERR_LIMIT; }
+    /* Expanding HOST to DOMAIN may move the payload to the right. */
+    memmove(line + name_len + 1, value, value_len + 1);
+    memcpy(line, canonical, name_len);
+    line[name_len] = ',';
     if (!regex) {
         for (size_t i = name_len + 1; i < name_len + 1 + value_len; i++) {
-            out[i] = ascii_lower(out[i]);
+            line[i] = ascii_lower(line[i]);
         }
     }
     return MT_OK;
@@ -531,7 +534,6 @@ typedef struct parse_state {
 
 static mt_err_t append_parsed_rule(parse_state_t *state, const char *text, const char *type)
 {
-    if (strlen(text) > MT_SUB_MAX_LINE_BYTES) { return MT_ERR_LIMIT; }
     if (state->n == MT_SUB_MAX_RULES) {
         return index_rule(&state->seen, state->rules, text, 0) ? MT_OK : MT_ERR_LIMIT;
     }
@@ -579,23 +581,46 @@ static const char *mixed_plain_type(const char *text)
     return *type ? type : NULL;
 }
 
-static mt_err_t parse_plain_line(parse_state_t *state, char *line, bool mixed,
-                                 const atomic_bool *cancel)
+/* Work on one bounded record at a time. Physical legacy CSV lines and
+ * comments may be longer than a record, so split them before copying. */
+static mt_err_t parse_line(parse_state_t *state, const char *line, const char *end,
+                           bool mixed, const atomic_bool *cancel)
 {
-    size_t line_len = strlen(line);
-    bool first = true, comma_list = strchr(line, ',') != NULL;
-    char *save = NULL;
-    for (char *token = strtok_r(line, ",", &save); token;
-         token = strtok_r(NULL, ",", &save)) {
+    while (line < end && isspace((unsigned char)*line)) { line++; }
+    if (line >= end || line_comment(line)) { return MT_OK; }
+    while (end > line && isspace((unsigned char)end[-1])) { end--; }
+    size_t len = (size_t)(end - line);
+    const char *comma = memchr(line, ',', len);
+    char text[MT_SUB_MAX_LINE_BYTES + 1];
+    if (typed_record(line, comma)) {
+        if (len > MT_SUB_MAX_LINE_BYTES) { return MT_ERR_LIMIT; }
+        memcpy(text, line, len);
+        text[len] = '\0';
+        const char *type = NULL;
+        mt_err_t err = canonical_typed_record(text, sizeof(text), &type);
+        /* Unsupported records never fall back to tokenization. */
+        if (err == MT_ERR_INVAL) { return MT_OK; }
+        return err == MT_OK ? append_parsed_rule(state, text, type) : err;
+    }
+
+    bool first = true;
+    const char *start = line;
+    while (start < end) {
         if (canceled(cancel)) { return MT_ERR_CANCELED; }
-        char *text = trim(token);
-        if (!*text || *text == '#') { continue; }
-        /* Bound each legacy entry, not an entire comma-separated list. */
-        if (strlen(text) > MT_SUB_MAX_LINE_BYTES) { return MT_ERR_LIMIT; }
-        if (mixed && first && comma_list && !unambiguous_plain_head(text)) {
-            /* Unknown/malformed record: its payload must never fall back to
-             * individual legacy rules. Keep the whole-record size limit. */
-            return line_len > MT_SUB_MAX_LINE_BYTES ? MT_ERR_LIMIT : MT_OK;
+        const char *stop = start == line ? comma : memchr(start, ',', (size_t)(end - start));
+        if (!stop) { stop = end; }
+        const char *token = start;
+        start = stop == end ? end : stop + 1;
+        while (token < stop && isspace((unsigned char)*token)) { token++; }
+        if (token == stop || *token == '#') { continue; }
+        while (stop > token && isspace((unsigned char)stop[-1])) { stop--; }
+        size_t n = (size_t)(stop - token);
+        if (n > MT_SUB_MAX_LINE_BYTES) { return MT_ERR_LIMIT; }
+        memcpy(text, token, n);
+        text[n] = '\0';
+        if (mixed && first && comma && !unambiguous_plain_head(text)) {
+            /* Skip unknown record payloads as a whole, with the original limit. */
+            return len > MT_SUB_MAX_LINE_BYTES ? MT_ERR_LIMIT : MT_OK;
         }
         first = false;
         const char *type = mixed ? mixed_plain_type(text) : NULL;
@@ -612,49 +637,19 @@ mt_err_t mt_sub_parse_rules_cancel(const char *list, mt_sub_rule_t ***out_rules,
     if (!list) { return MT_ERR_INVAL; }
     if (canceled(cancel)) { return MT_ERR_CANCELED; }
     if (strncmp(list, "\xef\xbb\xbf", 3) == 0) { list += 3; }
-    bool mixed = has_typed_records(list);
-    char *copy = strdup(list);
-    if (!copy) { return MT_ERR_NOMEM; }
+    bool mixed = strchr(list, ',') && has_typed_records(list);
     parse_state_t state = {0};
     mt_err_t err = MT_OK;
-    char canonical[MT_SUB_MAX_LINE_BYTES + 1];
-    for (char *line = copy; line && *line;) {
+    for (const char *line = list; *line;) {
         if (canceled(cancel)) { err = MT_ERR_CANCELED; break; }
-        char *end = strpbrk(line, "\r\n"), *next = NULL;
-        if (end) {
-            next = end + 1;
-            if (*end == '\r' && *next == '\n') { next++; }
-            *end = '\0';
-        }
-        char *text = trim(line);
-        /* Comments own their physical line, including all comma-separated
-         * tails. Ignore them before type detection, splitting or size checks. */
-        if (*text && !line_comment(text)) {
-            const char *comma = strchr(text, ',');
-            const char *name_end = comma;
-            while (name_end && name_end > text && isspace((unsigned char)name_end[-1])) {
-                name_end--;
-            }
-            if (comma && looks_typed(text, (size_t)(name_end - text))) {
-                if (strlen(text) > MT_SUB_MAX_LINE_BYTES) { err = MT_ERR_LIMIT; break; }
-                const char *type = NULL;
-                err = canonical_typed_record(text, canonical, sizeof(canonical), &type);
-                if (err == MT_ERR_INVAL) {
-                    /* Unsupported or malformed record: silently skip the WHOLE
-                     * line, never reinterpret its payload through legacy parsing. */
-                    err = MT_OK;
-                } else if (err == MT_OK) {
-                    err = append_parsed_rule(&state, canonical, type);
-                }
-            } else {
-                err = parse_plain_line(&state, text, mixed, cancel);
-            }
-            if (err != MT_OK) { break; }
-        }
-        line = next;
+        const char *end = line + strcspn(line, "\r\n");
+        err = parse_line(&state, line, end, mixed, cancel);
+        if (err != MT_OK) { break; }
+        if (*end == '\r' && end[1] == '\n') { end++; }
+        line = *end ? end + 1 : end;
     }
     if (err == MT_OK && canceled(cancel)) { err = MT_ERR_CANCELED; }
-    free(state.seen.rows); mt_id_set_clear(&state.pool.used); free(copy);
+    free(state.seen.rows); mt_id_set_clear(&state.pool.used);
     if (err != MT_OK) { mt_sub_rules_free(state.rules, state.n); return err; }
     *out_rules = state.rules; *out_n = state.n;
     return MT_OK;
