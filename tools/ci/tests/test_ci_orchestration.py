@@ -271,6 +271,17 @@ esac
             self.assertLess(build.index(check), upload_position)
 
 
+    def test_only_shared_version_resolution_fetches_history(self):
+        assets = workflow("build-frontend.yml")
+        version, bundle = assets.split("\n  bundle:\n", 1)
+        self.assertIn("fetch-depth: 0", version)
+        self.assertIn("fetch-tags: true", version)
+        self.assertIn("_return_export_dynamic_env", version)
+        for checkout in (workflow("build.yml"), bundle):
+            self.assertNotIn("fetch-depth: 0", checkout)
+            self.assertNotIn("_return_export_dynamic_env", checkout)
+            self.assertIn("name: frontend-version", checkout)
+
     def test_every_package_uses_the_shared_platform_bundle(self):
         build = workflow("build.yml")
         self.assertNotIn("make build_frontend", build)
