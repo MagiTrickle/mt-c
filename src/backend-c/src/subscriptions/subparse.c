@@ -1,9 +1,9 @@
 #define PCRE2_CODE_UNIT_WIDTH 8
 
 #include "magitrickle/subparse.h"
-#include "magitrickle/domain_hash.h"
 #include "magitrickle/id_pool.h"
 #include "magitrickle/lookup.h"
+#include "magitrickle/source_index.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -482,74 +482,36 @@ static mt_err_t canonical_typed_record(char *line, size_t size, const char **typ
     return MT_OK;
 }
 
-/* Rule strings live longer than this temporary index. Keep one-based row
- * numbers in the low bits and reject most collisions with the spare hash
- * bits. Reacquire the array on each call since its storage can move. */
-typedef struct rule_index {
-    size_t *rows;
-    size_t cap;
-} rule_index_t;
-
-/* Return the first matching row or zero. On a miss optionally add a row. */
-static size_t index_rule(rule_index_t *index, mt_sub_rule_t **rules,
-                         const char *text, size_t add)
+static mt_source_key_t sub_key(const void *array, size_t i)
 {
-    size_t mask = index->cap - 1, hash = mt_domain_hash(text);
-    size_t slot = hash & mask;
-    while (index->rows[slot]) {
-        size_t entry = index->rows[slot], row = entry & mask;
-        if ((entry & ~mask) == (hash & ~mask) && !strcmp(rules[row - 1]->rule, text)) {
-            return row;
-        }
-        slot = (slot + 1) & mask;
-    }
-    if (add) { index->rows[slot] = (hash & ~mask) | add; }
-    return 0;
-}
-
-static mt_err_t index_rules(rule_index_t *index, mt_sub_rule_t **rules, size_t n, size_t reserve)
-{
-    size_t cap = 32;
-    while (cap / 2 < reserve) {
-        if (cap > SIZE_MAX / 2 / sizeof(*index->rows)) { return MT_ERR_NOMEM; }
-        cap *= 2;
-    }
-    size_t *rows = calloc(cap, sizeof(*rows));
-    if (!rows) { return MT_ERR_NOMEM; }
-    free(index->rows);
-    *index = (rule_index_t){rows, cap};
-    for (size_t i = 0; i < n; i++) {
-        if (!rules[i] || !rules[i]->rule || !*rules[i]->rule) { continue; }
-        index_rule(index, rules, rules[i]->rule, i + 1);
-    }
-    return MT_OK;
+    mt_sub_rule_t *const *rows = array;
+    return (mt_source_key_t){.rule = rows[i] ? rows[i]->rule : NULL};
 }
 
 typedef struct parse_state {
     mt_sub_rule_t **rules;
     size_t n;
-    rule_index_t seen;
+    mt_source_index_t seen;
     mt_id_pool_t pool;
 } parse_state_t;
 
 static mt_err_t append_parsed_rule(parse_state_t *state, const char *text, const char *type)
 {
-    if (state->n == MT_SUB_MAX_RULES) {
-        return index_rule(&state->seen, state->rules, text, 0) ? MT_OK : MT_ERR_LIMIT;
-    }
-    if (state->n == state->seen.cap / 2) {
-        if (state->n && index_rule(&state->seen, state->rules, text, 0)) { return MT_OK; }
-        mt_err_t err = index_rules(&state->seen, state->rules, state->n, state->n + 1);
-        if (err != MT_OK) { return err; }
+    size_t old_cap = state->seen.cap;
+    mt_source_key_t key = {.rule = text};
+    bool inserted;
+    mt_err_t err = mt_source_index_append(&state->seen, state->rules, key, state->n,
+                                          MT_SUB_MAX_RULES, &inserted);
+    if (err != MT_OK || !inserted) { return err; }
+    if (old_cap != state->seen.cap) {
         mt_sub_rule_t **grown = realloc(state->rules, state->seen.cap / 2 * sizeof(*grown));
         if (!grown) { return MT_ERR_NOMEM; }
         state->rules = grown;
     }
-    if (index_rule(&state->seen, state->rules, text, state->n + 1)) { return MT_OK; }
     mt_sub_rule_t *rule = mt_sub_rule_new();
     if (!rule) { return MT_ERR_NOMEM; }
     rule->enable = true;
-    mt_err_t err = mt_id_pool_unique(&state->pool, NULL, &rule->id);
+    err = mt_id_pool_unique(&state->pool, NULL, &rule->id);
     if (err == MT_OK) { err = mt_strset(&rule->rule, text); }
     if (err == MT_OK) { err = mt_strset(&rule->type, type ? type : mt_sub_detect_type(text)); }
     if (err != MT_OK) { mt_sub_rule_free(rule); return err; }
@@ -638,7 +600,7 @@ mt_err_t mt_sub_parse_rules_cancel(const char *list, mt_sub_rule_t ***out_rules,
     if (canceled(cancel)) { return MT_ERR_CANCELED; }
     if (strncmp(list, "\xef\xbb\xbf", 3) == 0) { list += 3; }
     bool mixed = strchr(list, ',') && has_typed_records(list);
-    parse_state_t state = {0};
+    parse_state_t state = {.seen.key_at = sub_key};
     mt_err_t err = MT_OK;
     for (const char *line = list; *line;) {
         if (canceled(cancel)) { err = MT_ERR_CANCELED; break; }
@@ -720,16 +682,16 @@ static mt_err_t reconcile_rules(mt_sub_rule_t **parsed, size_t n,
     *changed = n != n_existing;
     bool ordered = !preserve_effective && !*changed && same_sources(parsed, existing, n);
     bool *new_rows = NULL;
-    rule_index_t by_text = {0};
+    mt_source_index_t by_text = {.key_at = sub_key};
     mt_err_t err = MT_OK;
     if (n && !ordered && n_existing) {
-        err = index_rules(&by_text, existing, n_existing, n_existing);
+        err = mt_source_index_build(&by_text, existing, n_existing, n_existing);
     }
     for (size_t i = 0; i < n && err == MT_OK; i++) {
         mt_sub_rule_t *r = parsed[i];
         size_t row = ordered ? i + 1 : 0;
         if (!ordered && by_text.cap && r && r->rule) {
-            row = index_rule(&by_text, existing, r->rule, 0);
+            row = mt_source_index_row(&by_text, existing, (mt_source_key_t){.rule = r->rule}, 0);
         }
         if (!row) {
             *changed = true;

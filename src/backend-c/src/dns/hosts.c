@@ -9,6 +9,7 @@
 #include "magitrickle/id_pool.h"
 #include "magitrickle/lookup.h"
 #include "magitrickle/match.h"
+#include "magitrickle/source_index.h"
 
 #define HOSTS_MAX_BYTES ((size_t)8 * 1024 * 1024)
 #define HOSTS_MAX_ADDRESSES ((size_t)1024)
@@ -189,26 +190,32 @@ static char *next_word(char **cursor)
     return begin;
 }
 
+static mt_source_key_t hosts_key(const void *array, size_t i)
+{
+    mt_hosts_record_t *const *rows = array;
+    return (mt_source_key_t){rows[i]->rule, rows[i]->address};
+}
+
 typedef struct parse_state {
     mt_hosts_record_t **records;
-    size_t count, capacity;
-    mt_lookup_t seen;
+    size_t count;
+    mt_source_index_t seen;
     mt_id_pool_t pool;
 } parse_state_t;
 
 static mt_err_t append_record(parse_state_t *state, const char *domain, const char *address)
 {
-    char key[254 + INET6_ADDRSTRLEN + 1];
-    size_t dn = strlen(domain), an = strlen(address);
-    memcpy(key, domain, dn);
-    key[dn] = '|';
-    memcpy(key + dn + 1, address, an);
-    if (state->count >= MT_HOSTS_MAX_RECORDS) {
-        return mt_lookup_get(&state->seen, key, dn + 1 + an, NULL) ? MT_OK : MT_ERR_LIMIT;
-    }
+    size_t old_cap = state->seen.cap;
+    mt_source_key_t key = {domain, address};
     bool inserted;
-    mt_err_t err = mt_lookup_put(&state->seen, key, dn + 1 + an, state->count, &inserted);
+    mt_err_t err = mt_source_index_append(&state->seen, state->records, key, state->count,
+                                          MT_HOSTS_MAX_RECORDS, &inserted);
     if (err != MT_OK || !inserted) { return err; }
+    if (old_cap != state->seen.cap) {
+        mt_hosts_record_t **grown = realloc(state->records, state->seen.cap / 2 * sizeof(*grown));
+        if (!grown) { return MT_ERR_NOMEM; }
+        state->records = grown;
+    }
     mt_hosts_record_t *record = calloc(1, sizeof(*record));
     if (!record) { return MT_ERR_NOMEM; }
     record->rule = strdup(domain);
@@ -216,12 +223,6 @@ static mt_err_t append_record(parse_state_t *state, const char *domain, const ch
     record->enable = true;
     if (!record->rule || !record->address) { err = MT_ERR_NOMEM; }
     if (err == MT_OK) { err = mt_id_pool_unique(&state->pool, NULL, &record->id); }
-    if (err == MT_OK && state->count == state->capacity) {
-        size_t next = state->capacity ? state->capacity * 2 : 32;
-        mt_hosts_record_t **grown = realloc(state->records, next * sizeof(*grown));
-        if (!grown) { err = MT_ERR_NOMEM; }
-        else { state->records = grown; state->capacity = next; }
-    }
     if (err != MT_OK) { mt_hosts_record_free(record); return err; }
     state->records[state->count++] = record;
     return MT_OK;
@@ -239,7 +240,7 @@ mt_err_t mt_hosts_parse(const char *text, mt_hosts_record_t ***records,
     if (cancel && atomic_load(cancel)) { return MT_ERR_CANCELED; }
     if (length >= 3 && memcmp(text, "\xef\xbb\xbf", 3) == 0) { text += 3; }
     char line[MT_HOSTS_MAX_LINE_BYTES + 1];
-    parse_state_t state = {0};
+    parse_state_t state = {.seen.key_at = hosts_key};
     mt_err_t err = MT_OK;
     while (*text && err == MT_OK) {
         if (cancel && atomic_load(cancel)) { err = MT_ERR_CANCELED; break; }
@@ -267,7 +268,7 @@ mt_err_t mt_hosts_parse(const char *text, mt_hosts_record_t ***records,
         }
     }
     if (err == MT_OK && cancel && atomic_load(cancel)) { err = MT_ERR_CANCELED; }
-    mt_lookup_clear(&state.seen);
+    free(state.seen.rows);
     mt_id_set_clear(&state.pool.used);
     if (err != MT_OK) { mt_hosts_records_free(state.records, state.count); return err; }
     *records = state.records;
