@@ -479,6 +479,32 @@ static void subscription_edit(size_t iterations)
 }
 #endif
 
+/* Measure the worker's parse separately from reconciliation and network I/O. */
+static void parse_subscription(size_t iterations)
+{
+    const size_t n = 100000, cap = n * 32;
+    char *text = malloc(cap);
+    CHECK(text);
+    size_t off = 0;
+    for (size_t i = 0; i < n; i++) {
+        int len = snprintf(text + off, cap - off, "host%zu.example.org\r\n", i);
+        CHECK(len > 0 && (size_t)len < cap - off);
+        off += (size_t)len;
+    }
+    begin();
+    for (size_t i = 0; i < iterations; i++) {
+        mt_sub_rule_t **rules;
+        size_t count;
+        CHECK(mt_sub_parse_rules(text, &rules, &count) == MT_OK && count == n);
+        CHECK(!strcmp(rules[0]->rule, "host0.example.org"));
+        CHECK(!strcmp(rules[n - 1]->rule, "host99999.example.org"));
+        CHECK(!strcmp(rules[n - 1]->type, MT_RULE_NAMESPACE));
+        mt_sub_rules_free(rules, count);
+    }
+    end();
+    free(text);
+}
+
 static void refresh(size_t iterations, bool reverse)
 {
     const size_t n = 100000;
@@ -671,6 +697,8 @@ int main(int argc, char **argv)
         present_name(iterations, !strcmp(mode, "escaped"));
     } else if (!strcmp(mode, "cache") || !strcmp(mode, "aliases")) {
         cache_cycle(iterations, !strcmp(mode, "aliases"));
+    } else if (!strcmp(mode, "subparse")) {
+        parse_subscription(iterations);
     } else if (!strcmp(mode, "refresh") || !strcmp(mode, "reordered")) {
         refresh(iterations, !strcmp(mode, "reordered"));
     } else if (!strcmp(mode, "hosts") || !strcmp(mode, "hostsedit") || !strcmp(mode, "hostsbuild")) {

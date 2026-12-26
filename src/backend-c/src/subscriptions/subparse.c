@@ -2,8 +2,8 @@
 
 #include "magitrickle/subparse.h"
 #include "magitrickle/id_pool.h"
-
 #include "magitrickle/lookup.h"
+#include "magitrickle/source_index.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -344,6 +344,13 @@ static bool line_comment(const char *line)
     return *line == '#' || *line == ';' || (line[0] == '/' && line[1] == '/');
 }
 
+static bool typed_record(const char *line, const char *comma)
+{
+    if (!comma) { return false; }
+    while (comma > line && isspace((unsigned char)comma[-1])) { comma--; }
+    return looks_typed(line, (size_t)(comma - line));
+}
+
 /* This scan only guards ambiguous unknown TYPE,value lines. It must not
  * select a tokenizer for the entire source or inspect comment payloads. */
 static bool has_typed_records(const char *list)
@@ -355,11 +362,7 @@ static bool has_typed_records(const char *list)
         while (line < end && isspace((unsigned char)*line)) { line++; }
         if (line < end && !line_comment(line)) {
             const char *comma = memchr(line, ',', (size_t)(end - line));
-            if (comma) {
-                const char *name_end = comma;
-                while (name_end > line && isspace((unsigned char)name_end[-1])) { name_end--; }
-                if (looks_typed(line, (size_t)(name_end - line))) { return true; }
-            }
+            if (typed_record(line, comma)) { return true; }
         }
         line = *end ? end + 1 : end;
     }
@@ -404,8 +407,7 @@ static bool typed_ip_family(const char *value, bool *ipv6)
 /* Input is one mutable physical line. Regex payloads are intentionally kept
  * whole, including commas (quantifiers, classes and literal commas): the
  * supported regex form is TYPE,expression, not an inline policy rule. */
-static mt_err_t canonical_typed_record(char *line, char *out, size_t out_size,
-                                       const char **type)
+static mt_err_t canonical_typed_record(char *line, size_t size, const char **type)
 {
     char *comma = strchr(line, ',');
     if (!comma) { return MT_ERR_INVAL; }
@@ -467,35 +469,45 @@ static mt_err_t canonical_typed_record(char *line, char *out, size_t out_size,
         return MT_ERR_INVAL;
     }
     size_t name_len = strlen(canonical), value_len = strlen(value);
-    if (name_len + 1 + value_len >= out_size) { return MT_ERR_LIMIT; }
-    memcpy(out, canonical, name_len);
-    out[name_len] = ',';
-    memcpy(out + name_len + 1, value, value_len + 1);
+    if (name_len + 1 + value_len >= size) { return MT_ERR_LIMIT; }
+    /* Expanding HOST to DOMAIN may move the payload to the right. */
+    memmove(line + name_len + 1, value, value_len + 1);
+    memcpy(line, canonical, name_len);
+    line[name_len] = ',';
     if (!regex) {
         for (size_t i = name_len + 1; i < name_len + 1 + value_len; i++) {
-            out[i] = ascii_lower(out[i]);
+            line[i] = ascii_lower(line[i]);
         }
     }
     return MT_OK;
 }
 
+static mt_source_key_t sub_key(const void *array, size_t i)
+{
+    mt_sub_rule_t *const *rows = array;
+    return (mt_source_key_t){.rule = rows && rows[i] ? rows[i]->rule : NULL};
+}
+
 typedef struct parse_state {
     mt_sub_rule_t **rules;
-    size_t n, cap;
-    mt_lookup_t seen;
+    size_t n;
+    mt_source_index_t seen;
     mt_id_pool_t pool;
 } parse_state_t;
 
 static mt_err_t append_parsed_rule(parse_state_t *state, const char *text, const char *type)
 {
-    size_t len = strlen(text);
-    if (len > MT_SUB_MAX_LINE_BYTES) { return MT_ERR_LIMIT; }
-    if (state->n == MT_SUB_MAX_RULES) {
-        return mt_lookup_get(&state->seen, text, len, NULL) ? MT_OK : MT_ERR_LIMIT;
-    }
+    size_t old_cap = state->seen.cap;
+    mt_source_key_t key = {.rule = text};
     bool inserted;
-    mt_err_t err = mt_lookup_put(&state->seen, text, len, state->n, &inserted);
+    mt_err_t err = mt_source_index_append(&state->seen, state->rules, key, state->n,
+                                          MT_SUB_MAX_RULES, &inserted);
     if (err != MT_OK || !inserted) { return err; }
+    if (old_cap != state->seen.cap) {
+        mt_sub_rule_t **grown = realloc(state->rules, state->seen.cap / 2 * sizeof(*grown));
+        if (!grown) { return MT_ERR_NOMEM; }
+        state->rules = grown;
+    }
     mt_sub_rule_t *rule = mt_sub_rule_new();
     if (!rule) { return MT_ERR_NOMEM; }
     rule->enable = true;
@@ -503,13 +515,6 @@ static mt_err_t append_parsed_rule(parse_state_t *state, const char *text, const
     if (err == MT_OK) { err = mt_strset(&rule->rule, text); }
     if (err == MT_OK) { err = mt_strset(&rule->type, type ? type : mt_sub_detect_type(text)); }
     if (err != MT_OK) { mt_sub_rule_free(rule); return err; }
-    if (state->n == state->cap) {
-        size_t next = state->cap ? state->cap * 2 : 16;
-        mt_sub_rule_t **grown = realloc(state->rules, next * sizeof(*grown));
-        if (!grown) { mt_sub_rule_free(rule); return MT_ERR_NOMEM; }
-        state->rules = grown;
-        state->cap = next;
-    }
     state->rules[state->n++] = rule;
     return MT_OK;
 }
@@ -538,23 +543,46 @@ static const char *mixed_plain_type(const char *text)
     return *type ? type : NULL;
 }
 
-static mt_err_t parse_plain_line(parse_state_t *state, char *line, bool mixed,
-                                 const atomic_bool *cancel)
+/* Work on one bounded record at a time. Physical legacy CSV lines and
+ * comments may be longer than a record, so split them before copying. */
+static mt_err_t parse_line(parse_state_t *state, const char *line, const char *end,
+                           bool mixed, const atomic_bool *cancel)
 {
-    size_t line_len = strlen(line);
-    bool first = true, comma_list = strchr(line, ',') != NULL;
-    char *save = NULL;
-    for (char *token = strtok_r(line, ",", &save); token;
-         token = strtok_r(NULL, ",", &save)) {
+    while (line < end && isspace((unsigned char)*line)) { line++; }
+    if (line >= end || line_comment(line)) { return MT_OK; }
+    while (end > line && isspace((unsigned char)end[-1])) { end--; }
+    size_t len = (size_t)(end - line);
+    const char *comma = memchr(line, ',', len);
+    char text[MT_SUB_MAX_LINE_BYTES + 1];
+    if (typed_record(line, comma)) {
+        if (len > MT_SUB_MAX_LINE_BYTES) { return MT_ERR_LIMIT; }
+        memcpy(text, line, len);
+        text[len] = '\0';
+        const char *type = NULL;
+        mt_err_t err = canonical_typed_record(text, sizeof(text), &type);
+        /* Unsupported records never fall back to tokenization. */
+        if (err == MT_ERR_INVAL) { return MT_OK; }
+        return err == MT_OK ? append_parsed_rule(state, text, type) : err;
+    }
+
+    bool first = true;
+    const char *start = line;
+    while (start < end) {
         if (canceled(cancel)) { return MT_ERR_CANCELED; }
-        char *text = trim(token);
-        if (!*text || *text == '#') { continue; }
-        /* Bound each legacy entry, not an entire comma-separated list. */
-        if (strlen(text) > MT_SUB_MAX_LINE_BYTES) { return MT_ERR_LIMIT; }
-        if (mixed && first && comma_list && !unambiguous_plain_head(text)) {
-            /* Unknown/malformed record: its payload must never fall back to
-             * individual legacy rules. Keep the whole-record size limit. */
-            return line_len > MT_SUB_MAX_LINE_BYTES ? MT_ERR_LIMIT : MT_OK;
+        const char *stop = start == line ? comma : memchr(start, ',', (size_t)(end - start));
+        if (!stop) { stop = end; }
+        const char *token = start;
+        start = stop == end ? end : stop + 1;
+        while (token < stop && isspace((unsigned char)*token)) { token++; }
+        if (token == stop || *token == '#') { continue; }
+        while (stop > token && isspace((unsigned char)stop[-1])) { stop--; }
+        size_t n = (size_t)(stop - token);
+        if (n > MT_SUB_MAX_LINE_BYTES) { return MT_ERR_LIMIT; }
+        memcpy(text, token, n);
+        text[n] = '\0';
+        if (mixed && first && comma && !unambiguous_plain_head(text)) {
+            /* Skip unknown record payloads as a whole, with the original limit. */
+            return len > MT_SUB_MAX_LINE_BYTES ? MT_ERR_LIMIT : MT_OK;
         }
         first = false;
         const char *type = mixed ? mixed_plain_type(text) : NULL;
@@ -571,49 +599,19 @@ mt_err_t mt_sub_parse_rules_cancel(const char *list, mt_sub_rule_t ***out_rules,
     if (!list) { return MT_ERR_INVAL; }
     if (canceled(cancel)) { return MT_ERR_CANCELED; }
     if (strncmp(list, "\xef\xbb\xbf", 3) == 0) { list += 3; }
-    bool mixed = has_typed_records(list);
-    char *copy = strdup(list);
-    if (!copy) { return MT_ERR_NOMEM; }
-    parse_state_t state = {0};
+    bool mixed = strchr(list, ',') && has_typed_records(list);
+    parse_state_t state = {.seen.key_at = sub_key};
     mt_err_t err = MT_OK;
-    char canonical[MT_SUB_MAX_LINE_BYTES + 1];
-    for (char *line = copy; line && *line;) {
+    for (const char *line = list; *line;) {
         if (canceled(cancel)) { err = MT_ERR_CANCELED; break; }
-        char *end = strpbrk(line, "\r\n"), *next = NULL;
-        if (end) {
-            next = end + 1;
-            if (*end == '\r' && *next == '\n') { next++; }
-            *end = '\0';
-        }
-        char *text = trim(line);
-        /* Comments own their physical line, including all comma-separated
-         * tails. Ignore them before type detection, splitting or size checks. */
-        if (*text && !line_comment(text)) {
-            const char *comma = strchr(text, ',');
-            const char *name_end = comma;
-            while (name_end && name_end > text && isspace((unsigned char)name_end[-1])) {
-                name_end--;
-            }
-            if (comma && looks_typed(text, (size_t)(name_end - text))) {
-                if (strlen(text) > MT_SUB_MAX_LINE_BYTES) { err = MT_ERR_LIMIT; break; }
-                const char *type = NULL;
-                err = canonical_typed_record(text, canonical, sizeof(canonical), &type);
-                if (err == MT_ERR_INVAL) {
-                    /* Unsupported or malformed record: silently skip the WHOLE
-                     * line, never reinterpret its payload through legacy parsing. */
-                    err = MT_OK;
-                } else if (err == MT_OK) {
-                    err = append_parsed_rule(&state, canonical, type);
-                }
-            } else {
-                err = parse_plain_line(&state, text, mixed, cancel);
-            }
-            if (err != MT_OK) { break; }
-        }
-        line = next;
+        const char *end = line + strcspn(line, "\r\n");
+        err = parse_line(&state, line, end, mixed, cancel);
+        if (err != MT_OK) { break; }
+        if (*end == '\r' && end[1] == '\n') { end++; }
+        line = *end ? end + 1 : end;
     }
     if (err == MT_OK && canceled(cancel)) { err = MT_ERR_CANCELED; }
-    mt_lookup_clear(&state.seen); mt_id_set_clear(&state.pool.used); free(copy);
+    free(state.seen.rows); mt_id_set_clear(&state.pool.used);
     if (err != MT_OK) { mt_sub_rules_free(state.rules, state.n); return err; }
     *out_rules = state.rules; *out_n = state.n;
     return MT_OK;
@@ -684,20 +682,18 @@ static mt_err_t reconcile_rules(mt_sub_rule_t **parsed, size_t n,
     *changed = n != n_existing;
     bool ordered = !preserve_effective && !*changed && same_sources(parsed, existing, n);
     bool *new_rows = NULL;
-    mt_lookup_t by_text = {0};
+    mt_source_index_t by_text = {.key_at = sub_key};
     mt_err_t err = MT_OK;
-    if (n && !ordered) {
-        err = mt_lookup_reserve(&by_text, n_existing);
-        for (size_t i = 0; i < n_existing && err == MT_OK; i++) {
-            const mt_sub_rule_t *r = existing[i];
-            if (!r || !r->rule || !*r->rule) { continue; }
-            err = mt_lookup_put(&by_text, r->rule, strlen(r->rule), i, NULL);
-        }
+    if (n && !ordered && n_existing) {
+        err = mt_source_index_build(&by_text, existing, n_existing, n_existing);
     }
     for (size_t i = 0; i < n && err == MT_OK; i++) {
         mt_sub_rule_t *r = parsed[i];
-        size_t j = i;
-        if (!ordered && (!r || !r->rule || !mt_lookup_get(&by_text, r->rule, strlen(r->rule), &j))) {
+        size_t row = ordered ? i + 1 : 0;
+        if (!ordered && by_text.cap && r && r->rule) {
+            row = mt_source_index_row(&by_text, existing, (mt_source_key_t){.rule = r->rule}, 0);
+        }
+        if (!row) {
             *changed = true;
             if (!new_rows) {
                 new_rows = calloc(n, sizeof(*new_rows));
@@ -706,7 +702,7 @@ static mt_err_t reconcile_rules(mt_sub_rule_t **parsed, size_t n,
             new_rows[i] = true;
             continue;
         }
-        const mt_sub_rule_t *old = existing[j];
+        const mt_sub_rule_t *old = existing[row - 1];
         r->id = old->id;
         if (preserve_effective) {
             r->enable = old->enable;
@@ -718,7 +714,7 @@ static mt_err_t reconcile_rules(mt_sub_rule_t **parsed, size_t n,
             *changed = true;
         }
     }
-    mt_lookup_clear(&by_text);
+    free(by_text.rows);
     if (err == MT_OK) { err = fix_ids(parsed, n, new_rows, changed); }
     free(new_rows);
     return err;

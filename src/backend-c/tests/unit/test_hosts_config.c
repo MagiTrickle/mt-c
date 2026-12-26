@@ -295,6 +295,51 @@ TEST refreshed_new_rows_cannot_steal_surviving_row_ids(void) {
     mt_config_clear(&c); PASS();
 }
 
+TEST reordered_pairs_keep_first_sparse_id_and_apply_both_overrides(void) {
+    mt_hosts_record_t first = {.id = {{1}}, .rule = "same.test", .address = "192.0.2.1"};
+    mt_hosts_record_t duplicate = {.id = {{2}}, .rule = "same.test", .address = "192.0.2.1", .enable = true};
+    mt_hosts_record_t second = {.id = {{3}}, .rule = "same.test", .address = "::1"};
+    mt_hosts_record_t *old[32] = {[1] = &first, [12] = &duplicate, [31] = &second};
+    mt_hosts_override_t on = {.rule = "same.test", .address = "::1", .enable = true};
+    mt_hosts_override_t off = {.rule = "other.test", .address = "::1"};
+    mt_hosts_override_t *overrides[] = {&off, &on};
+    mt_hosts_subscription_t sub = {.id = {{4}}, .rules = old, .n_rules = 32,
+                                   .overrides = overrides, .n_overrides = 2};
+    mt_hosts_subscription_t *sources[] = {&sub};
+    mt_hosts_config_t current = {.subscriptions = sources, .n_subscriptions = 1};
+    mt_hosts_record_t **rows;
+    size_t n;
+    ASSERT_EQ(MT_OK, mt_hosts_parse("::1 SAME.test other.test\n192.0.2.1 same.test", &rows, &n, NULL));
+    ASSERT_EQ(3u, n);
+    ASSERT_EQ(MT_OK, mt_hosts_sub_reconcile(&sub, rows, n, &current));
+    ASSERT(mt_id_equal(second.id, rows[0]->id) && rows[0]->enable);
+    ASSERT(!rows[1]->enable);
+    ASSERT(mt_id_equal(first.id, rows[2]->id) && !rows[2]->enable);
+    ASSERT(!first.enable && !second.enable && duplicate.enable);
+    mt_hosts_records_free(rows, n);
+    PASS();
+}
+
+TEST refresh_checks_pair_limits_even_without_overrides(void) {
+    mt_hosts_subscription_t sub = {.id = {{1}}};
+    mt_hosts_subscription_t *sources[] = {&sub};
+    mt_hosts_config_t current = {.subscriptions = sources, .n_subscriptions = 1};
+    char name[320];
+    memset(name, 'a', sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    mt_hosts_record_t bad = {.id = {{2}}, .rule = name, .address = "::1"};
+    mt_hosts_record_t *rows[] = {&bad};
+    ASSERT_EQ(MT_OK, mt_hosts_sub_reconcile(&sub, NULL, 0, &current));
+    ASSERT_EQ(MT_ERR_LIMIT, mt_hosts_sub_reconcile(&sub, rows, 1, &current));
+    sub.rules = rows;
+    sub.n_rules = 1;
+    ASSERT_EQ(MT_ERR_LIMIT, mt_hosts_sub_reconcile(&sub, NULL, 0, &current));
+    bad.address = NULL;
+    ASSERT_EQ(MT_ERR_INVAL, mt_hosts_sub_reconcile(&sub, NULL, 0, &current));
+    ASSERT(sub.rules[0] == &bad);
+    PASS();
+}
+
 TEST hosts_github_view_urls_fetch_raw_without_changing_other_urls(void) {
     const char *pairs[][2] = {
         {"https://github.com/Flowseal/zapret-discord-youtube/blob/main/.service/hosts", "https://github.com/Flowseal/zapret-discord-youtube/raw/main/.service/hosts"},
@@ -347,6 +392,8 @@ int main(int argc, char **argv) {
     RUN_TEST(nfqueue_rejects_active_hosts_even_empty_enabled_sources);
     RUN_TEST(override_survives_removal_reappearance_and_keeps_row_identity);
     RUN_TEST(refreshed_new_rows_cannot_steal_surviving_row_ids);
+    RUN_TEST(reordered_pairs_keep_first_sparse_id_and_apply_both_overrides);
+    RUN_TEST(refresh_checks_pair_limits_even_without_overrides);
     RUN_TEST(hosts_github_view_urls_fetch_raw_without_changing_other_urls);
     RUN_TEST(sync_reserves_other_sources_and_parents_in_the_editor_namespace);
     GREATEST_MAIN_END();

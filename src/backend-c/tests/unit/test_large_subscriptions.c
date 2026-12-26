@@ -238,6 +238,27 @@ TEST refresh_preserves_first_existing_and_repairs_duplicate_ids(void) {
     mt_sub_rules_free(fresh, nf); mt_sub_rules_free(old, n); PASS();
 }
 
+TEST reordered_refresh_indexes_source_positions_in_sparse_legacy_lists(void) {
+    mt_sub_rule_t first = {.id = {{1}}, .rule = "same.test", .type = "regex"};
+    mt_sub_rule_t duplicate = {.id = {{2}}, .rule = "same.test", .enable = true};
+    mt_sub_rule_t upper = {.id = {{3}}, .rule = "Same.test", .enable = true};
+    mt_sub_rule_t empty = {.rule = ""}, missing = {0};
+    mt_sub_rule_t *old[32] = {[1] = &empty, [7] = &first, [18] = &duplicate,
+                             [29] = &missing, [31] = &upper};
+    mt_sub_rule_t **fresh = NULL;
+    size_t n = 0;
+    ASSERT_EQ(MT_OK, mt_sub_refresh_rules("Same.test,same.test,Same.test,new.test",
+                                           old, 32, &fresh, &n));
+    ASSERT_EQ(3u, n);
+    ASSERT(mt_id_equal(upper.id, fresh[0]->id) && fresh[0]->enable);
+    ASSERT(mt_id_equal(first.id, fresh[1]->id) && !fresh[1]->enable);
+    ASSERT_STR_EQ("regex", fresh[1]->type);
+    ASSERT_STR_EQ("new.test", fresh[2]->rule);
+    ASSERT(!mt_id_is_zero(fresh[2]->id));
+    mt_sub_rules_free(fresh, n);
+    PASS();
+}
+
 TEST new_rule_cannot_take_a_later_survivors_id(void) {
     mt_subscription_t *sub = mt_subscription_new(); ASSERT(sub);
     sub->overrides_present = true;
@@ -303,6 +324,7 @@ int main(int argc, char **argv) {
     RUN_TEST(mixed_comma_line_cancellation_interrupts_before_later_errors);
     RUN_TEST(refresh_preserves_first_existing_and_repairs_duplicate_ids);
     RUN_TEST(new_rule_cannot_take_a_later_survivors_id);
+    RUN_TEST(reordered_refresh_indexes_source_positions_in_sparse_legacy_lists);
     RUN_TEST(lookup_binary_keys_growth_and_first_value_wins);
     GREATEST_MAIN_END();
 }

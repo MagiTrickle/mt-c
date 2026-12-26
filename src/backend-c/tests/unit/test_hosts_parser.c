@@ -34,6 +34,33 @@ TEST hosts_aliases_normalization_multiple_addresses_and_ids(void)
     PASS();
 }
 
+TEST repeated_pairs_keep_their_first_position_across_index_growth(void)
+{
+    char source[4096];
+    size_t off = 0;
+    for (size_t i = 0; i < 64; i++) {
+        int len = snprintf(source + off, sizeof(source) - off,
+                           "192.0.2.1 H%zu.test\n2001:0db8::1 h%zu.test.\n", i, i);
+        ASSERT(len > 0 && (size_t)len < sizeof(source) - off);
+        off += (size_t)len;
+    }
+    const char tail[] = "2001:db8::1 h0.test H16.test h63.test\n192.0.2.1 h0.test\n192.0.2.2 H0.test";
+    ASSERT(sizeof(tail) <= sizeof(source) - off);
+    memcpy(source + off, tail, sizeof(tail));
+    mt_hosts_record_t **rows;
+    size_t n;
+    ASSERT_EQ(MT_OK, mt_hosts_parse(source, &rows, &n, NULL));
+    ASSERT_EQ(129u, n);
+    ASSERT_STR_EQ("h0.test", rows[0]->rule);
+    ASSERT_STR_EQ("192.0.2.1", rows[0]->address);
+    ASSERT_STR_EQ("2001:db8::1", rows[1]->address);
+    ASSERT_STR_EQ("h63.test", rows[127]->rule);
+    ASSERT_STR_EQ("h0.test", rows[128]->rule);
+    ASSERT_STR_EQ("192.0.2.2", rows[128]->address);
+    mt_hosts_records_free(rows, n);
+    PASS();
+}
+
 TEST malformed_subscription_never_returns_partial_records(void)
 {
     const char *invalid[] = {
@@ -77,6 +104,36 @@ TEST empty_cancelled_and_oversized_sources_are_distinct(void)
     ASSERT_EQ(MT_ERR_LIMIT, mt_hosts_parse(large, &rules, &count, NULL));
     ASSERT(rules == NULL);
     free(large);
+    PASS();
+}
+
+TEST physical_line_limit_preserves_input_and_counts_comments(void)
+{
+    const char prefix[] = "192.0.2.1 H.test #";
+    const char suffix[] = "\r\n192.0.2.2 b.test\r::1 c.test";
+    const size_t max = MT_HOSTS_MAX_LINE_BYTES;
+    char *body = malloc(max + 1 + sizeof(suffix));
+    ASSERT(body);
+    memset(body, 'x', max + 1);
+    memcpy(body, prefix, sizeof(prefix) - 1);
+    memcpy(body + max, suffix, sizeof(suffix));
+    mt_hosts_record_t **rows;
+    size_t n;
+    ASSERT_EQ(MT_OK, mt_hosts_parse(body, &rows, &n, NULL));
+    ASSERT_EQ(3u, n);
+    ASSERT_EQ(0, memcmp(body, prefix, sizeof(prefix) - 1));
+    ASSERT_STR_EQ(suffix, body + max);
+    memset(body, ' ', max + 1);
+    ASSERT_STR_EQ("h.test", rows[0]->rule);
+    ASSERT_STR_EQ("b.test", rows[1]->rule);
+    ASSERT_STR_EQ("c.test", rows[2]->rule);
+    mt_hosts_records_free(rows, n);
+    memcpy(body, prefix, sizeof(prefix) - 1);
+    memcpy(body + max + 1, suffix, sizeof(suffix));
+    ASSERT_EQ(MT_ERR_LIMIT, mt_hosts_parse(body, &rows, &n, NULL));
+    ASSERT(!rows);
+    ASSERT_EQ(0u, n);
+    free(body);
     PASS();
 }
 
@@ -161,8 +218,10 @@ int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(hosts_aliases_normalization_multiple_addresses_and_ids);
+    RUN_TEST(repeated_pairs_keep_their_first_position_across_index_growth);
     RUN_TEST(malformed_subscription_never_returns_partial_records);
     RUN_TEST(empty_cancelled_and_oversized_sources_are_distinct);
+    RUN_TEST(physical_line_limit_preserves_input_and_counts_comments);
     RUN_TEST(duplicate_at_record_limit_is_accepted_but_new_pair_is_atomic_error);
     RUN_TEST(domain_limits_and_failed_normalization_preserve_input);
     RUN_TEST(address_families_are_validated_and_canonicalized);
