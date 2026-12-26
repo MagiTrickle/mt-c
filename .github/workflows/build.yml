@@ -729,3 +729,62 @@ jobs:
           test -s "$PACKAGE"
           gh release upload "$RELEASE_TAG" "$PACKAGE" \
             --repo "$GITHUB_REPOSITORY" --clobber
+
+  keenetic:
+    name: KeeneticOS KN-1910 / Entware (mipsel-3.4_kn)
+    needs: build
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'push') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - uses: actions/download-artifact@v5
+        with:
+          name: frontend-version
+          path: .build
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: mt-c_*_entware_mipsel-3.4_kn.ipk
+          merge-multiple: true
+          path: .build/keenetic
+
+      - name: Verify the SDK artifact and download its previous release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . .build/package.env
+          suffix=entware_mipsel-3.4_kn.ipk
+          package=".build/keenetic/mt-c_${PKG_VERSION}-${PKG_REVISION}_$suffix"
+          test -s "$package"
+          echo "CANDIDATE=$package" >> "$GITHUB_ENV"
+          python3 tools/ci/router_emulator_updates.py --destination .build/keenetic \
+            --suffix "$suffix" --before-version "$PKG_VERSION" --before-revision "$PKG_REVISION"
+
+      - uses: ./src/frontend
+      - name: Start KeeneticOS with Entware
+        id: router
+        uses: spatiumstas/router-emulator@bda339923e05965c9b2a5d153099c0eed14b2a03 # v1
+        with:
+          preset: keenetic-kn-1910
+          boot-url: https://raw.githubusercontent.com/keenetic/keenetic-sdk/5.01/target/linux/mt7621/KN-1910/boot.bin
+          firmware-url: https://osvault.keenetic.net/KN-1910/5.02/KN-1910_stable_5.2.2_5.02.C.2.0-1.bin
+          entware: https://bin.entware.net/mipselsf-k3.4/installer/mipsel-installer.tar.gz
+          wan-mode: user
+          lan-mode: user
+          lan-forwards: '8080:80,8022:222,8081:8080,8053:53,8053:53/udp'
+
+      - name: Test live upgrade, NDM recovery, RCI and WebUI
+        env:
+          SSH_KEY: ${{ steps.router.outputs.ssh-key }}
+          SSH_PORT: ${{ steps.router.outputs.ssh-port }}
+        run: |
+          export CHROME_PATH="$(command -v google-chrome || command -v chromium)"
+          test -x "$CHROME_PATH"
+          node tools/ci/keenetic-smoke.mjs .build/keenetic/baseline.ipk "$CANDIDATE"

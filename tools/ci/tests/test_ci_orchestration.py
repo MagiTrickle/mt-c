@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,9 +20,10 @@ def workflow(name):
 
 
 def release_upload_step():
-    return workflow("build.yml").split(
+    rest = workflow("build.yml").split(
         "      - name: Upload package to release\n", 1
-    )[1].split("\n      - name:", 1)[0]
+    )[1]
+    return re.split(r"^ {0,7}\S", rest, maxsplit=1, flags=re.MULTILINE)[0]
 
 
 class TestCIOrchestration(unittest.TestCase):
@@ -106,6 +108,19 @@ class TestCIOrchestration(unittest.TestCase):
             self.assertIn(f"startsWith(matrix.openwrt_version, '{family}')", gate)
         self.assertNotIn("matrix.openwrt_version ==", build)
         self.assertIn("Upload router-emulator smoke evidence", build)
+
+    def test_keenetic_uses_the_built_ipk_on_pr_and_push_only(self):
+        job = workflow("build.yml").split("\n  keenetic:\n", 1)[1]
+        self.assertIn("needs: build", job)
+        self.assertIn("!cancelled() && (github.event_name == 'pull_request' || github.event_name == 'push')", job)
+        self.assertIn("contents: read", job)
+        for unsafe in ("contents: write", "secrets.", "continue-on-error", "gh release upload"):
+            self.assertNotIn(unsafe, job)
+        self.assertIn("preset: keenetic-kn-1910", job)
+        self.assertRegex(job, r"spatiumstas/router-emulator@[a-f0-9]{40}\b")
+        self.assertIn("pattern: mt-c_*_entware_mipsel-3.4_kn.ipk", job)
+        self.assertIn("tools/ci/router_emulator_updates.py", job)
+        self.assertIn('keenetic-smoke.mjs .build/keenetic/baseline.ipk "$CANDIDATE"', job)
 
     def test_declared_matrix_cannot_succeed_without_a_package(self):
         build = workflow("build.yml")
