@@ -186,7 +186,7 @@ static void *loop_thread(void *ud) {
     return NULL;
 }
 
-#define TEST_PORT 18129
+static uint16_t test_port;
 
 static harness_t *harness_start_mode(bool with_config_path, const char *yaml, int initial_fetch_mode,
                                      bool hold_initial_fetch, bool asynchronous_commits) {
@@ -246,7 +246,8 @@ static harness_t *harness_start_mode(bool with_config_path, const char *yaml, in
     h->groups.app = h->app; h->subs.app = h->app;
     mt_groups_register_routes(h->tcp, &h->groups);
     mt_subs_register_routes(h->tcp, &h->subs);
-    if (mt_httpd_listen_tcp(h->tcp, "127.0.0.1", TEST_PORT) != MT_OK) { return NULL; }
+    if (mt_httpd_listen_tcp(h->tcp, "127.0.0.1", 0) != MT_OK) { return NULL; }
+    test_port = mt_httpd_tcp_port(h->tcp);
 
     pthread_create(&h->thread, NULL, loop_thread, h);
     return h;
@@ -338,7 +339,7 @@ static const char *body_of(const char *resp) {
 }
 
 static int do_request(const char *method, const char *path, const char *body, cJSON **out_json) {
-    int fd = connect_tcp(TEST_PORT);
+    int fd = connect_tcp(test_port);
     if (fd < 0) { return -1; }
     char req[8192];
     size_t body_len = body ? strlen(body) : 0;
@@ -678,7 +679,7 @@ TEST policy_without_a_mark_can_be_saved_without_broadening_scope(void) {
 TEST disable_supersedes_late_activation_without_blocking_the_loop(void) {
     harness_t *h = harness_start(false); ASSERT(h);
     atomic_store(&hold_fetch, true);
-    int fd = connect_tcp(TEST_PORT); ASSERT(fd >= 0);
+    int fd = connect_tcp(test_port); ASSERT(fd >= 0);
     char req[1024];
     snprintf(req, sizeof(req), "PUT /api/v1/keenetic/policy HTTP/1.1\r\nHost: x\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s", strlen(include), include);
     ASSERT(send(fd, req, strlen(req), 0) > 0);
@@ -861,7 +862,7 @@ TEST disabling_active_filter_wins_over_late_success_and_failed_refresh(void) {
         ASSERT_EQ(200, do_request("PUT", "/api/v1/keenetic/policy", exclude, NULL));
         int calls = atomic_load(&fetch_calls);
         atomic_store(&fetch_mode, result); atomic_store(&hold_fetch, true);
-        int fd = connect_tcp(TEST_PORT); ASSERT(fd >= 0);
+        int fd = connect_tcp(test_port); ASSERT(fd >= 0);
         const char *request = "GET /api/v1/keenetic/policies HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
         ASSERT(send(fd, request, strlen(request), 0) > 0);
         for (unsigned i = 0; i < 500 && atomic_load(&fetch_calls) == calls; i++) {

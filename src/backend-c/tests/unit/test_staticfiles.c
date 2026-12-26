@@ -35,7 +35,7 @@ static void *loop_thread(void *ud) {
     return NULL;
 }
 
-#define TEST_PORT 18083
+static uint16_t test_port;
 
 static harness_t *harness_start(const char *skins_dir) {
     harness_t *h = calloc(1, sizeof(*h));
@@ -44,7 +44,8 @@ static harness_t *harness_start(const char *skins_dir) {
     if (mt_loop_create(&h->loop) != MT_OK) { return NULL; }
     if (mt_httpd_create(h->loop, &h->tcp) != MT_OK) { return NULL; }
     mt_httpd_set_not_found(h->tcp, mt_static_handler, &h->ctx);
-    if (mt_httpd_listen_tcp(h->tcp, "127.0.0.1", TEST_PORT) != MT_OK) { return NULL; }
+    if (mt_httpd_listen_tcp(h->tcp, "127.0.0.1", 0) != MT_OK) { return NULL; }
+    test_port = mt_httpd_tcp_port(h->tcp);
     pthread_create(&h->thread, NULL, loop_thread, h);
     return h;
 }
@@ -128,7 +129,7 @@ static const char *header_of(const char *resp, const char *name) {
 }
 
 static int do_get(const char *path, char *resp, size_t cap) {
-    int fd = connect_tcp(TEST_PORT);
+    int fd = connect_tcp(test_port);
     if (fd < 0) { return -1; }
     char req[512];
     snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", path);
@@ -257,7 +258,7 @@ TEST non_get_method_is_404(void) {
     ASSERT(dir != NULL);
     harness_t *h = harness_start(dir);
     ASSERT(h != NULL);
-    int fd = connect_tcp(TEST_PORT);
+    int fd = connect_tcp(test_port);
     ASSERT(fd >= 0);
     const char *req = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     ASSERT(send(fd, req, strlen(req), 0) > 0);

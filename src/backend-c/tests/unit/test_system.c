@@ -47,7 +47,7 @@ static void *loop_thread(void *ud) {
     return NULL;
 }
 
-#define TEST_PORT 18082
+static uint16_t test_port;
 
 static harness_t *harness_start(bool with_config_path) {
     harness_t *h = calloc(1, sizeof(*h));
@@ -75,7 +75,8 @@ static harness_t *harness_start(bool with_config_path) {
     if (mt_loop_create(&h->loop) != MT_OK) { return NULL; }
     if (mt_httpd_create(h->loop, &h->tcp) != MT_OK) { return NULL; }
     mt_system_register_routes(h->tcp, &h->ctx);
-    if (mt_httpd_listen_tcp(h->tcp, "127.0.0.1", TEST_PORT) != MT_OK) { return NULL; }
+    if (mt_httpd_listen_tcp(h->tcp, "127.0.0.1", 0) != MT_OK) { return NULL; }
+    test_port = mt_httpd_tcp_port(h->tcp);
 
     pthread_create(&h->thread, NULL, loop_thread, h);
     return h;
@@ -155,7 +156,7 @@ static const char *body_of(const char *resp) {
 }
 
 static int do_request(const char *method, const char *path, const char *body, cJSON **out_json) {
-    int fd = connect_tcp(TEST_PORT);
+    int fd = connect_tcp(test_port);
     if (fd < 0) { return -1; }
     char req[8192];
     size_t body_len = body ? strlen(body) : 0;
@@ -321,7 +322,7 @@ TEST netfilter_status_204_keeps_connection_usable(void) {
     int status = routing_status();
     if (status == 503) { status = routing_status(); }
     ASSERT_EQ(204, status);
-    int fd = connect_tcp(TEST_PORT); ASSERT(fd >= 0);
+    int fd = connect_tcp(test_port); ASSERT(fd >= 0);
     const char *check = "POST /api/v1/system/hooks/netfilterd HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 19\r\n\r\n{\"action\":\"status\"}";
     ASSERT_EQ((ssize_t)strlen(check), send(fd, check, strlen(check), 0));
     char response[2048];

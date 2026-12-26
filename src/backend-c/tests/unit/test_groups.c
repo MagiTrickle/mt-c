@@ -60,7 +60,7 @@ static void *loop_thread(void *ud) {
     return NULL;
 }
 
-#define TEST_PORT 18081
+static uint16_t test_port;
 
 static harness_t *harness_start_saved(bool save) {
     harness_t *h = calloc(1, sizeof(*h));
@@ -82,7 +82,8 @@ static harness_t *harness_start_saved(bool save) {
     if (mt_loop_create(&h->loop) != MT_OK) { return NULL; }
     if (mt_httpd_create(h->loop, &h->tcp) != MT_OK) { return NULL; }
     mt_groups_register_routes(h->tcp, &h->ctx);
-    if (mt_httpd_listen_tcp(h->tcp, "127.0.0.1", TEST_PORT) != MT_OK) { return NULL; }
+    if (mt_httpd_listen_tcp(h->tcp, "127.0.0.1", 0) != MT_OK) { return NULL; }
+    test_port = mt_httpd_tcp_port(h->tcp);
 
     pthread_create(&h->thread, NULL, loop_thread, h);
     return h;
@@ -185,7 +186,7 @@ static const char *body_of(const char *resp) {
  * body may be NULL for no body. */
 static int request_groups(const char *method, const char *path, const char *body,
                           bool compact, cJSON **out_json) {
-    int fd = connect_tcp(TEST_PORT);
+    int fd = connect_tcp(test_port);
     if (fd < 0) { return -1; }
     char header[1024];
     size_t len = body ? strlen(body) : 0;
