@@ -31,6 +31,10 @@ without network I/O. `refresh` and `reordered` reconcile parsed
 subscriptions with 1,000 overrides. `hosts` and `hostsedit` parse and apply
 unchanged or changed Hosts downloads without network I/O. `hostsbuild`
 isolates snapshot construction. `groups` and `journal` match across 16 groups.
+`routes` and `routesmixed` rebuild and compare a 100,000-row subscription
+while keeping the previous route group for rollback. The mixed list has
+40% typed suffixes, 10% keywords and 50% plain domains. `routesempty` times the
+same mixed list against an empty cache after group construction.
 Workloads requiring APIs absent from the baseline are skipped by default.
 
 For configuration I/O, run `make -C src/backend-c bench_config_io`. Each

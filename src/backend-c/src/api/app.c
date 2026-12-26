@@ -175,10 +175,24 @@ static mt_err_t sub_rulesets_push(mt_app_t *app, mt_ruleset_t *rs, mt_group_t *s
 
 static bool same_text(const char *a, const char *b) { return strcmp(a ? a : "", b ? b : "") == 0; }
 
+static bool same_subscription_rows(const mt_subscription_t *a, const mt_subscription_t *b) {
+    if (!a || !b || a->n_rules != b->n_rules) { return false; }
+    for (size_t i = 0; i < a->n_rules; i++) {
+        const mt_sub_rule_t *x = a->rules[i], *y = b->rules[i];
+        if (x == y) { continue; }
+        if (!mt_id_equal(x->id, y->id) || x->enable != y->enable ||
+            !same_text(x->type, y->type) || !same_text(x->rule, y->rule)) { return false; }
+    }
+    return true;
+}
+
 static bool same_group(const mt_group_t *a, const mt_group_t *b) {
     if (!mt_id_equal(a->id, b->id) || a->enable != b->enable || a->priority != b->priority ||
         a->n_rules != b->n_rules || !same_text(a->profile, b->profile) ||
         !same_text(a->name, b->name) || !same_text(a->iface, b->iface) || !same_text(a->color, b->color)) { return false; }
+    if (a->subscription || b->subscription) {
+        return same_subscription_rows(a->subscription, b->subscription);
+    }
     for (size_t i = 0; i < a->n_rules; i++) {
         const mt_rule_t *x = a->rules[i], *y = b->rules[i];
         if (x == y) { continue; }
@@ -219,14 +233,21 @@ static mt_err_t refresh_subscription_contents(mt_app_t *app, const mt_subscripti
         next[i] = mt_sub_runtime_group(sub);
         if (!next[i]) { *handled = true; err = MT_ERR_NOMEM; goto done; }
         if (!mt_ruleset_same_route(app->sub_rulesets[i], next[i])) { goto done; }
-        if (same_group(app->sub_synth_groups[i], next[i])) {
-            mt_group_free(next[i]);
-            next[i] = NULL;
-        }
     }
     *handled = true;
     for (size_t i = 0; i < n; i++) {
         if (!next[i]) { continue; }
+        mt_group_t *live = app->sub_synth_groups[i];
+        if (same_group(live, next[i])) {
+            /* A full save may replace identical rows. Share the new rows
+             * without rebuilding the sets or retaining the old list. */
+            mt_subscription_free(live->subscription);
+            live->subscription = next[i]->subscription;
+            next[i]->subscription = NULL;
+            mt_group_free(next[i]);
+            next[i] = NULL;
+            continue;
+        }
         err = mt_ruleset_rebind_group(app->sub_rulesets[i], next[i]);
         if (err == MT_OK && app->running) {
             err = mt_ruleset_sync(app->sub_rulesets[i], app->cache, (int64_t)time(NULL));
