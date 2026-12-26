@@ -1,6 +1,7 @@
 #include "magitrickle/models.h"
 #include "magitrickle/lookup.h"
 #include "magitrickle/subparse.h"
+#include "rows.h"
 
 #include <arpa/inet.h>
 #include <stdio.h>
@@ -87,29 +88,23 @@ void mt_group_free(mt_group_t *g)
 
 #define INITIAL_ARRAY_CAP 8u
 
-static mt_err_t grow_array(void ***arr, size_t n)
+mt_err_t mt_config_grow_array(void ***arr, size_t n)
 {
-    if ((n & (n - 1)) == 0 && n >= INITIAL_ARRAY_CAP) {
-        void **na = realloc(*arr, n * 2 * sizeof(void *));
-        if (na == NULL) {
-            return MT_ERR_NOMEM;
-        }
-        *arr = na;
-    } else if (n < INITIAL_ARRAY_CAP) {
-        if (*arr == NULL) {
-            void **na = calloc(INITIAL_ARRAY_CAP, sizeof(void *));
-            if (na == NULL) {
-                return MT_ERR_NOMEM;
-            }
-            *arr = na;
-        }
+    if (n < INITIAL_ARRAY_CAP) {
+        if (!*arr) { *arr = calloc(INITIAL_ARRAY_CAP, sizeof(void *)); }
+        return *arr ? MT_OK : MT_ERR_NOMEM;
     }
+    if (n & (n - 1)) { return MT_OK; }
+    if (n > SIZE_MAX / 2 / sizeof(void *)) { return MT_ERR_LIMIT; }
+    void **next = realloc(*arr, n * 2 * sizeof(void *));
+    if (!next) { return MT_ERR_NOMEM; }
+    *arr = next;
     return MT_OK;
 }
 
 mt_err_t mt_group_add_rule(mt_group_t *g, mt_rule_t *r)
 {
-    mt_err_t err = grow_array((void ***)&g->rules, g->n_rules);
+    mt_err_t err = mt_config_grow_array((void ***)&g->rules, g->n_rules);
     if (err != MT_OK) {
         return err;
     }
@@ -119,7 +114,7 @@ mt_err_t mt_group_add_rule(mt_group_t *g, mt_rule_t *r)
 
 static void *rule_vector(size_t n, size_t element_size)
 {
-    /* Match grow_array's capacity so a later append can reuse this vector. */
+    /* Match the geometric capacity so a later append can reuse this vector. */
     size_t cap = INITIAL_ARRAY_CAP;
     while (cap < n) {
         if (cap > SIZE_MAX / 2 / element_size) { return NULL; }
@@ -248,7 +243,7 @@ void mt_subscription_free(mt_subscription_t *s)
 
 mt_err_t mt_subscription_add_rule(mt_subscription_t *s, mt_sub_rule_t *r)
 {
-    mt_err_t err = grow_array((void ***)&s->rules, s->n_rules);
+    mt_err_t err = mt_config_grow_array((void ***)&s->rules, s->n_rules);
     if (err != MT_OK) {
         return err;
     }
@@ -306,7 +301,7 @@ mt_err_t mt_subscription_override_set(mt_subscription_t *s, const char *rule,
     if (!entry) { return MT_ERR_NOMEM; }
     mt_err_t err = mt_strset(&entry->rule, rule);
     if (err == MT_OK) { err = mt_strset(&entry->type, type); }
-    if (err == MT_OK) { err = grow_array((void ***)&s->overrides, s->n_overrides); }
+    if (err == MT_OK) { err = mt_config_grow_array((void ***)&s->overrides, s->n_overrides); }
     if (err == MT_OK) {
         err = mt_lookup_put(&s->override_index, rule, strlen(rule), s->n_overrides, NULL);
     }
@@ -714,7 +709,7 @@ mt_err_t mt_config_check_subscription_ids(const mt_config_t *c, const mt_id_set_
 
 mt_err_t mt_config_add_group(mt_config_t *c, mt_group_t *g)
 {
-    mt_err_t err = grow_array((void ***)&c->groups, c->n_groups);
+    mt_err_t err = mt_config_grow_array((void ***)&c->groups, c->n_groups);
     if (err != MT_OK) {
         return err;
     }
@@ -743,7 +738,7 @@ void mt_config_clear_groups(mt_config_t *c)
 
 mt_err_t mt_config_add_subscription(mt_config_t *c, mt_subscription_t *s)
 {
-    mt_err_t err = grow_array((void ***)&c->subscriptions, c->n_subscriptions);
+    mt_err_t err = mt_config_grow_array((void ***)&c->subscriptions, c->n_subscriptions);
     if (err != MT_OK) {
         return err;
     }
@@ -826,7 +821,7 @@ mt_err_t mt_profile_add_interface(mt_profile_t *p, const char *name)
     if (p->n_interfaces >= SIZE_MAX / (2 * sizeof(char *))) { return MT_ERR_LIMIT; }
     char *copy = strdup(name);
     if (!copy) { return MT_ERR_NOMEM; }
-    mt_err_t err = grow_array((void ***)&p->interfaces, p->n_interfaces);
+    mt_err_t err = mt_config_grow_array((void ***)&p->interfaces, p->n_interfaces);
     if (err != MT_OK) { free(copy); return err; }
     p->interfaces[p->n_interfaces++] = copy;
     return MT_OK;
@@ -836,7 +831,7 @@ mt_err_t mt_config_add_profile(mt_config_t *c, mt_profile_t *p)
 {
     if (!c || !p) { return MT_ERR_INVAL; }
     if (c->n_profiles >= SIZE_MAX / (2 * sizeof(void *))) { return MT_ERR_LIMIT; }
-    mt_err_t err = grow_array((void ***)&c->profiles, c->n_profiles);
+    mt_err_t err = mt_config_grow_array((void ***)&c->profiles, c->n_profiles);
     if (err != MT_OK) { return err; }
     c->profiles[c->n_profiles++] = p;
     return MT_OK;

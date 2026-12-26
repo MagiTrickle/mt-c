@@ -1,7 +1,6 @@
 #include "magitrickle/hosts_json.h"
 #include "magitrickle/models.h"
-#include "magitrickle/lookup.h"
-#include "magitrickle/id_pool.h"
+#include "rows.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -131,11 +130,24 @@ static mt_err_t append_manual_rule(mt_hosts_group_t *group, mt_hosts_rule_t *rul
     return err;
 }
 
-static mt_err_t parse_group(const cJSON *j, mt_hosts_group_t **out, mt_id_pool_t *ids) {
-    *out = NULL;
+mt_err_t mt_hosts_read_rule(const cJSON *item, mt_hosts_group_t *g,
+                            mt_id_pool_t *ids, mt_lookup_t *pairs) {
+    if (!object_valid(item)) { return MT_ERR_INVAL; }
+    mt_hosts_rule_t *r = calloc(1, sizeof(*r));
+    if (!r) { return MT_ERR_NOMEM; }
+    mt_err_t err = id_value(item, &r->id, ids);
+    if (err == MT_OK) { err = string_value(item, "type", &r->type, MT_RULE_DOMAIN, 9, true); }
+    if (err == MT_OK) { err = string_value(item, "rule", &r->rule, NULL, MT_HOSTS_MAX_PATTERN_BYTES, true); }
+    if (err == MT_OK) { err = mt_hosts_normalize_rule(r->type, &r->rule); }
+    if (err == MT_OK) { err = boolean_value(item, "enable", &r->enable, false); }
+    if (err == MT_OK) { err = string_value(item, "address", &r->address, NULL, 64, true); }
+    if (err == MT_OK) { err = mt_hosts_normalize_address(&r->address, AF_UNSPEC, false); }
+    if (err != MT_OK) { mt_hosts_rule_free(r); return err; }
+    return append_manual_rule(g, r, pairs);
+}
+
+static mt_err_t parse_group(const cJSON *j, mt_hosts_group_t *g, mt_id_pool_t *ids) {
     if (!object_valid(j)) { return MT_ERR_INVAL; }
-    mt_hosts_group_t *g = calloc(1, sizeof(*g));
-    if (!g) { return MT_ERR_NOMEM; }
     uint32_t priority = 0;
     mt_err_t err = id_value(j, &g->id, ids);
     if (err == MT_OK) { err = string_value(j, "name", &g->name, NULL, 255, true); }
@@ -150,30 +162,19 @@ static mt_err_t parse_group(const cJSON *j, mt_hosts_group_t **out, mt_id_pool_t
     const cJSON *rules = field(j, "rules"), *item;
     size_t count = 0;
     if (err == MT_OK) { err = array_size(rules, &count); }
+    if (err == MT_OK && count && g->rules) { return MT_ERR_INVAL; }
     if (err == MT_OK && count && !(g->rules = calloc(count, sizeof(*g->rules)))) { err = MT_ERR_NOMEM; }
     mt_lookup_t pairs = {0};
     cJSON_ArrayForEach(item, rules) {
         if (err != MT_OK) { break; }
-        mt_hosts_rule_t *r = calloc(1, sizeof(*r));
-        if (!r) { err = MT_ERR_NOMEM; break; }
-        if (!object_valid(item)) { mt_hosts_rule_free(r); err = MT_ERR_INVAL; break; }
-        err = id_value(item, &r->id, ids);
-        if (err == MT_OK) { err = string_value(item, "type", &r->type, MT_RULE_DOMAIN, 9, true); }
-        if (err == MT_OK) { err = string_value(item, "rule", &r->rule, NULL, MT_HOSTS_MAX_PATTERN_BYTES, true); }
-        if (err == MT_OK) { err = mt_hosts_normalize_rule(r->type, &r->rule); }
-        if (err == MT_OK) { err = boolean_value(item, "enable", &r->enable, false); }
-        if (err == MT_OK) { err = string_value(item, "address", &r->address, NULL, 64, true); }
-        if (err == MT_OK) { err = mt_hosts_normalize_address(&r->address, AF_UNSPEC, false); }
-        if (err != MT_OK) { mt_hosts_rule_free(r); break; }
-        err = append_manual_rule(g, r, &pairs);
+        err = mt_hosts_read_rule(item, g, ids, &pairs);
     }
     mt_lookup_clear(&pairs);
-    if (err != MT_OK) { mt_hosts_group_free(g); return err; }
-    *out = g; return MT_OK;
+    return err;
 }
 
-static mt_err_t parse_record(const cJSON *j, mt_hosts_record_t **out, mt_id_pool_t *ids, mt_lookup_t *pairs) {
-    *out = NULL;
+mt_err_t mt_hosts_read_record(const cJSON *j, mt_hosts_subscription_t *s,
+                              mt_id_pool_t *ids, mt_lookup_t *pairs) {
     if (!object_valid(j)) { return MT_ERR_INVAL; }
     mt_hosts_record_t *r = calloc(1, sizeof(*r));
     if (!r) { return MT_ERR_NOMEM; }
@@ -188,14 +189,25 @@ static mt_err_t parse_record(const cJSON *j, mt_hosts_record_t **out, mt_id_pool
     if (err == MT_OK) { err = mt_lookup_put(pairs, key.bytes, key.len, 0, &inserted); }
     if (err == MT_OK && !inserted) { err = MT_ERR_EXIST; }
     if (err != MT_OK) { mt_hosts_record_free(r); return err; }
-    *out = r; return MT_OK;
+    s->rules[s->n_rules++] = r;
+    return MT_OK;
 }
 
-static mt_err_t parse_subscription(const cJSON *j, mt_hosts_subscription_t **out, mt_id_pool_t *ids, bool persisted) {
-    *out = NULL;
+mt_err_t mt_hosts_read_override(const cJSON *item, mt_hosts_subscription_t *s) {
+    if (!object_valid(item)) { return MT_ERR_INVAL; }
+    mt_hosts_override_t *o = calloc(1, sizeof(*o));
+    if (!o) { return MT_ERR_NOMEM; }
+    s->overrides[s->n_overrides++] = o;
+    mt_err_t err = string_value(item, "rule", &o->rule, NULL, 255, true);
+    if (err == MT_OK) { err = string_value(item, "address", &o->address, NULL, 64, true); }
+    if (err == MT_OK) { err = mt_hosts_normalize_domain(&o->rule); }
+    if (err == MT_OK) { err = mt_hosts_normalize_address(&o->address, AF_UNSPEC, false); }
+    if (err == MT_OK) { err = boolean_value(item, "enable", &o->enable, false); }
+    return err;
+}
+
+static mt_err_t parse_subscription(const cJSON *j, mt_hosts_subscription_t *s, mt_id_pool_t *ids, bool persisted) {
     if (!object_valid(j)) { return MT_ERR_INVAL; }
-    mt_hosts_subscription_t *s = calloc(1, sizeof(*s));
-    if (!s) { return MT_ERR_NOMEM; }
     mt_err_t err = id_value(j, &s->id, ids);
     uint32_t priority = 0;
     if (err == MT_OK) { err = string_value(j, "name", &s->name, NULL, 255, true); }
@@ -215,68 +227,76 @@ static mt_err_t parse_subscription(const cJSON *j, mt_hosts_subscription_t **out
     const cJSON *rules = field(j, "rules"), *item;
     size_t count = 0;
     if (err == MT_OK) { err = array_size(rules, &count); }
+    if (err == MT_OK && count && s->rules) { return MT_ERR_INVAL; }
     if (err == MT_OK && count && !(s->rules = calloc(count, sizeof(*s->rules)))) { err = MT_ERR_NOMEM; }
     mt_lookup_t pairs = {0};
     cJSON_ArrayForEach(item, rules) {
         if (err != MT_OK) { break; }
-        mt_hosts_record_t *r = NULL;
-        err = parse_record(item, &r, ids, &pairs);
-        if (err == MT_OK) { s->rules[s->n_rules++] = r; }
+        err = mt_hosts_read_record(item, s, ids, &pairs);
     }
     mt_lookup_clear(&pairs);
     const cJSON *overrides = field(j, "overrides");
     s->overrides_present = overrides != NULL;
     if (err == MT_OK) { err = array_size(overrides, &count); }
+    if (err == MT_OK && count && s->overrides) { return MT_ERR_INVAL; }
     if (err == MT_OK && count && !(s->overrides = calloc(count, sizeof(*s->overrides)))) { err = MT_ERR_NOMEM; }
     cJSON_ArrayForEach(item, overrides) {
         if (err != MT_OK) { break; }
-        mt_hosts_override_t *o = calloc(1, sizeof(*o));
-        if (!o) { err = MT_ERR_NOMEM; break; }
-        s->overrides[s->n_overrides++] = o;
-        if (!object_valid(item)) { err = MT_ERR_INVAL; break; }
-        err = string_value(item, "rule", &o->rule, NULL, 255, true);
-        if (err == MT_OK) { err = string_value(item, "address", &o->address, NULL, 64, true); }
-        if (err == MT_OK) { err = mt_hosts_normalize_domain(&o->rule); }
-        if (err == MT_OK) { err = mt_hosts_normalize_address(&o->address, AF_UNSPEC, false); }
-        if (err == MT_OK) { err = boolean_value(item, "enable", &o->enable, false); }
+        err = mt_hosts_read_override(item, s);
     }
     if (err == MT_OK && persisted) { err = mt_hosts_sub_merge_overrides(s, NULL); }
-    if (err != MT_OK) { mt_hosts_subscription_free(s); return err; }
-    *out = s; return MT_OK;
+    return err;
 }
 
-mt_err_t mt_hosts_config_parse_json(const cJSON *j, mt_hosts_config_t *out,
-                                   bool persisted, char *message, size_t size) {
-    memset(out, 0, sizeof(*out));
+mt_err_t mt_hosts_read_config(const cJSON *j, mt_hosts_config_t *out, bool persisted,
+                              mt_id_pool_t *group_ids, mt_id_pool_t *sub_ids) {
     mt_err_t err = object_valid(j) ? MT_OK : MT_ERR_INVAL;
     const cJSON *groups = field(j, "groups"), *subs = field(j, "subscriptions"), *item;
     size_t ng = 0, ns = 0;
     if (err == MT_OK) { err = array_size(groups, &ng); }
     if (err == MT_OK) { err = array_size(subs, &ns); }
-    if (err == MT_OK && ng && !(out->groups = calloc(ng, sizeof(*out->groups)))) { err = MT_ERR_NOMEM; }
-    if (err == MT_OK && ns && !(out->subscriptions = calloc(ns, sizeof(*out->subscriptions)))) { err = MT_ERR_NOMEM; }
-    mt_id_pool_t ids = {0}; size_t records = 0;
+    if (err != MT_OK) { return err; }
+    if ((out->groups && ng != out->n_groups) || (out->subscriptions && ns != out->n_subscriptions)) {
+        return MT_ERR_INVAL;
+    }
+    if (ng && !out->groups && !(out->groups = calloc(ng, sizeof(*out->groups)))) { return MT_ERR_NOMEM; }
+    if (ns && !out->subscriptions && !(out->subscriptions = calloc(ns, sizeof(*out->subscriptions)))) { return MT_ERR_NOMEM; }
+    out->n_groups = ng;
+    out->n_subscriptions = ns;
+    size_t records = 0, i = 0;
     cJSON_ArrayForEach(item, groups) {
-        if (err != MT_OK) { break; }
-        mt_hosts_group_t *g = NULL;
-        err = parse_group(item, &g, &ids);
-        if (err == MT_OK) { out->groups[out->n_groups++] = g; records += g->n_rules; }
-        if (records > MT_HOSTS_MAX_RECORDS) { err = MT_ERR_LIMIT; }
+        mt_hosts_group_t **slot = &out->groups[i++];
+        if (!*slot && !(*slot = calloc(1, sizeof(**slot)))) { return MT_ERR_NOMEM; }
+        err = parse_group(item, *slot, group_ids);
+        if (err != MT_OK) { return err; }
+        records += (*slot)->n_rules;
+        if (records > MT_HOSTS_MAX_RECORDS) { return MT_ERR_LIMIT; }
     }
-    mt_id_set_clear(&ids.used); /* Editor IDs are global within each collection. */
+    mt_id_set_clear(&group_ids->used); /* IDs are global within each collection. */
+    i = 0;
     cJSON_ArrayForEach(item, subs) {
-        if (err != MT_OK) { break; }
-        mt_hosts_subscription_t *s = NULL;
-        err = parse_subscription(item, &s, &ids, persisted);
-        if (err == MT_OK) { out->subscriptions[out->n_subscriptions++] = s; records += s->n_rules; }
-        if (records > MT_HOSTS_MAX_RECORDS) { err = MT_ERR_LIMIT; }
+        mt_hosts_subscription_t **slot = &out->subscriptions[i++];
+        if (!*slot && !(*slot = calloc(1, sizeof(**slot)))) { return MT_ERR_NOMEM; }
+        err = parse_subscription(item, *slot, sub_ids, persisted);
+        if (err != MT_OK) { return err; }
+        records += (*slot)->n_rules;
+        if (records > MT_HOSTS_MAX_RECORDS) { return MT_ERR_LIMIT; }
     }
+    out->present = true;
+    return MT_OK;
+}
+
+mt_err_t mt_hosts_config_parse_json(const cJSON *j, mt_hosts_config_t *out,
+                                   bool persisted, char *message, size_t size) {
+    memset(out, 0, sizeof(*out));
+    mt_id_pool_t ids = {0};
+    mt_err_t err = mt_hosts_read_config(j, out, persisted, &ids, &ids);
     mt_id_set_clear(&ids.used);
     if (err != MT_OK) {
         if (message && size) { snprintf(message, size, "Invalid domain addresses: check IDs, names, rule types/patterns, IPv4/IPv6 addresses, download interfaces and duplicate records"); }
         mt_hosts_config_clear(out); return err;
     }
-    out->present = true; return MT_OK;
+    return MT_OK;
 }
 
 mt_err_t mt_hosts_config_clone(mt_hosts_config_t *out, const mt_hosts_config_t *source) {
