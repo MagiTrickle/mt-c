@@ -190,12 +190,6 @@ static char *next_word(char **cursor)
     return begin;
 }
 
-static mt_source_key_t hosts_key(const void *array, size_t i)
-{
-    mt_hosts_record_t *const *rows = array;
-    return (mt_source_key_t){rows[i]->rule, rows[i]->address};
-}
-
 typedef struct parse_state {
     mt_hosts_record_t **records;
     size_t count;
@@ -240,7 +234,7 @@ mt_err_t mt_hosts_parse(const char *text, mt_hosts_record_t ***records,
     if (cancel && atomic_load(cancel)) { return MT_ERR_CANCELED; }
     if (length >= 3 && memcmp(text, "\xef\xbb\xbf", 3) == 0) { text += 3; }
     char line[MT_HOSTS_MAX_LINE_BYTES + 1];
-    parse_state_t state = {.seen.key_at = hosts_key};
+    parse_state_t state = {.seen.key_at = mt_hosts_key};
     mt_err_t err = MT_OK;
     while (*text && err == MT_OK) {
         if (cancel && atomic_load(cancel)) { err = MT_ERR_CANCELED; break; }

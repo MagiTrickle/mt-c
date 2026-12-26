@@ -7,11 +7,18 @@
 
 #include "magitrickle/domain_hash.h"
 #include "magitrickle/err.h"
+#include "magitrickle/hosts.h"
 
 /* One key shape per download. Routing uses text, Hosts uses a name/IP pair. */
 typedef struct mt_source_key {
     const char *rule, *address;
 } mt_source_key_t;
+
+static inline mt_source_key_t mt_hosts_key(const void *array, size_t i)
+{
+    mt_hosts_record_t *const *rows = array;
+    return (mt_source_key_t){rows[i]->rule, rows[i]->address};
+}
 
 /* Rule strings outlive the index. Keep one-based row numbers in the low
  * bits and reject most collisions with the spare hash bits. The caller
