@@ -303,7 +303,7 @@ esac
         self.assertIn("variant: keenetic\n            target: mt-c-keenetic\n", assets)
         self.assertIn("target: ${{ matrix.target }}", assets)
         self.assertIn("reuse: true", assets)
-        self.assertIn("sh src/frontend/tools/set-version.sh", assets)
+        self.assertIn('make -C src/frontend set-version OUT_DIR="$PWD/$FRONTEND"', assets)
         self.assertNotIn("--remote", assets)
 
     def test_bundles_and_emulator_use_the_action_from_the_gitlink(self):

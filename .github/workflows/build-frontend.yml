@@ -81,7 +81,7 @@ jobs:
         run: |
           set -a
           . .build/package.env
-          sh src/frontend/tools/set-version.sh "$FRONTEND"
+          make -C src/frontend set-version OUT_DIR="$PWD/$FRONTEND"
       - name: Verify platform isolation
         run: python3 tools/tests/keenetic_policy_isolation.py --${{ matrix.variant }}-frontend "$FRONTEND"
       - uses: actions/upload-artifact@v6
