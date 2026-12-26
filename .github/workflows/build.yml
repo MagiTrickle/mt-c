@@ -35,15 +35,15 @@ jobs:
   build:
     name: Build packages (${{ matrix.label }})
     needs: prepare
-    # The prebuilt KN-1910 emulator requires glibc 2.43.
+    # Keenetic's prebuilt emulator requires glibc 2.43.
     runs-on: >-
-      ${{ matrix.name == 'mipsel-3.4_kn' && (github.event_name == 'push' || github.event_name == 'pull_request')
+      ${{ matrix.kn_model != '' && (github.event_name == 'push' || github.event_name == 'pull_request')
           && 'ubuntu-26.04' || 'ubuntu-24.04' }}
     permissions:
       contents: write
       packages: read
     env:
-      RUN_KEENETIC: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && matrix.name == 'mipsel-3.4_kn' }}
+      RUN_KEENETIC: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && matrix.kn_model != '' }}
       RUN_OPENWRT: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && matrix.name == 'aarch64_cortex-a53' && (startsWith(matrix.openwrt_version, '24.10.') || startsWith(matrix.openwrt_version, '25.12.')) }}
     strategy:
       fail-fast: false
@@ -592,16 +592,17 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-      - name: Start KeeneticOS with Entware
+      - name: Start KeeneticOS with Entware on KN-${{ matrix.kn_model }}
         id: router
         if: env.RUN_KEENETIC == 'true'
         timeout-minutes: 15
-        uses: spatiumstas/router-emulator@bda339923e05965c9b2a5d153099c0eed14b2a03 # v1
+        uses: spatiumstas/router-emulator@3516e3c3f8d68fac02ae3829d5de54354c8b8e3f # v1
         with:
-          preset: keenetic-kn-1910
-          boot-url: https://raw.githubusercontent.com/keenetic/keenetic-sdk/5.01/target/linux/mt7621/KN-1910/boot.bin
-          firmware-url: https://osvault.keenetic.net/KN-1910/5.02/KN-1910_stable_5.2.2_5.02.C.2.0-1.bin
-          entware: https://bin.entware.net/mipselsf-k3.4/installer/mipsel-installer.tar.gz
+          preset: keenetic-kn-${{ matrix.kn_model }}
+          boot-url: ${{ matrix.kn_boot }}
+          fip-url: ${{ matrix.kn_fip }}
+          firmware-url: https://osvault.keenetic.net/KN-${{ matrix.kn_model }}/5.02/KN-${{ matrix.kn_model }}_stable_5.2.2_5.02.C.2.0-1.bin
+          entware: ${{ matrix.kn_entware }}
           wan-mode: user
           lan-mode: user
           lan-forwards: '8080:80,8022:222,8081:8080,8053:53,8053:53/udp'
@@ -615,6 +616,8 @@ jobs:
         timeout-minutes: 15
         env:
           PACKAGE: ${{ steps.package_outputs.outputs.package_1_path }}
+          KN_MODEL: KN-${{ matrix.kn_model }}
+          KN_TARGET: ${{ matrix.name }}
           SSH_KEY: ${{ steps.router.outputs.ssh-key }}
           SSH_PORT: ${{ steps.router.outputs.ssh-port }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -622,7 +625,7 @@ jobs:
           set -euo pipefail
           . .build/entware-package.env
           python3 tools/ci/router_emulator_updates.py --destination .build/keenetic \
-            --suffix entware_mipsel-3.4_kn.ipk --before-version "$PKG_VERSION" --before-revision "$PKG_REVISION"
+            --suffix "entware_${KN_TARGET}.ipk" --before-version "$PKG_VERSION" --before-revision "$PKG_REVISION"
           unset GITHUB_TOKEN
           export CHROME_PATH="$(command -v google-chrome || command -v chromium)"
           test -x "$CHROME_PATH"

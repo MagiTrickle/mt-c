@@ -1,4 +1,4 @@
-// Run only against the disposable KN-1910 started by router-emulator.
+// Run only against the disposable Keenetic started by router-emulator.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -13,7 +13,8 @@ const require = createRequire(new URL("../../src/frontend/package.json", import.
 const { chromium, expect } = require("@playwright/test");
 const [baseline, candidate] = process.argv.slice(2);
 const { SSH_PORT, SSH_KEY, CHROME_PATH, API_PORT = "8081", DNS_PORT = "8053" } = process.env;
-assert(baseline && candidate && SSH_KEY && SSH_PORT && CHROME_PATH);
+const { KN_MODEL, KN_TARGET } = process.env;
+assert(baseline && candidate && SSH_KEY && SSH_PORT && CHROME_PATH && KN_MODEL && KN_TARGET);
 const origin = `http://127.0.0.1:${API_PORT}`;
 const config = "/opt/var/lib/magitrickle/config.yaml";
 const init = "/opt/etc/init.d/S99magitrickle";
@@ -57,9 +58,9 @@ async function eventually(label, check) {
 }
 
 function prepare() {
+  assert(ssh("ndmc -c 'show version'").includes(KN_MODEL));
+  assert(ssh("opkg print-architecture").split("\n").some(line => line.startsWith(`arch ${KN_TARGET} `)));
   ssh(`
-    ndmc -c 'show version' | grep -q KN-1910
-    opkg print-architecture | grep -Fq 'arch mipsel-3.4_kn '
     test ! -e /opt/bin/magitrickled
     date -u -s '${new Date().toISOString().slice(0, 19).replace("T", " ")}' >/dev/null || true
     mkdir -p /opt/tmp
@@ -74,7 +75,7 @@ function prepare() {
     retry opkg update
     retry opkg install ip-full ipset iptables socat ca-bundle
   `);
-  console.log("PASS KN-1910 and Entware dependencies");
+  console.log("PASS", KN_MODEL, KN_TARGET, "and Entware dependencies");
 }
 
 function install(file) {

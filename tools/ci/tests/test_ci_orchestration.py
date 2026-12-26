@@ -115,14 +115,17 @@ class TestCIOrchestration(unittest.TestCase):
         self.assertNotIn("  keenetic:\n", build)
         gate = build.split("RUN_KEENETIC: ", 1)[1].splitlines()[0]
         self.assertIn("(github.event_name == 'push' || github.event_name == 'pull_request')", gate)
-        self.assertIn("matrix.name == 'mipsel-3.4_kn'", gate)
+        self.assertIn("matrix.kn_model != ''", gate)
         tests = build.split("      - name: Upload package artifact 1\n", 1)[1].split(
             "      - name: Upload package to release\n", 1
         )[0]
         self.assertNotIn("actions/download-artifact", tests)
         self.assertNotIn("secrets.", tests)
         self.assertNotIn("continue-on-error", tests)
-        self.assertIn("preset: keenetic-kn-1910", tests)
+        self.assertIn("preset: keenetic-kn-${{ matrix.kn_model }}", tests)
+        self.assertIn("fip-url: ${{ matrix.kn_fip }}", tests)
+        self.assertIn("KN_TARGET: ${{ matrix.name }}", tests)
+        self.assertIn('--suffix "entware_${KN_TARGET}.ipk"', tests)
         self.assertRegex(tests, r"spatiumstas/router-emulator@[a-f0-9]{40}\b")
         self.assertEqual(tests.count("if: env.RUN_KEENETIC == 'true'"), 2)
         self.assertIn("PACKAGE: ${{ steps.package_outputs.outputs.package_1_path }}", tests)

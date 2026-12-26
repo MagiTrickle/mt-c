@@ -22,6 +22,23 @@ RELEASE_FORMATS = {"24.10": "ipk", "25.12": "apk"}
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*")
 SDK_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
+# Attach emulator inputs to the matching package job. The configs still select the builds.
+FILOGIC = "https://downloads.openwrt.org/releases/25.12.5/targets/mediatek/filogic/openwrt-25.12.5-mediatek-filogic"
+KEENETIC = {
+    "mipsel-3.4_kn": {
+        "kn_model": "1910",
+        "kn_boot": "https://raw.githubusercontent.com/keenetic/keenetic-sdk/5.01/target/linux/mt7621/KN-1910/boot.bin",
+        "kn_fip": "",
+        "kn_entware": "https://bin.entware.net/mipselsf-k3.4/installer/mipsel-installer.tar.gz",
+    },
+    "aarch64-3.10_kn": {
+        "kn_model": "3812",
+        "kn_boot": f"{FILOGIC}-cudy_wr3000p-v1-ubootmod-preloader.bin",
+        "kn_fip": f"{FILOGIC}-mediatek_mt7981-rfb-spim-nand-bl31-uboot.fip",
+        "kn_entware": "https://bin.entware.net/aarch64-k3.10/installer/aarch64-installer.tar.gz",
+    },
+}
+
 
 class ConfigError(ValueError):
     pass
@@ -93,6 +110,7 @@ def build_matrix(config_dir=ROOT / "config"):
             if OPENWRT_FIELDS.intersection(values):
                 raise ConfigError(f"{path}: Entware config must not contain OpenWrt metadata")
             item["entware_arch"] = name.removesuffix("_kn")
+            item.update(KEENETIC.get(name, {}))
             matrix.append(item)
             continue
 

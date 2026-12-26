@@ -73,6 +73,24 @@ class MatrixTests(unittest.TestCase):
         self.assertTrue(all(row["package_ext"] == "ipk" and not row["openwrt_version"] for row in matrix))
         self.assertIn("mipsel-3.4_kn", {row["name"] for row in matrix})
 
+    def test_keenetic_presets_only_annotate_supported_entware_flavors(self):
+        for arch in ("mipsel-3.4", "aarch64-3.10", "mips-3.4"):
+            self.config(arch, platform="entware")
+            self.config(arch + "_kn", platform="entware")
+        matrix = MODULE.build_matrix(self.configs)
+        self.assertEqual(len(matrix), 6)
+        boards = {item["name"]: item for item in matrix if item.get("kn_model")}
+        self.assertEqual({name: row["kn_model"] for name, row in boards.items()},
+                         {"mipsel-3.4_kn": "1910", "aarch64-3.10_kn": "3812"})
+        mips = boards["mipsel-3.4_kn"]
+        self.assertTrue(mips["kn_boot"].endswith("/KN-1910/boot.bin"))
+        self.assertFalse(mips["kn_fip"])
+        self.assertTrue(mips["kn_entware"].endswith("/mipsel-installer.tar.gz"))
+        arm = boards["aarch64-3.10_kn"]
+        self.assertTrue(arm["kn_boot"].endswith("-preloader.bin"))
+        self.assertTrue(arm["kn_fip"].endswith(".fip"))
+        self.assertTrue(arm["kn_entware"].endswith("/aarch64-installer.tar.gz"))
+
     def test_missing_mapping_fails_instead_of_dropping_new_config(self):
         self.config("x64-3.2", platform="entware")
         path = self.config("new_arch")
