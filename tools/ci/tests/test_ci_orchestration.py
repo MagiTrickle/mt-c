@@ -111,6 +111,7 @@ class TestCIOrchestration(unittest.TestCase):
         self.assertIn("PRESET: cudy-${{ matrix.cudy_model }}", build)
         self.assertIn("PROFILE: cudy_${{ matrix.cudy_model }}", build)
         self.assertNotIn("matrix.openwrt_version ==", build)
+        self.assertIn("playwright install --with-deps --only-shell chromium", build)
         self.assertIn("Upload router-emulator smoke evidence", build)
 
     def test_emulators_run_in_the_matching_package_job_without_matrix_barrier(self):

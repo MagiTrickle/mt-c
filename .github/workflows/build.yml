@@ -693,7 +693,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mtd-utils unzip openssl
-          (cd src/frontend && bun x --bun --no-install playwright install --with-deps chromium)
+          (cd src/frontend && bun x --bun --no-install playwright install --with-deps --only-shell chromium)
 
           test_root="$GITHUB_WORKSPACE/.build/router-emulator-smoke"
           mkdir -p "$test_root"
