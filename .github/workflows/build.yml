@@ -110,7 +110,7 @@ jobs:
           artifacts_dir="${RUNNER_TEMP}/mt-c-artifacts-${{ matrix.name }}"
           mkdir -p "$feed_dir/mt-c" "$artifacts_dir"
           cp tools/ci/entware-package/Makefile "$feed_dir/mt-c/Makefile"
-          cp files/entware/_ipk/control/postinst "$feed_dir/mt-c/postinst"
+          cp files/entware/_ipk/control/{postinst,prerm} "$feed_dir/mt-c/"
           {
             printf 'MAGITRICKLE_VERSION:=%s\n' "$PKG_VERSION"
             printf 'MAGITRICKLE_RELEASE:=%s\n' "$PKG_REVISION"

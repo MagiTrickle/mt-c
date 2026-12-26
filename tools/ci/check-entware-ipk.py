@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Validate an SDK-built mt-c Entware IPK without modifying it.
 
-The SDK recipe must supply the repository's canonical, self-contained hook.
-Execute it with /opt paths rebound to a temporary fixture; no host service
+The SDK recipe must supply the repository's canonical, self-contained hooks.
+Execute them with /opt paths rebound to a temporary fixture; no host service
 is started. Both tar.gz and ar IPK containers are supported.
 """
 
@@ -98,8 +98,6 @@ def read_package(package, expected_architecture=None):
             if architecture != expected_architecture:
                 raise PackageError(f"package Architecture is {architecture!r}, "
                                    f"expected {expected_architecture!r}")
-    if "postinst" not in files or files["postinst"][1] is None:
-        raise PackageError("IPK has no regular postinst")
 
     data = read_tar(parts["data.tar.gz"], "payload")
     payload = {safe_name(entry.name): (entry, body) for entry, body in data}
@@ -110,68 +108,84 @@ def read_package(package, expected_architecture=None):
             raise PackageError(f"Entware payload is missing executable {name}")
     if not payload["opt/bin/magitrickled"][1].startswith(b"\x7fELF"):
         raise PackageError("Entware magitrickled is not an ELF executable")
-    return original, is_ar, entries, parts, control
+    return files
 
 
-def canonical_postinst(path):
+def canonical_hook(path):
     contents = path.read_bytes()
     if not contents.startswith(b"#!/bin/sh\n") or b"\x00" in contents:
-        raise PackageError("canonical postinst must be a /bin/sh script")
+        raise PackageError(f"canonical {path.name} must be a /bin/sh script")
     contents.decode("utf-8")
     return contents
 
 
-def check_postinst_runtime(contents):
+def check_hook_runtime(script, contents):
     """Execute the real hook logic with only its /opt paths relocated.
 
     The init fixture records calls and supplies a known result. No functions.sh
     is provided: a generated SDK wrapper must fail this check by skipping init.
     This checks the maintainer-script contract, not the router daemon itself.
     """
-    with tempfile.TemporaryDirectory(prefix="mt-c-postinst-") as temporary:
+    with tempfile.TemporaryDirectory(prefix=f"mt-c-{script}-") as temporary:
         root = Path(temporary)
         init = root / "opt/etc/init.d/S99magitrickle"
         init.parent.mkdir(parents=True)
         init.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$MTC_INIT_TRACE"\nexit "$MTC_INIT_RESULT"\n')
         init.chmod(0o755)
-        hook = root / "mt-c.postinst"
+        pidof = root / "pidof"
+        pidof.write_text('#!/bin/sh\n[ "$1" = magitrickled ] && [ "$MTC_RUNNING" = 1 ]\n')
+        pidof.chmod(0o755)
+        hook = root / f"mt-c.{script}"
         hook.write_text(contents.decode("utf-8").replace("/opt/", f"{root}/opt/"))
         trace = root / "init-calls"
-        cases = (
-            ("install", {"PKG_ROOT": "/", "PKG_UPGRADE": "0"}, 0, ["restart"]),
-            ("upgrade", {"PKG_ROOT": "/", "PKG_UPGRADE": "1"}, 0, ["restart"]),
-            ("restart failure", {"PKG_ROOT": "/", "PKG_UPGRADE": "1", "MTC_INIT_RESULT": "23"}, 23, ["restart"]),
-            ("scripts disabled", {"IPKG_NO_SCRIPT": "1"}, 0, []),
-            ("offline install", {"IPKG_INSTROOT": str(root / "offline")}, 0, []),
-        )
-        for name, settings, expected_status, expected_calls in cases:
+        if script == "prerm":
+            cases = [
+                ("remove", "remove", {}, 0, ["stop"]),
+                ("already stopped", "remove", {"MTC_RUNNING": "0"}, 0, []),
+                ("stop failure", "remove", {"MTC_INIT_RESULT": "23"}, 23, ["stop"]),
+                ("upgrade", "upgrade", {"PKG_UPGRADE": "1"}, 0, []),
+                ("upgrade flag", "remove", {"PKG_UPGRADE": "1"}, 0, []),
+            ]
+            action = "remove"
+        else:
+            cases = [
+                ("install", "configure", {"PKG_UPGRADE": "0"}, 0, ["restart"]),
+                ("upgrade", "configure", {"PKG_UPGRADE": "1"}, 0, ["restart"]),
+                ("restart failure", "configure", {"PKG_UPGRADE": "1", "MTC_INIT_RESULT": "23"}, 23, ["restart"]),
+            ]
+            action = "configure"
+        cases.extend([
+            ("scripts disabled", action, {"IPKG_NO_SCRIPT": "1"}, 0, []),
+            ("offline install", action, {"IPKG_INSTROOT": str(root / "offline")}, 0, []),
+        ])
+        for name, argument, settings, expected_status, expected_calls in cases:
             trace.unlink(missing_ok=True)
             env = {key: value for key, value in os.environ.items()
                    if key not in ("IPKG_NO_SCRIPT", "IPKG_INSTROOT", "PKG_ROOT", "PKG_UPGRADE")}
-            env.update(MTC_INIT_TRACE=str(trace), MTC_INIT_RESULT="0")
+            env.update(MTC_INIT_TRACE=str(trace), MTC_INIT_RESULT="0", MTC_RUNNING="1",
+                       PKG_ROOT="/", PATH=f"{root}:{os.defpath}")
             env.update(settings)
-            result = subprocess.run(["/bin/sh", str(hook), "configure"], env=env,
+            result = subprocess.run(["/bin/sh", str(hook), argument], env=env,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     text=True, timeout=10)
             calls = trace.read_text().splitlines() if trace.exists() else []
             if result.returncode != expected_status or calls != expected_calls:
-                raise PackageError(f"postinst {name}: exit {result.returncode}, init calls {calls}; "
+                raise PackageError(f"{script} {name}: exit {result.returncode}, init calls {calls}; "
                                    f"expected exit {expected_status}, calls {expected_calls}")
 
 
 def check_package(package, postinst, expected_architecture=None):
-    _, _, _, _, control = read_package(package, expected_architecture)
-    canonical = canonical_postinst(postinst)
-    packaged_hook = None
-    for entry, body in control:
-        name = safe_name(entry.name)
-        if name == "postinst-pkg":
-            raise PackageError("final Entware IPK must not contain postinst-pkg")
-        if name == "postinst":
-            if body != canonical or entry.mode != 0o755:
-                raise PackageError("final Entware postinst must match the canonical hook with mode 0755")
-            packaged_hook = body
-    check_postinst_runtime(packaged_hook)
+    files = read_package(package, expected_architecture)
+    for script in ("postinst", "prerm"):
+        if f"{script}-pkg" in files:
+            raise PackageError(f"final Entware IPK must not contain {script}-pkg")
+        if script not in files:
+            raise PackageError(f"IPK has no regular {script}")
+        entry, body = files[script]
+        path = postinst if script == "postinst" else postinst.with_name(script)
+        if body != canonical_hook(path) or entry.mode != 0o755:
+            raise PackageError(f"final Entware {script} must match the canonical hook with mode 0755")
+        check_hook_runtime(script, body)
 
 
 def main():
@@ -183,7 +197,7 @@ def main():
     args = parser.parse_args()
     try:
         check_package(args.package, args.postinst, args.expected_architecture)
-        print(f"PASS: {args.package} has a self-contained Entware postinst; runtime hook checks passed")
+        print(f"PASS: {args.package} has self-contained Entware hooks; runtime hook checks passed")
     except (PackageError, OSError, ValueError, tarfile.TarError, subprocess.TimeoutExpired) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1
