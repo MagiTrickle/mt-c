@@ -11,6 +11,7 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "failed at line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 enum { ROWS = 100000 };
+enum dataset { GROUP, SUBSCRIPTION, HOST_GROUP, HOSTS };
 
 static uint64_t cpu_ns(void)
 {
@@ -19,30 +20,54 @@ static uint64_t cpu_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000 + (uint64_t)ts.tv_nsec;
 }
 
-static void populate(mt_config_t *cfg, bool hosts)
+static void populate(mt_config_t *cfg, enum dataset kind)
 {
-    const char *yaml = hosts ?
-        "configVersion: 0.8\nhosts: {groups: [], subscriptions: [{id: aaaaaaaa, name: Hosts, "
-        "url: 'https://example.test/hosts', fetch_interface: lo, enable: true, interval: 86400, "
-        "last_update: 100, rules: [], overrides: []}]}\n" :
-        "configVersion: 0.8\ngroups: [{id: aaaaaaaa, name: Group, interface: blackhole, enable: true}]\n";
+    static const char *const fixtures[] = {
+        [GROUP] = "configVersion: 0.8\ngroups: [{id: aaaaaaaa, name: Group, interface: blackhole, enable: true}]\n",
+        [SUBSCRIPTION] = "configVersion: 0.8\nsubscriptions: [{id: aaaaaaaa, name: Routes, interface: blackhole, "
+                         "url: 'https://example.test/routes', interval: 86400, rules: [], overrides: []}]\n",
+        [HOST_GROUP] = "configVersion: 0.8\nhosts: {groups: [{id: aaaaaaaa, name: Manual, rules: []}]}\n",
+        [HOSTS] = "configVersion: 0.8\nhosts: {groups: [], subscriptions: [{id: aaaaaaaa, name: Hosts, "
+                  "url: 'https://example.test/hosts', fetch_interface: lo, enable: true, interval: 86400, "
+                  "last_update: 100, rules: [], overrides: []}]}\n"
+    };
+    const char *yaml = fixtures[kind];
     CHECK(mt_config_load_buffer(cfg, yaml, strlen(yaml)) == MT_OK);
-    mt_hosts_subscription_t *s = hosts ? cfg->hosts.subscriptions[0] : NULL;
+    mt_hosts_subscription_t *s = kind == HOSTS ? cfg->hosts.subscriptions[0] : NULL;
+    mt_hosts_group_t *g = kind == HOST_GROUP ? cfg->hosts.groups[0] : NULL;
     if (s) {
         s->rules = calloc(ROWS, sizeof(*s->rules));
         CHECK(s->rules);
+    }
+    if (g) {
+        g->rules = calloc(ROWS, sizeof(*g->rules));
+        CHECK(g->rules);
     }
     for (unsigned i = 1; i <= ROWS; i++) {
         mt_id_t id = {{0, (uint8_t)(i >> 16), (uint8_t)(i >> 8), (uint8_t)i}};
         char name[64];
         snprintf(name, sizeof(name), "item%u.example.test", i);
+        const char *address = i % 2 ? "192.0.2.1" : "2001:db8::1";
         if (s) {
             mt_hosts_record_t *r = calloc(1, sizeof(*r));
             CHECK(r && mt_strset(&r->rule, name) == MT_OK);
-            CHECK(mt_strset(&r->address, i % 2 ? "192.0.2.1" : "2001:db8::1") == MT_OK);
+            CHECK(mt_strset(&r->address, address) == MT_OK);
             r->id = id;
             r->enable = true;
             s->rules[s->n_rules++] = r;
+        } else if (g) {
+            mt_hosts_rule_t *r = calloc(1, sizeof(*r));
+            CHECK(r && mt_strset(&r->rule, name) == MT_OK && mt_strset(&r->type, MT_RULE_DOMAIN) == MT_OK);
+            CHECK(mt_strset(&r->address, address) == MT_OK);
+            r->id = id;
+            r->enable = true;
+            g->rules[g->n_rules++] = r;
+        } else if (kind == SUBSCRIPTION) {
+            mt_sub_rule_t *r = mt_sub_rule_new();
+            CHECK(r && mt_strset(&r->rule, name) == MT_OK && mt_strset(&r->type, MT_RULE_DOMAIN) == MT_OK);
+            r->id = id;
+            r->enable = true;
+            CHECK(mt_subscription_add_rule(cfg->subscriptions[0], r) == MT_OK);
         } else {
             mt_rule_t *r = mt_rule_new();
             CHECK(r && mt_strset(&r->rule, name) == MT_OK && mt_strset(&r->type, MT_RULE_DOMAIN) == MT_OK);
@@ -56,16 +81,21 @@ static void populate(mt_config_t *cfg, bool hosts)
 int main(int argc, char **argv)
 {
     if (argc != 4) {
-        fprintf(stderr, "usage: %s group|hosts write|read|json|api FILE\n", argv[0]);
+        fprintf(stderr, "usage: %s group|subscription|host-group|hosts write|read|json|api FILE\n", argv[0]);
         return 2;
     }
-    bool hosts = !strcmp(argv[1], "hosts"), read_file = !strcmp(argv[2], "read");
+    enum dataset kind;
+    if (!strcmp(argv[1], "group")) { kind = GROUP; }
+    else if (!strcmp(argv[1], "subscription")) { kind = SUBSCRIPTION; }
+    else if (!strcmp(argv[1], "host-group")) { kind = HOST_GROUP; }
+    else if (!strcmp(argv[1], "hosts")) { kind = HOSTS; }
+    else { return 2; }
+    bool read_file = !strcmp(argv[2], "read");
     bool write_file = !strcmp(argv[2], "write"), api = !strcmp(argv[2], "api");
-    CHECK(hosts || !strcmp(argv[1], "group"));
-    CHECK(read_file || write_file || !strcmp(argv[2], "json") || (hosts && api));
+    CHECK(read_file || write_file || !strcmp(argv[2], "json") || (kind == HOSTS && api));
     mt_config_t cfg;
     CHECK(mt_config_init_defaults(&cfg) == MT_OK);
-    if (!read_file) { populate(&cfg, hosts); }
+    if (!read_file) { populate(&cfg, kind); }
     const char *path = argv[3];
     FILE *out = read_file ? NULL : fopen(path, "wx");
     CHECK(read_file || out);
@@ -86,8 +116,12 @@ int main(int argc, char **argv)
         CHECK(json && (wire = cJSON_PrintUnformatted(json)));
     }
     uint64_t ns = cpu_ns() - start;
-    CHECK(hosts ? cfg.hosts.n_subscriptions == 1 && cfg.hosts.subscriptions[0]->n_rules == ROWS
-                : cfg.n_groups == 1 && cfg.groups[0]->n_rules == ROWS);
+    switch (kind) {
+    case GROUP: CHECK(cfg.n_groups == 1 && cfg.groups[0]->n_rules == ROWS); break;
+    case SUBSCRIPTION: CHECK(cfg.n_subscriptions == 1 && cfg.subscriptions[0]->n_rules == ROWS); break;
+    case HOST_GROUP: CHECK(cfg.hosts.n_groups == 1 && cfg.hosts.groups[0]->n_rules == ROWS); break;
+    case HOSTS: CHECK(cfg.hosts.n_subscriptions == 1 && cfg.hosts.subscriptions[0]->n_rules == ROWS); break;
+    }
     FILE *proc = fopen("/proc/self/status", "r");
     CHECK(proc);
     char line[128];

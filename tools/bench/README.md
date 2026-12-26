@@ -36,8 +36,9 @@ For configuration I/O, run `make -C src/backend-c bench_config_io`. Each
 invocation uses a fresh process and reports CPU nanoseconds and peak RSS in
 KiB for 100,000 rows. Use new output paths and compare files with `cmp`.
 The YAML write includes atomic persistence. JSON includes serialization but
-excludes writing the result to the file. Use `group` instead of `hosts`
-for routing groups, or `api` instead of `json` for a Hosts subscription response.
+excludes writing the result to the file. Choose `group` or `subscription` for
+routing, `host-group` or `hosts` for domain addresses. The `api` operation
+measures a Hosts subscription response.
 
 ```sh
 bench=src/backend-c/build/host/bench-config-io
