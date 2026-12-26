@@ -516,6 +516,26 @@ TEST quoted_id_shapes(void)
     PASS();
 }
 
+TEST streamed_scalars_keep_yaml_types_and_quoted_text(void)
+{
+    static const char *const values[] = {"~", "Null", "null", "NULL", "nUlL", "true", "no", "007", ".inf", "<<"};
+    for (size_t i = 0; i < sizeof(values) / sizeof(*values); i++) {
+        mt_config_t cfg;
+        ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+        char doc[256];
+        snprintf(doc, sizeof(doc), "configVersion: 0.8\ngroups:\n- rules:\n"
+                 "  - {id: abcd0001, rule: %s, enable: OFF}\n"
+                 "  - {id: abcd0002, rule: '%s', enable: Y}\n", values[i], values[i]);
+        ASSERT_EQ(MT_OK, load_str(&cfg, doc));
+        mt_rule_t **rules = cfg.groups[0]->rules;
+        ASSERT_STR_EQ(i < 4 ? "" : values[i], rules[0]->rule);
+        ASSERT_STR_EQ(values[i], rules[1]->rule);
+        ASSERT(!rules[0]->enable && rules[1]->enable);
+        mt_config_clear(&cfg);
+    }
+    PASS();
+}
+
 TEST priority_defaults_boundaries_and_save_reload(void)
 {
     mt_group_t *g = mt_group_new();
@@ -859,6 +879,7 @@ int main(int argc, char **argv)
     RUN_TEST(corrupt_yaml_fails);
     RUN_TEST(save_shape_matches_committed_fixture);
     RUN_TEST(quoted_id_shapes);
+    RUN_TEST(streamed_scalars_keep_yaml_types_and_quoted_text);
     RUN_TEST(priority_defaults_boundaries_and_save_reload);
     RUN_TEST(invalid_priorities_preserve_config_before_any_overlay);
     RUN_TEST(priority_prevalidation_preserves_legacy_malformed_overlay_timing);

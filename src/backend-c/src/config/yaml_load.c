@@ -40,7 +40,7 @@ static bool scalar_is_plain(const node_t *n)
 static bool node_is_null(const node_t *n)
 {
     return n->type == YAML_SCALAR_NODE && scalar_is_plain(n) &&
-           mt_yaml_resolve_plain(scalar_text(n)).kind == MT_SCALAR_NULL;
+           mt_yaml_plain_is_null(scalar_text(n));
 }
 
 /* map lookup by key (scalar keys only) */
@@ -730,28 +730,19 @@ static mt_err_t add_sub_rule(yaml_document_t *doc, node_t *item, mt_subscription
 
 static mt_err_t add_override(yaml_document_t *doc, node_t *item, mt_subscription_t *s)
 {
+    if (!item || item->type != YAML_MAPPING_NODE) { return MT_ERR_INVAL; }
+    node_t *pattern = map_get(doc, item, "rule");
+    node_t *type = map_get(doc, item, "type");
+    if (!pattern || pattern->type != YAML_SCALAR_NODE || node_is_null(pattern) ||
+        (type && type->type != YAML_SCALAR_NODE)) { return MT_ERR_INVAL; }
+    bool flag = false;
     mt_err_t err = MT_OK;
-    if (!item || item->type != YAML_MAPPING_NODE) return MT_ERR_INVAL;
-    char *pattern = NULL, *type = NULL;
-    int enable = -1;
-    getter_res_t rv = get_string(map_get(doc, item, "rule"), &pattern, &err);
-    if (rv != GET_OK || err != MT_OK) { free(pattern); return MT_ERR_INVAL; }
-    node_t *type_node = map_get(doc, item, "type");
-    if (type_node && !node_is_null(type_node)) {
-        rv = get_string(type_node, &type, &err);
-        if (rv != GET_OK || err != MT_OK) { free(pattern); free(type); return MT_ERR_INVAL; }
-    }
-    node_t *enable_node = map_get(doc, item, "enable");
-    if (enable_node && !node_is_null(enable_node)) {
-        bool flag;
-        rv = get_bool(enable_node, &flag, &err);
-        if (rv != GET_OK || err != MT_OK) { free(pattern); free(type); return MT_ERR_INVAL; }
-        enable = flag ? 1 : 0;
-    }
-    if (mt_subscription_override_find(s, pattern)) err = MT_ERR_EXIST;
-    if (err == MT_OK) err = mt_subscription_override_set(s, pattern, type, enable);
-    free(pattern); free(type);
-    return err;
+    getter_res_t rv = get_bool(map_get(doc, item, "enable"), &flag, &err);
+    if (rv == GET_ERR) { return err; }
+    if (mt_subscription_override_find(s, scalar_text(pattern))) { return MT_ERR_EXIST; }
+    return mt_subscription_override_set(s, scalar_text(pattern),
+                                        type && !node_is_null(type) ? scalar_text(type) : NULL,
+                                        rv == GET_OK ? (int)flag : -1);
 }
 
 static mt_err_t load_subscription(yaml_document_t *doc, node_t *n,
@@ -816,20 +807,16 @@ static mt_err_t load_subscription(yaml_document_t *doc, node_t *n,
     }
     node_t *overrides = map_get(doc, n, "overrides");
     if (overrides && !node_is_null(overrides)) {
-        if (overrides->type != YAML_SEQUENCE_NODE) return MT_ERR_INVAL;
+        if (overrides->type != YAML_SEQUENCE_NODE) { return MT_ERR_INVAL; }
         s->overrides_present = true;
         for (yaml_node_item_t *it = overrides->data.sequence.items.start;
              it < overrides->data.sequence.items.top; it++) {
             err = add_override(doc, node_of(doc, *it), s);
-            if (err != MT_OK) return err;
+            if (err != MT_OK) { return err; }
         }
-        err = mt_subscription_restore_cached_rules(s);
-        if (err != MT_OK) return err;
-    } else {
-        err = mt_subscription_migrate_overrides(s);
-        if (err != MT_OK) return err;
+        return mt_subscription_restore_cached_rules(s);
     }
-    return MT_OK;
+    return mt_subscription_migrate_overrides(s);
 }
 
 static mt_err_t load_profile(yaml_document_t *doc, node_t *n, mt_profile_t *p)
