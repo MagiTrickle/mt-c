@@ -1522,6 +1522,20 @@ TEST acknowledgement_flush_gates_apply_and_disconnect_cancels_it(void)
             }
             ASSERT_STR_EQ("failed", text_value(item(observed, "operation"), "state"));
             ASSERT_EQ(started, atomic_load(&starts)); cJSON_Delete(observed);
+
+            /* A dropped ACK marks the operation failed before the event loop
+             * has necessarily joined the resolver. Wait for the write gate
+             * to reopen without resubmitting the settings. */
+            int status = 0;
+            for (size_t i = 0; i < 200; i++) {
+                cJSON *impact = NULL;
+                status = preview(web, snapshot, &impact);
+                bool busy = status == 409 && !strcmp(text_value(impact, "code"), "SETTINGS_BUSY");
+                cJSON_Delete(impact);
+                if (!busy) { break; }
+                pause_ms(1);
+            }
+            ASSERT_EQ(200, status);
         } else {
             atomic_store(&hold_send, false);
             ASSERT_EQ(202, read_response(fd, &ack));

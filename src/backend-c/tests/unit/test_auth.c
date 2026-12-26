@@ -35,11 +35,10 @@ static void write_file(const char *path, const char *content) {
     fclose(f);
 }
 
-#define SHADOW_FIXTURE "/tmp/mt_test_shadow"
-#define PASSWD_FIXTURE "/tmp/mt_test_passwd"
+static char shadow_fixture[80], passwd_fixture[80];
 
 TEST load_password_hash_cases(void) {
-    write_file(SHADOW_FIXTURE,
+    write_file(shadow_fixture,
               "# comment\n"
               "root:$6$abcdefghijklmnop$EC.xeLW9zNWcX0r23FSpQaV7PG.Ibd4QnLe3w6UC47i3/"
               "vkPQouEDwvUpGtqFiad5mzQG96cD/LywQiXv9WfH/:19000:0:99999:7:::\n"
@@ -48,36 +47,36 @@ TEST load_password_hash_cases(void) {
               "empty::19000:0:99999:7:::\n");
 
     char out[128];
-    ASSERT_EQ(MT_OK, mt_auth_load_password_hash_from(SHADOW_FIXTURE, PASSWD_FIXTURE, "root", out,
+    ASSERT_EQ(MT_OK, mt_auth_load_password_hash_from(shadow_fixture, passwd_fixture, "root", out,
                                                      sizeof(out)));
     ASSERT_STR_EQ(
         "$6$abcdefghijklmnop$EC.xeLW9zNWcX0r23FSpQaV7PG.Ibd4QnLe3w6UC47i3/"
         "vkPQouEDwvUpGtqFiad5mzQG96cD/LywQiXv9WfH/",
         out);
 
-    ASSERT_EQ(MT_ERR_NOENT, mt_auth_load_password_hash_from(SHADOW_FIXTURE, PASSWD_FIXTURE,
+    ASSERT_EQ(MT_ERR_NOENT, mt_auth_load_password_hash_from(shadow_fixture, passwd_fixture,
                                                             "nopass", out, sizeof(out)));
-    ASSERT_EQ(MT_ERR_NOENT, mt_auth_load_password_hash_from(SHADOW_FIXTURE, PASSWD_FIXTURE,
+    ASSERT_EQ(MT_ERR_NOENT, mt_auth_load_password_hash_from(shadow_fixture, passwd_fixture,
                                                             "locked", out, sizeof(out)));
-    ASSERT_EQ(MT_ERR_NOENT, mt_auth_load_password_hash_from(SHADOW_FIXTURE, PASSWD_FIXTURE,
+    ASSERT_EQ(MT_ERR_NOENT, mt_auth_load_password_hash_from(shadow_fixture, passwd_fixture,
                                                             "empty", out, sizeof(out)));
-    ASSERT_EQ(MT_ERR_NOENT, mt_auth_load_password_hash_from(SHADOW_FIXTURE, PASSWD_FIXTURE,
+    ASSERT_EQ(MT_ERR_NOENT, mt_auth_load_password_hash_from(shadow_fixture, passwd_fixture,
                                                             "ghost", out, sizeof(out)));
 
-    unlink(SHADOW_FIXTURE);
+    unlink(shadow_fixture);
     PASS();
 }
 
 TEST load_password_hash_falls_back_to_passwd(void) {
-    unlink(SHADOW_FIXTURE); /* shadow missing entirely */
-    write_file(PASSWD_FIXTURE, "admin:$1$abcdefgh$vhxKZ/s1ygZHyCEDPyqtQ/:1000:1000::/root:/bin/sh\n");
+    unlink(shadow_fixture); /* shadow missing entirely */
+    write_file(passwd_fixture, "admin:$1$abcdefgh$vhxKZ/s1ygZHyCEDPyqtQ/:1000:1000::/root:/bin/sh\n");
 
     char out[128];
-    ASSERT_EQ(MT_OK, mt_auth_load_password_hash_from(SHADOW_FIXTURE, PASSWD_FIXTURE, "admin", out,
+    ASSERT_EQ(MT_OK, mt_auth_load_password_hash_from(shadow_fixture, passwd_fixture, "admin", out,
                                                      sizeof(out)));
     ASSERT_STR_EQ("$1$abcdefgh$vhxKZ/s1ygZHyCEDPyqtQ/", out);
 
-    unlink(PASSWD_FIXTURE);
+    unlink(passwd_fixture);
     PASS();
 }
 
@@ -87,30 +86,30 @@ static char *mkdtemp_dup(const char *tmpl) {
 }
 
 TEST authenticate_and_verify_round_trip(void) {
-    write_file(SHADOW_FIXTURE,
+    write_file(shadow_fixture,
               "admin:$6$abcdefghijklmnop$EC.xeLW9zNWcX0r23FSpQaV7PG.Ibd4QnLe3w6UC47i3/"
               "vkPQouEDwvUpGtqFiad5mzQG96cD/LywQiXv9WfH/:19000:0:99999:7:::\n");
     char *state_dir = mkdtemp_dup("/tmp/mt_auth_state_XXXXXX");
     ASSERT(state_dir != NULL);
 
     char token[MT_JWT_MAX_TOKEN];
-    ASSERT_EQ(MT_OK, mt_auth_authenticate_from(SHADOW_FIXTURE, PASSWD_FIXTURE, state_dir, "admin",
+    ASSERT_EQ(MT_OK, mt_auth_authenticate_from(shadow_fixture, passwd_fixture, state_dir, "admin",
                                                "hunter2", token, sizeof(token)));
     ASSERT(strlen(token) > 0);
 
-    ASSERT_EQ(MT_OK, mt_auth_verify_token_from(SHADOW_FIXTURE, PASSWD_FIXTURE, state_dir, token));
+    ASSERT_EQ(MT_OK, mt_auth_verify_token_from(shadow_fixture, passwd_fixture, state_dir, token));
 
     /* wrong password */
-    ASSERT_EQ(MT_ERR_INVAL, mt_auth_authenticate_from(SHADOW_FIXTURE, PASSWD_FIXTURE, state_dir,
+    ASSERT_EQ(MT_ERR_INVAL, mt_auth_authenticate_from(shadow_fixture, passwd_fixture, state_dir,
                                                       "admin", "wrongpw", token, sizeof(token)));
     /* unknown user */
-    ASSERT_EQ(MT_ERR_NOENT, mt_auth_authenticate_from(SHADOW_FIXTURE, PASSWD_FIXTURE, state_dir,
+    ASSERT_EQ(MT_ERR_NOENT, mt_auth_authenticate_from(shadow_fixture, passwd_fixture, state_dir,
                                                       "ghost", "hunter2", token, sizeof(token)));
     /* missing credentials */
-    ASSERT_EQ(MT_ERR_INVAL, mt_auth_authenticate_from(SHADOW_FIXTURE, PASSWD_FIXTURE, state_dir,
+    ASSERT_EQ(MT_ERR_INVAL, mt_auth_authenticate_from(shadow_fixture, passwd_fixture, state_dir,
                                                       "", "hunter2", token, sizeof(token)));
 
-    unlink(SHADOW_FIXTURE);
+    unlink(shadow_fixture);
     free(state_dir);
     PASS();
 }
@@ -119,24 +118,24 @@ TEST verify_rejects_token_for_unknown_user(void) {
     /* A syntactically valid JWT whose subject doesn't exist in the
      * shadow fixture must fail verification (mirrors Go's Middleware:
      * parseTokenSubject's loadPasswordHash failure -> 401). */
-    write_file(SHADOW_FIXTURE,
+    write_file(shadow_fixture,
               "admin:$6$abcdefghijklmnop$EC.xeLW9zNWcX0r23FSpQaV7PG.Ibd4QnLe3w6UC47i3/"
               "vkPQouEDwvUpGtqFiad5mzQG96cD/LywQiXv9WfH/:19000:0:99999:7:::\n");
     char *state_dir = mkdtemp_dup("/tmp/mt_auth_state_XXXXXX");
     ASSERT(state_dir != NULL);
 
     char token[MT_JWT_MAX_TOKEN];
-    ASSERT_EQ(MT_OK, mt_auth_authenticate_from(SHADOW_FIXTURE, PASSWD_FIXTURE, state_dir, "admin",
+    ASSERT_EQ(MT_OK, mt_auth_authenticate_from(shadow_fixture, passwd_fixture, state_dir, "admin",
                                                "hunter2", token, sizeof(token)));
 
     /* Remove admin from the shadow fixture entirely: the same token's
      * subject can no longer be looked up, so verification must fail. */
-    unlink(SHADOW_FIXTURE);
-    write_file(SHADOW_FIXTURE, "someoneelse:$1$abcdefgh$vhxKZ/s1ygZHyCEDPyqtQ/:19000:0:99999:7:::\n");
+    unlink(shadow_fixture);
+    write_file(shadow_fixture, "someoneelse:$1$abcdefgh$vhxKZ/s1ygZHyCEDPyqtQ/:19000:0:99999:7:::\n");
     ASSERT_EQ(MT_ERR_INVAL,
-             mt_auth_verify_token_from(SHADOW_FIXTURE, PASSWD_FIXTURE, state_dir, token));
+             mt_auth_verify_token_from(shadow_fixture, passwd_fixture, state_dir, token));
 
-    unlink(SHADOW_FIXTURE);
+    unlink(shadow_fixture);
     free(state_dir);
     PASS();
 }
@@ -179,8 +178,6 @@ static void *loop_thread(void *ud) {
     return NULL;
 }
 
-#define AUTH_TEST_PORT 18081
-
 static harness_t *harness_start(bool enabled) {
     harness_t *h = calloc(1, sizeof(*h));
     h->state.enabled = enabled;
@@ -196,7 +193,7 @@ static harness_t *harness_start(bool enabled) {
     mt_httpd_route(h->tcp, "GET", "/api/v1/auth", mt_auth_status_handler, &h->ctx);
     mt_httpd_route(h->tcp, "POST", "/api/v1/auth", mt_auth_login_handler, &h->ctx);
     mt_httpd_set_middleware(h->tcp, mt_auth_middleware, &h->ctx);
-    if (mt_httpd_listen_tcp(h->tcp, "127.0.0.1", AUTH_TEST_PORT) != MT_OK) { return NULL; }
+    if (mt_httpd_listen_tcp(h->tcp, "127.0.0.1", 0) != MT_OK) { return NULL; }
 
     pthread_create(&h->thread, NULL, loop_thread, h);
     return h;
@@ -266,7 +263,7 @@ static const char *body_of(const char *resp) {
 TEST status_endpoint_reflects_enabled_flag(void) {
     harness_t *h = harness_start(true);
     ASSERT(h != NULL);
-    int fd = connect_tcp(AUTH_TEST_PORT);
+    int fd = connect_tcp(mt_httpd_tcp_port(h->tcp));
     ASSERT(fd >= 0);
     const char *req = "GET /api/v1/auth HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
     send(fd, req, strlen(req), 0);
@@ -282,7 +279,7 @@ TEST status_endpoint_reflects_enabled_flag(void) {
 TEST login_disabled_returns_404(void) {
     harness_t *h = harness_start(false);
     ASSERT(h != NULL);
-    int fd = connect_tcp(AUTH_TEST_PORT);
+    int fd = connect_tcp(mt_httpd_tcp_port(h->tcp));
     ASSERT(fd >= 0);
     const char *body = "{\"login\":\"admin\",\"password\":\"x\"}";
     char req[512];
@@ -311,7 +308,7 @@ TEST protected_route_requires_bearer_token(void) {
     ASSERT(h != NULL);
     mt_httpd_route(h->tcp, "GET", "/api/v1/groups", unreachable_handler, NULL);
 
-    int fd = connect_tcp(AUTH_TEST_PORT);
+    int fd = connect_tcp(mt_httpd_tcp_port(h->tcp));
     ASSERT(fd >= 0);
     const char *req = "GET /api/v1/groups HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
     send(fd, req, strlen(req), 0);
@@ -329,7 +326,7 @@ TEST auth_path_itself_is_exempt_even_when_enabled(void) {
      * exemption in http.go. */
     harness_t *h = harness_start(true);
     ASSERT(h != NULL);
-    int fd = connect_tcp(AUTH_TEST_PORT);
+    int fd = connect_tcp(mt_httpd_tcp_port(h->tcp));
     ASSERT(fd >= 0);
     const char *req = "GET /api/v1/auth HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
     send(fd, req, strlen(req), 0);
@@ -349,7 +346,7 @@ TEST bare_lf_request_line_endings_are_accepted(void) {
      * a body exercises the header/body split on the bare-LF terminator. */
     harness_t *h = harness_start(false);
     ASSERT(h != NULL);
-    int fd = connect_tcp(AUTH_TEST_PORT);
+    int fd = connect_tcp(mt_httpd_tcp_port(h->tcp));
     ASSERT(fd >= 0);
     const char *body = "{\"login\":\"admin\",\"password\":\"x\"}";
     char req[512];
@@ -372,6 +369,10 @@ TEST bare_lf_request_line_endings_are_accepted(void) {
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
+    char dir[] = "/tmp/mt_auth_XXXXXX";
+    if (!mkdtemp(dir)) { return 1; }
+    snprintf(shadow_fixture, sizeof(shadow_fixture), "%s/shadow", dir);
+    snprintf(passwd_fixture, sizeof(passwd_fixture), "%s/passwd", dir);
     GREATEST_MAIN_BEGIN();
     RUN_TEST(add_years_matches_go);
     RUN_TEST(load_password_hash_cases);
@@ -383,5 +384,6 @@ int main(int argc, char **argv) {
     RUN_TEST(protected_route_requires_bearer_token);
     RUN_TEST(auth_path_itself_is_exempt_even_when_enabled);
     RUN_TEST(bare_lf_request_line_endings_are_accepted);
+    rmdir(dir);
     GREATEST_MAIN_END();
 }
