@@ -427,7 +427,10 @@ Source: root Makefile, `files/**`, CI workflow.
   serializes transactions. D-97 retains only the last attempt, completion and
   8192-byte output tail in the existing root-only update directory; there is no
   multi-attempt history, full install log or package backup.
-  System privileges, exact package selection, HTTPS and SHA-256 remain required; D-78 supersedes the root-user JWT check.
+  System privileges, exact package selection, HTTPS, SHA-256 and a detached
+  signature verified by the packaged MagiTrickle release key remain required;
+  APK installation also enforces that key through its package manager. D-78
+  supersedes the root-user JWT check.
   If a failed manager already stopped the daemon, the shell attempts the standard
   service `start` once; a running daemon is left alone and the original manager
   failure stays the result. Conffile preservation remains; rollback is not promised. Startup failures may

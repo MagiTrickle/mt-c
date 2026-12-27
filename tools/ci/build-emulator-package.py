@@ -7,6 +7,8 @@ use NO_DEPS=1 so swapping baseline/candidate does not rebuild the kernel.
 Only the application identity is overridden at compile time. The persisted
 configuration version, other compiler/runtime flags, loader validation,
 dependencies and package layout remain those of the production source/recipe.
+The router-update smoke path may also inject an ephemeral fixture public key
+into its unpublished package so detached signatures can be exercised.
 """
 import argparse
 import hashlib
@@ -22,6 +24,7 @@ import tempfile
 
 
 REPO = Path(__file__).resolve().parents[2]
+RELEASE_KEY = Path("files/common/usr/share/magitrickle/keys/magitrickle.pem")
 
 
 def version_makefile(version, revision):
@@ -115,7 +118,7 @@ def prepare(sdk, log, env):
         if top not in allowed or not (top / ".git").is_dir():
             raise ValueError(f"refusing to clean a non-root feed checkout: {feed}")
         run(["git", "clean", "-fd"], top, log, env)
-    run(["./scripts/feeds", "install", "libyaml", "pcre2", "libmnl", "libcurl", "libubus", "libubox", "rpcd-mod-luci",
+    run(["./scripts/feeds", "install", "libyaml", "pcre2", "libmnl", "libcurl", "openssl-util", "libubus", "libubox", "rpcd-mod-luci",
          "iptables-nft", "iptables-mod-conntrack-extra", "kmod-ipt-nat", "kmod-ipt-ipset", "ip6tables-nft", "libatomic"], sdk, log, env)
     run(["make", "defconfig"], sdk, log, env)
     run(["make", "-j2", "package/libubox/compile", "package/ubus/compile", "package/yaml/compile", "package/pcre2/compile",
@@ -162,6 +165,7 @@ def main():
     p.add_argument("--manifest", type=Path)
     p.add_argument("--version", default="0.8.5.3")
     p.add_argument("--revision", default="1")
+    p.add_argument("--release-public-key", type=Path)
     p.add_argument("--prepare-only", action="store_true")
     a = p.parse_args()
     sdk, source, output = a.sdk.resolve(), a.source.resolve(), a.output.resolve()
@@ -173,6 +177,9 @@ def main():
         p.error(str(error))
     if not a.prepare_only and (a.frontend is None or not (a.frontend / "index.html").is_file()):
         p.error("--frontend must contain the same built index.html for both variants")
+    release_key = a.release_public_key.resolve() if a.release_public_key else None
+    if release_key is not None and (not release_key.is_file() or release_key.stat().st_size > 4096):
+        p.error("--release-public-key must be a bounded existing file")
     output.mkdir(parents=True, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith("PKG_") and k not in
            ("PLATFORM", "TARGET", "CROSS_COMPILE", "SYSROOT", "STAGING_DIR", "MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES")}
@@ -197,11 +204,18 @@ def main():
         prefix = f"mt-c-{a.version}"
 
         def include(info):
-            return None if "build" in Path(info.name).parts else info
+            path = Path(info.name)
+            if "build" in path.parts:
+                return None
+            if release_key is not None and str(path).endswith(str(RELEASE_KEY)):
+                return None
+            return info
 
         with tarfile.open(archive, "w:gz") as tar:
             for name in ("LICENSE", "files", "src/backend-c"):
                 tar.add(source / name, arcname=f"{prefix}/{name}", filter=include)
+            if release_key is not None:
+                tar.add(release_key, arcname=f"{prefix}/{RELEASE_KEY}")
             tar.add(a.frontend.resolve(), arcname=f"{prefix}/src/frontend/dist")
         run(["make", "defconfig"], sdk, log, env)
         unpacked, cached_archive = prepare_sources(sdk, archive, a.version, hashes, log, env)
@@ -222,6 +236,7 @@ def main():
                     package=published.name, sdk_package=artifact.name, package_sha256=sha256(artifact), binary_sha256=sha256(binary),
                     package_binary_sha256=hashlib.sha256(payload).hexdigest(),
                     sdk=str(sdk), version=a.version, revision=a.revision,
+                    fixture_release_key=release_key is not None,
                     recipe_sha256=sha256(package / "Makefile"), source_archive_sha256=sha256(archive),
                     download_archive_sha256=sha256(cached_archive),
                     feeds_conf=(sdk / "feeds.conf").read_text(),

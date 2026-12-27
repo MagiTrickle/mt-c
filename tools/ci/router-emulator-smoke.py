@@ -275,11 +275,8 @@ def download_package(serial, package, guest_path, http_port, name):
     serial.run(f"printf '%s  %s\\n' '{package_sha256}' '{guest_path}' | sha256sum -c -")
 
 
-def sign_test_apks(tool, directory, package, baseline, hook_failure):
+def sign_test_apks(tool, directory, package, baseline, hook_failure, key, public):
     """Sign copies after checking the published baseline's original SHA-256."""
-    key = subprocess.check_output(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout"])
-    public = subprocess.check_output(["openssl", "pkey", "-pubout"], input=key)
-
     def signed(source, name):
         if source is None:
             return None
@@ -423,7 +420,7 @@ def check_update_package_cleanup(serial, phase, log_dir):
 
 
 def run_webui_upgrade(serial, package, baseline_release, log_dir, browser_script,
-                      hook_failure_package=None):
+                      hook_failure_package=None, signing_key=None):
     if hook_failure_package is None:
         raise SmokeFailure("real WebUI update test requires a package with a failing pre-install hook")
     release = json.loads(baseline_release.read_text())
@@ -447,7 +444,7 @@ def run_webui_upgrade(serial, package, baseline_release, log_dir, browser_script
     fixture = GitHubFixture(package, release["suffix"], log_dir.parent / "update-fixture",
                             hook_failure_package, before_hook_failure=record_before_hook,
                             before_scenario_change=lambda previous, _next: check_update_package_cleanup(
-                                serial, previous, log_dir))
+                                serial, previous, log_dir), signing_key=signing_key)
     # Test CA and host mapping exist only in the disposable guest. The browser
     # overrides only GitHub discovery; every router API and package operation is real.
     with fixture.serve():
@@ -487,7 +484,8 @@ def run_webui_upgrade(serial, package, baseline_release, log_dir, browser_script
 
 
 def run_test(emulator, package, preset, log_dir, openwrt_version, baseline_package=None,
-             baseline_release=None, browser_script=None, hook_failure_package=None, apk_key=None):
+             baseline_release=None, browser_script=None, hook_failure_package=None, apk_key=None,
+             update_signing_key=None):
     manager = "opkg" if package.suffix == ".ipk" else "apk"
     guest_package = f"/tmp/mt-c-ci{package.suffix}"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -552,7 +550,7 @@ def run_test(emulator, package, preset, log_dir, openwrt_version, baseline_packa
                 run_package_command(serial, f"{install} ip-full kmod-veth ipset uhttpd curl ca-bundle", timeout=240)
             if baseline_release is not None:
                 run_webui_upgrade(serial, package, baseline_release, log_dir, browser_script,
-                                  hook_failure_package)
+                                  hook_failure_package, update_signing_key)
             else:
                 install_package(serial, manager, guest_package)
             serial.run("test -x /usr/bin/magitrickled && test -x /etc/init.d/magitrickle")
@@ -634,6 +632,8 @@ def main():
                         help="verified GitHub baseline metadata; use the real WebUI update path")
     parser.add_argument("--hook-failure-package", type=Path,
                         help="valid newer package whose pre-install hook stops the daemon and fails")
+    parser.add_argument("--update-signing-key", type=Path,
+                        help="ephemeral private key matching the unpublished package trust root")
     parser.add_argument("--browser-script", type=Path,
                         default=Path(__file__).resolve().parents[2] / "src/frontend/tests/emulator/router-update.ts")
     parser.add_argument("--preset", default="cudy-wr3000p-v1")
@@ -661,16 +661,22 @@ def main():
         metadata = json.loads(release.read_text())
         if hashlib.sha256(baseline.read_bytes()).hexdigest() != metadata.get("sha256"):
             parser.error("baseline package SHA-256 differs from verified GitHub metadata")
+    signing_key = args.update_signing_key.resolve() if args.update_signing_key else None
+    if release is not None and (signing_key is None or not signing_key.is_file()):
+        parser.error("WebUI upgrade requires --update-signing-key")
     if not (emulator / "emulator.sh").is_file():
         parser.error("--emulator-dir does not contain emulator.sh")
     try:
         with tempfile.TemporaryDirectory() as work:
             apk_key = None
             if package.suffix == ".apk":
+                key = signing_key.read_bytes() if signing_key else subprocess.check_output(
+                    ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout"])
+                public = subprocess.check_output(["openssl", "pkey", "-pubout"], input=key)
                 package, baseline, hook_failure, apk_key = sign_test_apks(
-                    args.apk_tool, Path(work), package, baseline, hook_failure)
+                    args.apk_tool, Path(work), package, baseline, hook_failure, key, public)
             run_test(emulator, package, args.preset, emulator / "work" / "logs", args.openwrt_version,
-                     baseline, release, browser_script, hook_failure, apk_key)
+                     baseline, release, browser_script, hook_failure, apk_key, signing_key)
     except (SmokeFailure, UpdateTestError, OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"FAIL: {error}", file=sys.stderr, flush=True)
         return 1

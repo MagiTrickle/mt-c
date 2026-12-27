@@ -5660,3 +5660,32 @@ The SDK's default prerm exits silently without /opt/lib/functions.sh. On
 KN-1910 this leaves the deleted daemon and its firewall rules active.
 Stop a running daemon on removal only. Upgrades keep the single postinst
 restart and offline installs leave the host untouched.
+
+## Authenticated release packages (2026-12-27)
+
+GitHub's release asset digest remains a transport-integrity check, not a trust
+root: the release publisher controls both values. Every published IPK and APK
+therefore gains an exact `<package>.sig` companion produced with the existing
+MagiTrickle P-256 release key. The daemon downloads the bounded companion,
+checks its GitHub digest, then requires `openssl dgst -sha256 -verify` against
+the package-installed public key before recording or handing off an attempt.
+Missing, ambiguous, malformed and invalid signatures fail closed.
+
+The public key is installed read-only under the platform's MagiTrickle shared
+data directory and, on OpenWrt, in apk's normal key directory alongside the
+distribution keys. `openssl-util` is a declared dependency for every target.
+Capability reporting requires both the fixed verifier executable and a
+root-owned, non-writable regular key file. Release CI signs final package bytes,
+verifies the detached signature before publication, and uploads package and
+signature together. The existing APK ADB signature uses the same key; runtime
+installation now passes its dedicated key directory to `apk` and removes
+`--allow-untrusted`. IPK continues through ordinary `opkg install`, but only
+after detached verification.
+
+TLS, exact repository/tag/asset/target matching, size limits and SHA-256 remain
+defense in depth. Version ordering, administrator initiation, retry semantics,
+status/result persistence, service restart and private temporary-package cleanup
+are unchanged. Disposable router tests inject an ephemeral key into unpublished
+candidate packages and sign fixture assets with its private half; production
+artifacts keep the pinned release key and the fixture private key is never saved
+as evidence or uploaded.

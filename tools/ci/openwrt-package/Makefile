@@ -24,7 +24,7 @@ define Package/mt-c
   TITLE:=DNS-based routing application
   URL:=https://github.com/MagiTrickle/mt-c
   CONFLICTS:=magitrickle
-  DEPENDS:=+iptables-nft +iptables-mod-conntrack-extra +kmod-ipt-nat +kmod-ipt-ipset +ip6tables-nft +libatomic +libyaml +libpcre2 +libmnl +libcurl +libubus +libubox +rpcd-mod-luci
+  DEPENDS:=+iptables-nft +iptables-mod-conntrack-extra +kmod-ipt-nat +kmod-ipt-ipset +ip6tables-nft +libatomic +libyaml +libpcre2 +libmnl +libcurl +openssl-util +libubus +libubox +rpcd-mod-luci
 endef
 
 define Package/mt-c/description
@@ -58,6 +58,14 @@ define Package/mt-c/install
 	$(INSTALL_DIR) $(1)/usr/share/magitrickle/skins/default
 	$(CP) $(PKG_BUILD_DIR)/src/frontend/dist/. \
 		$(1)/usr/share/magitrickle/skins/default/
+	$(INSTALL_DIR) $(1)/usr/share/magitrickle/keys
+	$(INSTALL_DATA) \
+		$(PKG_BUILD_DIR)/files/common/usr/share/magitrickle/keys/magitrickle.pem \
+		$(1)/usr/share/magitrickle/keys/magitrickle.pem
+	$(INSTALL_DIR) $(1)/etc/apk/keys
+	$(INSTALL_DATA) \
+		$(PKG_BUILD_DIR)/files/common/usr/share/magitrickle/keys/magitrickle.pem \
+		$(1)/etc/apk/keys/magitrickle.pem
 
 	$(INSTALL_DIR) $(1)/etc/magitrickle/state
 	$(INSTALL_CONF) $(PKG_BUILD_DIR)/files/openwrt/var/lib/magitrickle/config.yaml \

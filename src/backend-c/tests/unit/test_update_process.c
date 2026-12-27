@@ -12,6 +12,9 @@
 /* The shell receives the unique result directory as $6. Scope pidof
  * to this handoff, even across simultaneous runs of the same suite. */
 #define MT_UPDATE_PROCESS_NAME "mt-up-${6##*-}"
+#define RELEASE_VERIFY_TOOL "/tmp/mt-c-test-release-verifier"
+#define RELEASE_KEYS_DIR "/tmp"
+#define RELEASE_PUBLIC_KEY "/tmp/mt-c-test-release-public.pem"
 
 #if defined(MT_TEST_ENTWARE_SHELL)
 /* Keep the production Entware path selection, but execute a real host shell.
@@ -194,14 +197,16 @@ static void handoff(bool apk, int manager_status, int init_status, unsigned clos
     install_result_t pending = {0};
     assert(read_install_result(dir, &pending) == 1 && !strcmp(pending.stage, "interrupted"));
     char text[4096];
-    /* Exact argument counts also reject flags that bypass manager space checks. */
+    /* Exact argument counts also reject flags that bypass package trust. */
     snprintf(text, sizeof(text),
         "#!/bin/sh\nset -eu\n[ ! -e /proc/self/fd/3 ]\n[ ! -e /proc/self/fd/19 ]\n"
-        "[ \"$#\" -eq %d ]\n[ \"$1\" = '%s' ]\n%s[ -f \"$%d\" ]\n"
+        "[ \"$#\" -eq %d ]\n%s[ -f \"$%d\" ]\n"
         "%secho package-manager-progress\necho package-manager-diagnostics >&2\ntouch '%s'\n"
         "while [ ! -f '%s' ]; do sleep 0.01; done\nexit %d\n",
-        apk ? 3 : 2, apk ? "add" : "install", apk ? "[ \"$2\" = '--allow-untrusted' ]\n" : "",
-        apk ? 3 : 2, noisy ? "head -c 20000 /dev/zero | tr '\\000' x\n" : "", ready, gate, manager_status);
+        apk ? 4 : 2,
+        apk ? "[ \"$1\" = '--keys-dir' ]\n[ -d \"$2\" ]\n[ \"$3\" = 'add' ]\n" :
+              "[ \"$1\" = 'install' ]\n",
+        apk ? 4 : 2, noisy ? "head -c 20000 /dev/zero | tr '\\000' x\n" : "", ready, gate, manager_status);
     script(manager, text);
     snprintf(text, sizeof(text), "#!/bin/sh\nset -eu\n[ \"$#\" -eq 1 ]\n"
         "[ ! -e /proc/self/fd/3 ]\n[ ! -e /proc/self/fd/19 ]\ncase \"$1\" in\n"
@@ -226,7 +231,7 @@ static void handoff(bool apk, int manager_status, int init_status, unsigned clos
         for (int stream = 0; stream < 3; stream++) {
             if (closed_stdio & (1U << stream)) { close(stream); }
         }
-        assert(launch_install(lock, manager, package, init, temp, apk, "/dev/null", root));
+        assert(launch_install(lock, manager, package, init, temp, apk, "/dev/null", root, temp));
         close(lock);
         assert(write_all(notice[1], "x", 1));
         close(notice[1]);
@@ -312,7 +317,7 @@ static void repeated_failure_cleanup(bool apk, int manager_status) {
         script(manager, text);
         int lock = open_lock(dir);
         assert(lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == 0);
-        assert(launch_install(lock, manager, package, init, temp, apk, "/dev/null", root));
+        assert(launch_install(lock, manager, package, init, temp, apk, "/dev/null", root, temp));
         close(lock);
         lock = open_lock(dir);
         assert(lock >= 0);
@@ -351,6 +356,18 @@ int main(void) {
     saved_result_validation();
 #if defined(MT_TEST_ENTWARE_SHELL)
     char suffix[192];
+    unlink(RELEASE_PUBLIC_KEY);
+    script(RELEASE_PUBLIC_KEY, "test release public key\n");
+    script("/tmp/mt-c-test-package.ipk", "signed package bytes\n");
+    script("/tmp/mt-c-test-package.sig", "signature bytes\n");
+    script(RELEASE_VERIFY_TOOL, "#!/bin/sh\nexit 9\n");
+    assert(!verify_package_signature("/tmp/mt-c-test-package.ipk", "/tmp/mt-c-test-package.sig"));
+    script(RELEASE_VERIFY_TOOL,
+        "#!/bin/sh\nset -eu\n[ \"$#\" -eq 7 ]\n[ \"$1\" = dgst ]\n[ \"$2\" = -sha256 ]\n"
+        "[ \"$3\" = -verify ]\n[ \"$4\" = '" RELEASE_PUBLIC_KEY "' ]\n"
+        "[ \"$5\" = -signature ]\n[ \"$6\" = /tmp/mt-c-test-package.sig ]\n"
+        "[ \"$7\" = /tmp/mt-c-test-package.ipk ]\n");
+    assert(verify_package_signature("/tmp/mt-c-test-package.ipk", "/tmp/mt-c-test-package.sig"));
     assert(strcmp(INSTALL_SHELL, "/opt/bin/sh") == 0);
     assert(capability(suffix, sizeof(suffix)) == NULL);
     assert(fixture_shell_checked);
@@ -362,7 +379,8 @@ int main(void) {
     int unavailable_lock = open("/dev/null", O_RDONLY | O_CLOEXEC);
     assert(unavailable_lock >= 0);
     assert(!launch_install(unavailable_lock, "/nonexistent-manager", "/missing-package",
-                           "/missing-init", "/missing-temp", false, "/dev/null", "/missing-result"));
+                           "/missing-init", "/missing-temp", false, "/dev/null", "/missing-result",
+                           "/missing-keys"));
     close(unavailable_lock);
     fixture_shell_available = true;
 #elif !defined(MT_PLATFORM_ENTWARE)
@@ -390,13 +408,20 @@ int main(void) {
     int lock = open("/dev/null", O_RDONLY | O_CLOEXEC);
     assert(lock >= 0);
     assert(!launch_install(lock, "/nonexistent-manager", "/missing-package", "/missing-init",
-                           "/missing-temp", false, "/nonexistent-console", "/missing-result"));
+                           "/missing-temp", false, "/nonexistent-console", "/missing-result",
+                           "/missing-keys"));
     close(lock);
     atomic_store(&stopping, true);
     assert(cancel_transfer(NULL, 0, 0, 0, 0) == 1);
     mt_update_shutdown();
     while (waitpid(-1, NULL, 0) > 0 || errno == EINTR) {}
     assert(errno == ECHILD);
+#if defined(MT_TEST_ENTWARE_SHELL)
+    assert(unlink(RELEASE_PUBLIC_KEY) == 0);
+    assert(unlink(RELEASE_VERIFY_TOOL) == 0);
+    assert(unlink("/tmp/mt-c-test-package.ipk") == 0);
+    assert(unlink("/tmp/mt-c-test-package.sig") == 0);
+#endif
     puts("system package handoff, parent death, descriptor isolation, failure and cleanup: passed");
     return 0;
 }

@@ -95,6 +95,26 @@ static bool published(const cJSON *release) {
            strlen(string(release, "published_at")) == 20;
 }
 
+static bool asset_metadata(const cJSON *asset, size_t limit, char sha256[65], size_t *size) {
+    const char *digest = string(asset, "digest");
+    const cJSON *value = cJSON_GetObjectItemCaseSensitive(asset, "size");
+    if (strcmp(string(asset, "state"), "uploaded") || strlen(digest) != 71 ||
+        strncmp(digest, "sha256:", 7) || !cJSON_IsNumber(value) ||
+        value->valuedouble < 1 || value->valuedouble > (double)limit) {
+        return false;
+    }
+    for (size_t i = 7; i < 71; i++) {
+        if (!(digest[i] >= '0' && digest[i] <= '9') &&
+            !(digest[i] >= 'a' && digest[i] <= 'f')) {
+            return false;
+        }
+    }
+    *size = (size_t)value->valuedouble;
+    if ((double)*size != value->valuedouble) { return false; }
+    snprintf(sha256, 65, "%s", digest + 7);
+    return true;
+}
+
 const char *mt_update_resolve(const char *json, size_t len, bool preview,
                              const char *tag, uint64_t release_id, const char *suffix,
                              const char *installed, uint32_t installed_revision,
@@ -146,20 +166,29 @@ const char *mt_update_resolve(const char *json, size_t len, bool preview,
     }
     if (!selected) { goto done; }
     error = "Package verification metadata missing";
-    const char *digest = string(selected, "digest");
-    const cJSON *size = cJSON_GetObjectItemCaseSensitive(selected, "size");
-    if (strcmp(string(selected, "state"), "uploaded") || strlen(digest) != 71 || strncmp(digest, "sha256:", 7) ||
-        !cJSON_IsNumber(size) || size->valuedouble < 1 || size->valuedouble > MT_UPDATE_PACKAGE_LIMIT) { goto done; }
-    for (size_t i = 7; i < 71; i++) {
-        if (!(digest[i] >= '0' && digest[i] <= '9') && !(digest[i] >= 'a' && digest[i] <= 'f')) { goto done; }
-    }
-    out->size = (size_t)size->valuedouble;
-    if ((double)out->size != size->valuedouble) { goto done; }
+    if (!asset_metadata(selected, MT_UPDATE_PACKAGE_LIMIT, out->sha256, &out->size)) { goto done; }
     snprintf(out->name, sizeof(out->name), "%s", string(selected, "name"));
-    snprintf(out->sha256, sizeof(out->sha256), "%s", digest + 7);
     snprintf(out->url, sizeof(out->url), MT_UPDATE_WEB "/download/%s/%s", tag, out->name);
     error = "Invalid package URL";
     if (strcmp(out->url, string(selected, "browser_download_url"))) { goto done; }
+
+    char signature_name[sizeof(out->name) + 4];
+    n = snprintf(signature_name, sizeof(signature_name), "%s.sig", out->name);
+    if (n < 0 || (size_t)n >= sizeof(signature_name)) { error = "Unsupported build target"; goto done; }
+    const cJSON *signature = NULL;
+    cJSON_ArrayForEach(asset, assets) {
+        if (strcmp(string(asset, "name"), signature_name)) { continue; }
+        if (signature) { error = "Ambiguous package signatures"; goto done; }
+        signature = asset;
+    }
+    error = "Package signature missing";
+    if (!signature) { goto done; }
+    error = "Package signature metadata missing";
+    if (!asset_metadata(signature, 1024, out->signature_sha256, &out->signature_size)) { goto done; }
+    snprintf(out->signature_url, sizeof(out->signature_url),
+             MT_UPDATE_WEB "/download/%s/%s", tag, signature_name);
+    error = "Invalid package signature URL";
+    if (strcmp(out->signature_url, string(signature, "browser_download_url"))) { goto done; }
     error = NULL;
 done:
     cJSON_Delete(root);

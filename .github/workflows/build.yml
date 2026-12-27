@@ -10,7 +10,7 @@ on:
         default: ''
     secrets:
       BUILD_KEY_APK_SEC:
-        description: MagiTrickle APK signing key for release builds
+        description: MagiTrickle package signing key for release builds
         required: false
 
 permissions:
@@ -382,7 +382,7 @@ jobs:
             fi
             python3 "$pins" verify
             sdk_phase "Install feed recipes"
-            ./scripts/feeds install libyaml pcre2 libmnl libcurl libubus libubox rpcd-mod-luci \
+            ./scripts/feeds install libyaml pcre2 libmnl libcurl openssl-util libubus libubox rpcd-mod-luci \
               iptables-nft iptables-mod-conntrack-extra kmod-ipt-nat kmod-ipt-ipset ip6tables-nft libatomic \
               > "$log_dir/feeds-install.log" 2>&1
 
@@ -592,20 +592,31 @@ jobs:
             exit 1
           fi
 
-      - name: Sign and verify release APK
-        if: matrix.package_ext == 'apk' && (github.event_name == 'release' || github.event_name == 'workflow_dispatch')
+      - name: Sign and verify release package
+        id: release_signature
+        if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
         env:
           BUILD_KEY_APK_SEC: ${{ secrets.BUILD_KEY_APK_SEC }}
           APK_TOOL: ${{ steps.openwrt_sdk.outputs.sdk_dir }}/staging_dir/host/bin/apk
           PACKAGE: ${{ steps.package_outputs.outputs.package_1_path }}
-        run: python3 tools/ci/sign_apk.py "$APK_TOOL" "$PACKAGE"
+        run: |
+          set -euo pipefail
+          args=()
+          if [ '${{ matrix.package_ext }}' = apk ]; then
+            args+=(--apk-tool "$APK_TOOL")
+          fi
+          python3 tools/ci/sign_release.py "$PACKAGE" "${args[@]}"
+          test -s "$PACKAGE.sig"
+          echo "path=$PACKAGE.sig" >> "$GITHUB_OUTPUT"
 
       - name: Upload package artifact 1
         if: steps.package_outputs.outputs.package_1_path != ''
         uses: actions/upload-artifact@v6
         with:
           name: ${{ steps.package_outputs.outputs.package_1_name }}
-          path: ${{ steps.package_outputs.outputs.package_1_path }}
+          path: |
+            ${{ steps.package_outputs.outputs.package_1_path }}
+            ${{ steps.release_signature.outputs.path }}
           if-no-files-found: error
           compression-level: 0
 
@@ -667,6 +678,10 @@ jobs:
           set -euo pipefail
           test_root="$GITHUB_WORKSPACE/.build/router-emulator-smoke"
           mkdir -p "$test_root"
+          openssl ecparam -name prime256v1 -genkey -noout -out "$test_root/update-signing.key"
+          chmod 600 "$test_root/update-signing.key"
+          openssl pkey -in "$test_root/update-signing.key" -pubout \
+            -out "$test_root/update-signing.pem"
           . .build/openwrt-package.env
           python3 tools/ci/router_emulator_updates.py \
             --destination "$test_root" \
@@ -683,6 +698,7 @@ jobs:
           python3 tools/ci/build-emulator-package.py \
             --sdk "$SDK_DIR" --source "$GITHUB_WORKSPACE" \
             --frontend "$GITHUB_WORKSPACE/src/frontend/dist" \
+            --release-public-key "$test_root/update-signing.pem" \
             --output "$test_root/candidate" --version 999.999.999 --revision 1
           shopt -s nullglob
           candidates=("$test_root/candidate"/mt-c_999.999.999-*."$PACKAGE_EXT")
@@ -754,6 +770,7 @@ jobs:
             --baseline-package "$test_root/baseline.${{ matrix.package_ext }}" \
             --baseline-release "$test_root/baseline-release.json" \
             --hook-failure-package "$test_root/hook-failure.${{ matrix.package_ext }}" \
+            --update-signing-key "$test_root/update-signing.key" \
             --preset "$PRESET" \
             --openwrt-version "$OPENWRT_VERSION"
 
@@ -779,9 +796,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           PACKAGE: ${{ steps.package_outputs.outputs.package_1_path }}
+          SIGNATURE: ${{ steps.release_signature.outputs.path }}
         run: |
           set -euo pipefail
           test -n "$RELEASE_TAG"
           test -s "$PACKAGE"
-          gh release upload "$RELEASE_TAG" "$PACKAGE" \
+          test -s "$SIGNATURE"
+          gh release upload "$RELEASE_TAG" "$PACKAGE" "$SIGNATURE" \
             --repo "$GITHUB_REPOSITORY" --clobber

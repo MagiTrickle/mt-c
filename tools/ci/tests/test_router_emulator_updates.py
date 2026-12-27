@@ -161,6 +161,13 @@ class HTTPSFixtureTests(unittest.TestCase):
                     self.assertEqual(asset["size"], len(payload))
                     self.assertEqual(payload, {"success": package.read_bytes(), "failure": updates.BROKEN_PACKAGE,
                                                "hook-failure": hook_package.read_bytes()}[scenario])
+                    signature = data[0]["assets"][1]
+                    self.assertEqual(signature["name"], asset["name"] + ".sig")
+                    signature_payload = get(urllib.parse.urlsplit(signature["browser_download_url"]).path,
+                                            "github.com", trusted)
+                    self.assertEqual(signature["digest"],
+                                     "sha256:" + hashlib.sha256(signature_payload).hexdigest())
+                    self.assertEqual(signature["size"], len(signature_payload))
                 with self.assertRaises(urllib.error.HTTPError) as old_endpoint:
                     urllib.request.urlopen(control + old_path)
                 self.assertEqual(old_endpoint.exception.code, 404)

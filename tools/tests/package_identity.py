@@ -61,6 +61,7 @@ def ipk_contract(work: Path, platform: str, target: str) -> None:
             assert fields["Conflicts"] == "magitrickle"
             assert fields["Version"] == "1.2.3-1"
             assert "Replaces" not in fields and "Provides" not in fields
+            assert "openssl-util" in fields["Depends"].replace(",", " ").split()
             if platform == "entware":
                 for script in ("postinst", "prerm"):
                     hook = control.extractfile(f"./{script}")
@@ -76,6 +77,13 @@ def ipk_contract(work: Path, platform: str, target: str) -> None:
             assets = "./opt/usr/share" if platform == "entware" else "./usr/share"
             html = payload.extractfile(f"{assets}/magitrickle/skins/default/index.html")
             assert html and html.read().decode() == marker
+            release_key = f"{assets}/magitrickle/keys/magitrickle.pem"
+            key_file = payload.extractfile(release_key)
+            assert key_file and b"BEGIN PUBLIC KEY" in key_file.read()
+            assert not payload.getmember(release_key).mode & 0o022
+            if platform == "openwrt":
+                apk_key = "./etc/apk/keys/magitrickle.pem"
+                assert payload.extractfile(apk_key).read() == payload.extractfile(release_key).read()
             assert not any(name.endswith(".mt-c-build-properties") for name in files)
             assert f"{binary_dir}/mt-c-updater" not in files
             is_kn = platform == "entware" and target.endswith("_kn")
@@ -111,11 +119,14 @@ def apk_contract(work: Path) -> None:
     assert "name:mt-c" in info
     depends = next(item for item in info if item.startswith("depends:"))
     assert "!magitrickle" in depends.split()
+    assert "openssl-util" in depends.split()
     assert not any(item.startswith(("provides:", "replaces:")) for item in info)
     root = work / ".build/openwrt_x86_64/root_apk"
     assert (root / "lib/apk/packages/mt-c.list").is_file()
     assert (root / "lib/apk/packages/mt-c.conffiles").is_file()
     inventory = (root / "lib/apk/packages/mt-c.list").read_text().splitlines()
+    assert "/usr/share/magitrickle/keys/magitrickle.pem" in inventory
+    assert "/etc/apk/keys/magitrickle.pem" in inventory
     for name in ("magitrickled",):
         assert f"/usr/bin/{name}" in inventory
         assert (root / "usr/bin" / name).stat().st_mode & 0o111

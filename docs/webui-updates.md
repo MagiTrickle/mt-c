@@ -17,7 +17,10 @@ are not updates.
 On Update, **the existing daemon** prepares the package on a background thread.
 It independently re-fetches that same release list and verifies release ID/tag,
 newer version/revision, exact build/firmware target, official download URL, size
-and SHA-256 over HTTPS. A failed installation can explicitly retry the same
+and SHA-256 over HTTPS. It also requires the exact `<package>.sig` companion,
+checks its size and digest, and uses `openssl dgst -sha256 -verify` with the
+package-installed MagiTrickle release public key before any package-manager
+handoff. A failed installation can explicitly retry the same
 version only when its tag and release ID match the saved failed attempt;
 downgrades remain forbidden. It saves the current configuration before preparation.
 In startup recovery there is no running application graph to save, so the
@@ -26,7 +29,9 @@ No download or package-manager wait runs in the DNS/HTTP event loop.
 
 Once verified, a detached **shell command** uses **`/opt/bin/sh` on Entware**
 and **`/bin/sh` on OpenWrt** to invoke the configured `opkg install` or
-`apk add --allow-untrusted`, restarts the existing init service
+`apk --keys-dir <MagiTrickle release keys> add`. The APK manager therefore
+checks its embedded signature against the same pinned release key; detached
+signatures protect both package formats before handoff. The shell restarts the existing init service
 on success, and removes its private temporary package. On failure, if the
 `magitrickled` process has disappeared, it makes one best-effort `start` through
 the same init script while preserving the original installation failure. It
@@ -42,6 +47,9 @@ the paths needed for installation and cleanup. A missing/non-executable
 `/opt/bin/sh` makes installation unavailable; failure to exec it aborts the
 handoff rather than trying the firmware shell. This is the 2026-10-20 amendment
 to D-75, not a change to OpenWrt's shell or the installation/status protocol.
+The fixed platform `openssl` utility and root-owned packaged release key are
+also capability requirements; their absence fails closed before an update is
+accepted. `openssl-util` is a declared package dependency on every target.
 
 The shell starts a package manager only after a startup handshake completes.
 Its stdin/stdout/stderr and inherited descriptors do not depend on the daemon.
@@ -140,6 +148,7 @@ HTTP auth middleware may return 401. Errors retain `{"error":"..."}`.
 Numeric two-to-four-component tags and package revisions are compared numerically;
 installed `~git...` and APK `_pre...` versions sort before their matching release.
 Unknown formats, unavailable exact targets, missing digests and downgrades fail closed.
+Missing, ambiguous, malformed or invalid detached package signatures fail closed too.
 
 ## Tests and device checks
 
@@ -155,7 +164,10 @@ Entware/OpenWrt variants verify platform-specific shell
 selection. The Entware variant rejects the firmware `/bin/sh` path and tests
 both an unavailable shell during capability checks and its disappearance before
 exec, without falling back. The synthetic handoff suite still checks argument
-passing, locking, daemon death, restart and cleanup for both platforms.
+passing, locking, daemon death, restart and cleanup for both platforms. It also
+requires APK handoff to use the pinned keys directory and contains no
+`--allow-untrusted` path. Release metadata tests require one exact detached
+signature asset and reject missing, duplicated or foreign-URL companions.
 Packaging tests assert absence of the old updater from IPK/APK payloads.
 Bun mock routes cover both older volatile status and saved terminal results.
 Frontend unit/Playwright tests cover failed opkg/apk installs, replaced binaries

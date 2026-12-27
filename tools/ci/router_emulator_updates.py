@@ -151,7 +151,8 @@ class GitHubFixture:
     """Host-only HTTPS endpoint and loopback control for the browser test."""
 
     def __init__(self, package, suffix, directory, hook_failure_package=None,
-                 before_hook_failure=None, before_scenario_change=None):
+                 before_hook_failure=None, before_scenario_change=None,
+                 signing_key=None):
         self.package = Path(package)
         self.suffix = suffix
         self.directory = Path(directory)
@@ -165,6 +166,14 @@ class GitHubFixture:
         self.ca = self.directory / "ca.pem"
         self.certificate = self.directory / "server.pem"
         self.key = self.directory / "server.key"
+        self.signing_key = Path(signing_key) if signing_key else self.directory / "release-signing.key"
+        if signing_key is None:
+            subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout",
+                            "-out", self.signing_key], check=True, stderr=subprocess.PIPE, timeout=30)
+            self.signing_key.chmod(0o600)
+        if not self.signing_key.is_file():
+            raise UpdateTestError("release fixture signing key is missing")
+        self.signatures = {}
 
     def scenarios(self):
         return ("success", "failure", "hook-failure") if self.hook_failure_package else ("success", "failure")
@@ -177,6 +186,13 @@ class GitHubFixture:
         if scenario == "hook-failure" and self.hook_failure_package:
             return self.hook_failure_package.read_bytes()
         raise UpdateTestError(f"unsupported fixture scenario: {scenario}")
+
+    def signature(self, scenario):
+        if scenario not in self.signatures:
+            self.signatures[scenario] = subprocess.check_output(
+                ["openssl", "dgst", "-sha256", "-sign", self.signing_key],
+                input=self.payload(scenario), stderr=subprocess.PIPE, timeout=30)
+        return self.signatures[scenario]
 
     @staticmethod
     def repositories(scenario):
@@ -192,12 +208,17 @@ class GitHubFixture:
         payload = self.payload(scenario)
         separator = "-r" if self.suffix.endswith(".apk") else "-"
         name = f"mt-c_{version}{separator}1_{self.suffix}"
+        url = f"https://github.com/{repository}/releases/download/{version}/{name}"
+        signature = self.signature(scenario)
         return [{"id": 999000 + self.scenarios().index(scenario),
                  "tag_name": version, "draft": False, "prerelease": False,
-                 "published_at": "2099-01-01T00:00:00Z", "assets": [{
-                     "name": name, "state": "uploaded", "size": len(payload),
-                     "digest": "sha256:" + hashlib.sha256(payload).hexdigest(),
-                     "browser_download_url": f"https://github.com/{repository}/releases/download/{version}/{name}"}]}]
+                 "published_at": "2099-01-01T00:00:00Z", "assets": [
+                     {"name": name, "state": "uploaded", "size": len(payload),
+                      "digest": "sha256:" + hashlib.sha256(payload).hexdigest(),
+                      "browser_download_url": url},
+                     {"name": name + ".sig", "state": "uploaded", "size": len(signature),
+                      "digest": "sha256:" + hashlib.sha256(signature).hexdigest(),
+                      "browser_download_url": url + ".sig"}]}]
 
     def record(self, transport, method, path, status):
         with self.lock:
@@ -208,10 +229,12 @@ class GitHubFixture:
         fetched = {event["path"] for event in self.events
                    if event["transport"] == "https" and event["status"] == 200}
         for scenario in self.scenarios():
-            expected = {urllib.parse.urlsplit(self.metadata(scenario, repo)[0]["assets"][0]["browser_download_url"]).path
-                        for repo in self.repositories(scenario)}
-            if not expected.intersection(fetched):
-                raise UpdateTestError(f"production updater did not download the {scenario} package over HTTPS")
+            for index, description in ((0, "package"), (1, "signature")):
+                expected = {urllib.parse.urlsplit(self.metadata(scenario, repo)[0]["assets"][index]["browser_download_url"]).path
+                            for repo in self.repositories(scenario)}
+                if not expected.intersection(fetched):
+                    raise UpdateTestError(
+                        f"production updater did not download the {scenario} {description} over HTTPS")
         if RELEASE_PATH not in fetched:
             raise UpdateTestError("production updater did not verify GitHub release metadata")
 
@@ -256,10 +279,11 @@ class GitHubFixture:
                 if transport == "https" and self.headers.get("Host") == "github.com":
                     for scenario in fixture.scenarios():
                         for repo in fixture.repositories(scenario):
-                            asset = fixture.metadata(scenario, repo)[0]["assets"][0]
-                            if self.path == urllib.parse.urlsplit(asset["browser_download_url"]).path:
-                                self.send_payload(fixture.payload(scenario), "application/octet-stream")
-                                return
+                            for index, asset in enumerate(fixture.metadata(scenario, repo)[0]["assets"]):
+                                if self.path == urllib.parse.urlsplit(asset["browser_download_url"]).path:
+                                    payload = fixture.payload(scenario) if index == 0 else fixture.signature(scenario)
+                                    self.send_payload(payload, "application/octet-stream")
+                                    return
                 self.send_payload(b'{"error":"unknown fixture path"}', status=404)
 
             def do_POST(self):

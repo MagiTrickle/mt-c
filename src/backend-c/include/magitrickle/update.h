@@ -34,6 +34,9 @@ typedef struct mt_update_asset {
     char url[1024];
     char sha256[65];
     size_t size;
+    char signature_url[1024];
+    char signature_sha256[65];
+    size_t signature_size;
 } mt_update_asset_t;
 
 bool mt_update_version_parse(const char *text, uint32_t revision, mt_update_version_t *out);

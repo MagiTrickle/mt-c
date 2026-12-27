@@ -27,6 +27,15 @@ static cJSON *fixture(const char *tag, const char *suffix, const char *date, boo
     cJSON_AddNumberToObject(asset, "size", 123);
     cJSON_AddStringToObject(asset, "digest", "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     cJSON_AddItemToArray(assets, asset);
+    cJSON *signature = cJSON_CreateObject();
+    strncat(name, ".sig", sizeof(name) - strlen(name) - 1);
+    strncat(url, ".sig", sizeof(url) - strlen(url) - 1);
+    cJSON_AddStringToObject(signature, "name", name);
+    cJSON_AddStringToObject(signature, "browser_download_url", url);
+    cJSON_AddStringToObject(signature, "state", "uploaded");
+    cJSON_AddNumberToObject(signature, "size", 72);
+    cJSON_AddStringToObject(signature, "digest", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    cJSON_AddItemToArray(assets, signature);
     return release;
 }
 
@@ -96,6 +105,25 @@ int main(void) {
     cJSON_AddStringToObject(asset, "digest", "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     cJSON_DeleteItemFromObjectCaseSensitive(asset, "browser_download_url");
     cJSON_AddStringToObject(asset, "browser_download_url", "https://example.org/package.ipk");
+    CHECK(resolve(release, false, "0.8.3", suffix, &out) != NULL);
+    cJSON_Delete(release);
+
+    release = fixture("0.8.3", suffix, "2026-10-09T18:26:19Z", false);
+    cJSON *assets = cJSON_GetObjectItemCaseSensitive(release, "assets");
+    cJSON_DeleteItemFromArray(assets, 1);
+    CHECK(resolve(release, false, "0.8.3", suffix, &out) != NULL);
+    cJSON_Delete(release);
+
+    release = fixture("0.8.3", suffix, "2026-10-09T18:26:19Z", false);
+    assets = cJSON_GetObjectItemCaseSensitive(release, "assets");
+    cJSON_AddItemReferenceToArray(assets, cJSON_GetArrayItem(assets, 1));
+    CHECK(resolve(release, false, "0.8.3", suffix, &out) != NULL);
+    cJSON_Delete(release);
+
+    release = fixture("0.8.3", suffix, "2026-10-09T18:26:19Z", false);
+    cJSON *signature = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(release, "assets"), 1);
+    cJSON_ReplaceItemInObjectCaseSensitive(signature, "browser_download_url",
+        cJSON_CreateString("https://example.org/package.ipk.sig"));
     CHECK(resolve(release, false, "0.8.3", suffix, &out) != NULL);
     cJSON_Delete(release);
 

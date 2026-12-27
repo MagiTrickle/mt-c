@@ -41,9 +41,27 @@
  * Use Entware's own shell, with no fallback to the incompatible wrapper. */
 #define INSTALL_SHELL "/opt/bin/sh"
 #define INIT_SCRIPT "/opt/etc/init.d/S99magitrickle"
+#ifndef RELEASE_VERIFY_TOOL
+#define RELEASE_VERIFY_TOOL "/opt/bin/openssl"
+#endif
+#ifndef RELEASE_KEYS_DIR
+#define RELEASE_KEYS_DIR "/opt/usr/share/magitrickle/keys"
+#endif
 #else
 #define INSTALL_SHELL "/bin/sh"
 #define INIT_SCRIPT "/etc/init.d/magitrickle"
+#ifndef RELEASE_VERIFY_TOOL
+#define RELEASE_VERIFY_TOOL "/usr/bin/openssl"
+#endif
+#ifndef RELEASE_KEYS_DIR
+#define RELEASE_KEYS_DIR "/etc/apk/keys"
+#endif
+#ifndef RELEASE_PUBLIC_KEY
+#define RELEASE_PUBLIC_KEY "/usr/share/magitrickle/keys/magitrickle.pem"
+#endif
+#endif
+#ifndef RELEASE_PUBLIC_KEY
+#define RELEASE_PUBLIC_KEY RELEASE_KEYS_DIR "/magitrickle.pem"
 #endif
 
 static const char *str(const cJSON *obj, const char *key) {
@@ -61,6 +79,15 @@ static bool write_all(int fd, const void *data, size_t len) {
         len -= (size_t)n;
     }
     return true;
+}
+
+static bool trusted_public_key_available(void) {
+    int fd = open(RELEASE_PUBLIC_KEY, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    bool ok = fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_uid == 0 && !(st.st_mode & 0022) && st.st_size > 0 && st.st_size <= 4096;
+    if (fd >= 0) { close(fd); }
+    return ok;
 }
 
 static int open_dir(bool create) {
@@ -130,7 +157,10 @@ static const char *capability(char *suffix, size_t cap) {
     mt_update_version_t version;
     if (!identity(suffix, cap, &manager)) { return "Unsupported build target"; }
     if (!mt_update_version_parse(MT_VERSION, MT_PACKAGE_REVISION, &version)) { return "Unknown installed version"; }
-    if (geteuid() != 0 || access(INSTALL_SHELL, X_OK) || access(manager, X_OK)) { return "Installer unavailable"; }
+    if (geteuid() != 0 || access(INSTALL_SHELL, X_OK) || access(manager, X_OK) ||
+        access(RELEASE_VERIFY_TOOL, X_OK) || !trusted_public_key_available()) {
+        return "Installer unavailable";
+    }
     return NULL;
 }
 
@@ -405,7 +435,7 @@ static const char install_command[] =
     ": >\"$6/output.tmp\" || exit 1\n"
     "{\n"
     "  if [ \"$5\" = apk ]; then\n"
-    "    \"$1\" add --allow-untrusted \"$2\"\n"
+    "    \"$1\" --keys-dir \"$7\" add \"$2\"\n"
     "  else\n"
     "    \"$1\" install \"$2\"\n"
     "  fi\n"
@@ -429,7 +459,8 @@ static const char install_command[] =
 
 static bool launch_install(int lock, const char *manager, const char *package,
                            const char *init_script, const char *temp, bool apk,
-                           const char *console, const char *result_dir) {
+                           const char *console, const char *result_dir,
+                           const char *keys_dir) {
     int ack[2], gate[2];
     if (pipe2(ack, O_CLOEXEC)) { return false; }
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, gate)) {
@@ -451,7 +482,7 @@ static bool launch_install(int lock, const char *manager, const char *package,
     }
     char *const args[] = {"sh", "-c", (char *)install_command, "mt-c-install",
         (char *)manager, (char *)package, (char *)init_script, (char *)temp,
-        apk ? "apk" : "ipk", (char *)result_dir, NULL};
+        apk ? "apk" : "ipk", (char *)result_dir, (char *)keys_dir, NULL};
     char *const env[] = {"PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "HOME=/root", NULL};
     pid_t child = fork();
     if (child < 0) {
@@ -511,6 +542,28 @@ failed: {
     if (ok) { ok = send(gate[0], "go\n", 3, MSG_NOSIGNAL) == 3; }
     close(gate[0]);
     return ok;
+}
+
+static bool verify_package_signature(const char *package, const char *signature) {
+    if (!trusted_public_key_available()) { return false; }
+    int output = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (output < 0) { return false; }
+    pid_t child = fork();
+    if (child < 0) { close(output); return false; }
+    if (child == 0) {
+        if (dup2(output, STDOUT_FILENO) < 0 || dup2(output, STDERR_FILENO) < 0) { _exit(127); }
+        close(output);
+        char *const args[] = {(char *)RELEASE_VERIFY_TOOL, "dgst", "-sha256", "-verify",
+            (char *)RELEASE_PUBLIC_KEY, "-signature", (char *)signature, (char *)package, NULL};
+        char *const env[] = {"PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", NULL};
+        execve(RELEASE_VERIFY_TOOL, args, env);
+        _exit(127);
+    }
+    close(output);
+    int status;
+    pid_t waited;
+    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+    return waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 static int cancel_transfer(void *ud, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un) {
@@ -585,9 +638,9 @@ static bool fetch_metadata(transfer_t *t) {
     return ok;
 }
 
-static bool download(const mt_update_asset_t *asset, transfer_t *t) {
+static bool download(const char *source, transfer_t *t) {
     char url[4096];
-    snprintf(url, sizeof(url), "%s", asset->url);
+    snprintf(url, sizeof(url), "%s", source);
     for (unsigned i = 0; i < 4; i++) {
         if (!mt_update_download_host_allowed(url) || ftruncate(t->fd, 0) || lseek(t->fd, 0, SEEK_SET) < 0) { return false; }
         t->len = 0;
@@ -612,7 +665,7 @@ static void *prepare_install(void *ud) {
     update_job_t *job = ud;
     const char *error = "Cannot contact GitHub; try again later";
     char temp[] = "/tmp/mt-c-update-XXXXXX";
-    char package[512] = "";
+    char package[512] = "", signature[512] = "";
     bool handed_off = false, temp_ready = false;
     int fd = -1;
     transfer_t metadata = {.fd = -1, .limit = MT_UPDATE_JSON_LIMIT};
@@ -635,7 +688,7 @@ static void *prepare_install(void *ud) {
     set_stage("downloading", NULL);
     transfer_t data = {.fd = fd, .limit = asset.size};
     error = "Package download failed";
-    if (!download(&asset, &data) || fsync(fd)) { goto done; }
+    if (!download(asset.url, &data) || fsync(fd)) { goto done; }
     close(fd); fd = -1;
     set_stage("verifying", NULL);
     error = "Package checksum mismatch";
@@ -643,6 +696,22 @@ static void *prepare_install(void *ud) {
     mt_sha256_final(&data.hash, digest);
     for (size_t i = 0; i < sizeof(digest); i++) { snprintf(hex + i * 2, 3, "%02x", digest[i]); }
     if (data.len != asset.size || strcmp(hex, asset.sha256)) { goto done; }
+
+    snprintf(signature, sizeof(signature), "%s/package.sig", temp);
+    fd = open(signature, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) { error = "Cannot prepare package signature"; goto done; }
+    transfer_t signature_data = {.fd = fd, .limit = asset.signature_size};
+    error = "Package signature download failed";
+    if (!download(asset.signature_url, &signature_data) || fsync(fd)) { goto done; }
+    close(fd); fd = -1;
+    error = "Package signature checksum mismatch";
+    mt_sha256_final(&signature_data.hash, digest);
+    for (size_t i = 0; i < sizeof(digest); i++) { snprintf(hex + i * 2, 3, "%02x", digest[i]); }
+    if (signature_data.len != asset.signature_size || strcmp(hex, asset.signature_sha256)) { goto done; }
+    error = "Package signature invalid";
+    if (!verify_package_signature(package, signature)) { goto done; }
+    if (unlink(signature)) { error = "Cannot remove package signature"; goto done; }
+    signature[0] = '\0';
     error = "Cannot start package manager";
     if (atomic_load(&stopping)) { goto done; }
     int dir = open_dir(false);
@@ -652,11 +721,13 @@ static void *prepare_install(void *ud) {
     set_stage("installing", NULL);
     /* No daemon PID or descriptors are needed after this handoff. The system
      * shell and manager survive rc.func/procd stopping magitrickled. */
-    handed_off = launch_install(job->lock, job->manager, package, INIT_SCRIPT, temp, apk, "/dev/console", UPDATE_DIR);
+    handed_off = launch_install(job->lock, job->manager, package, INIT_SCRIPT, temp, apk,
+                                "/dev/console", UPDATE_DIR, RELEASE_KEYS_DIR);
     if (handed_off) { error = NULL; }
 done:
     if (fd >= 0) { close(fd); }
     if (!handed_off) {
+        if (signature[0]) { unlink(signature); }
         if (package[0]) { unlink(package); }
         if (temp_ready) { rmdir(temp); }
         set_stage("failed", atomic_load(&stopping) ? "Update preparation stopped" : error);
