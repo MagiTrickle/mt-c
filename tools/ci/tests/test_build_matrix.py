@@ -65,6 +65,17 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual({row["openwrt_version"] for row in matrix
                           if row["name"] == "expensive_arch"}, {"24.10.8", "25.12.6", "snapshot"})
 
+    def test_cudy_models_only_for_supported_openwrt_packages(self):
+        self.config("aarch64_cortex-a53", releases="24.10.8 25.12.6 snapshot")
+        self.config("aarch64_cortex-a72")
+        self.config("mipsel-3.4_kn", platform="entware")
+        rows = MODULE.build_matrix(self.configs)
+        self.assertEqual([(r["name"], r["openwrt_version"], r["cudy_model"])
+                          for r in rows if r.get("cudy_model")], [
+            ("aarch64_cortex-a53", "24.10.8", "tr3000-v1"),
+            ("aarch64_cortex-a53", "25.12.6", "wr3000p-v1"),
+        ])
+
     def test_entware_flavor_reuses_its_base_sdk(self):
         self.config("mipsel-3.4_kn", platform="entware")
         self.config("x64-3.2", platform="entware")

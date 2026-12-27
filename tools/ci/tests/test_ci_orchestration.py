@@ -84,11 +84,16 @@ class TestCIOrchestration(unittest.TestCase):
         mode = "(github.event_name == 'push' || github.event_name == 'pull_request')"
         gate = build.split("RUN_OPENWRT: ", 1)[1].splitlines()[0]
         self.assertIn(mode, gate)
-        self.assertIn("matrix.name == 'aarch64_cortex-a53'", gate)
+        self.assertIn("matrix.cudy_model != ''", gate)
+        runner = build.split("  build:\n", 1)[1].split("runs-on: ", 1)[1].split("permissions:", 1)[0]
+        self.assertIn(mode, runner)
+        self.assertIn("&& (matrix.kn_model != '' || matrix.cudy_model != '')", runner)
+        self.assertIn("&& 'ubuntu-26.04' || 'ubuntu-24.04'", runner)
         both = "env.RUN_OPENWRT == 'true' || env.RUN_KEENETIC == 'true'"
         self.assertIn("submodules: ${{ " + both + " }}", build)
         self.assertIn("if: " + both + "\n        uses: ./src/frontend", build)
-        self.assertEqual(build.count("if: env.RUN_OPENWRT == 'true'"), 4)
+        self.assertEqual(build.count("if: " + both), 2)
+        self.assertEqual(build.count("if: env.RUN_OPENWRT == 'true'"), 5)
         self.assertIn("--baseline-package", build)
         self.assertIn("tools/ci/router-emulator-smoke.py", build)
         self.assertIn("Prepare published baseline and current WebUI update candidate", build)
@@ -104,9 +109,12 @@ class TestCIOrchestration(unittest.TestCase):
         self.assertIn('"$SDK_DIR/staging_dir/host/bin/fakeroot" python3 tools/ci/build-upgrade-fixture.py', build)
         self.assertNotIn('            fakeroot python3 tools/ci/build-upgrade-fixture.py', build)
         self.assertIn("--version 999.999.999 --revision 1", build)
-        for family in ("24.10.", "25.12."):
-            self.assertIn(f"startsWith(matrix.openwrt_version, '{family}')", gate)
+        self.assertIn("PRESET: cudy-${{ matrix.cudy_model }}", build)
+        self.assertIn("PROFILE: cudy_${{ matrix.cudy_model }}", build)
         self.assertNotIn("matrix.openwrt_version ==", build)
+        self.assertNotIn("playwright install", build)
+        self.assertIn("command -v google-chrome || command -v chromium", build)
+        self.assertIn('echo "CHROME_PATH=$chrome_path" >> "$GITHUB_ENV"', build)
         self.assertIn("Upload router-emulator smoke evidence", build)
 
     def test_emulators_run_in_the_matching_package_job_without_matrix_barrier(self):
@@ -122,11 +130,19 @@ class TestCIOrchestration(unittest.TestCase):
         self.assertNotIn("actions/download-artifact", tests)
         self.assertNotIn("secrets.", tests)
         self.assertNotIn("continue-on-error", tests)
-        self.assertIn("preset: keenetic-kn-${{ matrix.kn_model }}", tests)
+        self.assertNotIn("spatiumstas/action-router-emulator@", build)
+        self.assertIn("uses: ./.github/actions/start-keenetic", tests)
+        self.assertIn("model: ${{ matrix.kn_model }}", tests)
         self.assertIn("fip-url: ${{ matrix.kn_fip }}", tests)
         self.assertIn("KN_TARGET: ${{ matrix.name }}", tests)
         self.assertIn('--suffix "entware_${KN_TARGET}.ipk"', tests)
-        self.assertRegex(tests, r"spatiumstas/action-router-emulator@[a-f0-9]{40}\b")
+        action = (ROOT / ".github/actions/start-keenetic/action.yml").read_text(encoding="utf-8")
+        self.assertRegex(action, r"spatiumstas/action-router-emulator@[a-f0-9]{40}\b")
+        self.assertIn("preset: keenetic-kn-${{ inputs.model }}", action)
+        for output in ("ssh-key", "ssh-port"):
+            ref = "${{ steps.router.outputs." + output + " }}"
+            self.assertIn("value: " + ref, action)
+            self.assertIn(ref, tests)
         self.assertEqual(tests.count("if: env.RUN_KEENETIC == 'true'"), 2)
         self.assertIn("PACKAGE: ${{ steps.package_outputs.outputs.package_1_path }}", tests)
         self.assertIn('keenetic-smoke.mjs .build/keenetic/baseline.ipk "$PACKAGE"', tests)
@@ -326,7 +342,6 @@ esac
             self.assertIn("uses: ./src/frontend\n", content)
             for duplicate in ("setup-bun", "bun install", "bun run build", "setup-node", "setup-deno", "npm ci", "npx "):
                 self.assertNotIn(duplicate, content)
-        self.assertIn("bun x --bun --no-install playwright", workflow("build.yml"))
 
 
     def test_release_source_guard_rejects_a_different_or_missing_tag(self):

@@ -35,16 +35,17 @@ jobs:
   build:
     name: Build packages (${{ matrix.label }})
     needs: prepare
-    # Keenetic's prebuilt emulator requires glibc 2.43.
+    # The prebuilt Router Emulator requires glibc 2.43.
     runs-on: >-
-      ${{ matrix.kn_model != '' && (github.event_name == 'push' || github.event_name == 'pull_request')
+      ${{ (github.event_name == 'push' || github.event_name == 'pull_request')
+          && (matrix.kn_model != '' || matrix.cudy_model != '')
           && 'ubuntu-26.04' || 'ubuntu-24.04' }}
     permissions:
       contents: write
       packages: read
     env:
       RUN_KEENETIC: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && matrix.kn_model != '' }}
-      RUN_OPENWRT: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && matrix.name == 'aarch64_cortex-a53' && (startsWith(matrix.openwrt_version, '24.10.') || startsWith(matrix.openwrt_version, '25.12.')) }}
+      RUN_OPENWRT: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && matrix.cudy_model != '' }}
     strategy:
       fail-fast: false
       # Feed repositories rate-limit/fail when every OpenWrt architecture
@@ -596,20 +597,24 @@ jobs:
         id: router
         if: env.RUN_KEENETIC == 'true'
         timeout-minutes: 15
-        uses: spatiumstas/action-router-emulator@aa0328f40450126a7a89bade77ee166dee2b9bd9 # v1
+        # A local action defers the emulator download until this step actually runs.
+        uses: ./.github/actions/start-keenetic
         with:
-          preset: keenetic-kn-${{ matrix.kn_model }}
+          model: ${{ matrix.kn_model }}
           boot-url: ${{ matrix.kn_boot }}
           fip-url: ${{ matrix.kn_fip }}
-          firmware-url: https://osvault.keenetic.net/KN-${{ matrix.kn_model }}/5.02/KN-${{ matrix.kn_model }}_stable_5.2.2_5.02.C.2.0-1.bin
           entware: ${{ matrix.kn_entware }}
-          wan-mode: user
-          lan-mode: user
-          lan-forwards: '8080:80,8022:222,8081:8080,8053:53,8053:53/udp'
 
       - name: Set up browser for router tests
         if: env.RUN_OPENWRT == 'true' || env.RUN_KEENETIC == 'true'
         uses: ./src/frontend
+
+      - name: Locate the runner browser
+        if: env.RUN_OPENWRT == 'true' || env.RUN_KEENETIC == 'true'
+        run: |
+          chrome_path="$(command -v google-chrome || command -v chromium)"
+          test -x "$chrome_path"
+          echo "CHROME_PATH=$chrome_path" >> "$GITHUB_ENV"
 
       - name: Test Keenetic upgrade, NDM recovery, RCI and WebUI
         if: env.RUN_KEENETIC == 'true'
@@ -627,8 +632,6 @@ jobs:
           python3 tools/ci/router_emulator_updates.py --destination .build/keenetic \
             --suffix "entware_${KN_TARGET}.ipk" --before-version "$PKG_VERSION" --before-revision "$PKG_REVISION"
           unset GITHUB_TOKEN
-          export CHROME_PATH="$(command -v google-chrome || command -v chromium)"
-          test -x "$CHROME_PATH"
           node tools/ci/keenetic-smoke.mjs .build/keenetic/baseline.ipk "$PACKAGE"
 
       # Boot the declared OpenWrt 24.10/opkg and 25.12/apk versions using the exact
@@ -686,14 +689,12 @@ jobs:
           SDK_DIR: ${{ steps.openwrt_sdk.outputs.sdk_dir }}
           OPENWRT_VERSION: ${{ matrix.openwrt_version }}
           EMULATOR_VERSION: ${{ steps.emulator_release.outputs.version }}
-          # Use the verified TR3000 fixture for 24.10 and WR3000P for 25.12.
-          PRESET: ${{ startsWith(matrix.openwrt_version, '24.10.') && 'cudy-tr3000-v1' || 'cudy-wr3000p-v1' }}
-          PROFILE: ${{ startsWith(matrix.openwrt_version, '24.10.') && 'cudy_tr3000-v1' || 'cudy_wr3000p-v1' }}
+          PRESET: cudy-${{ matrix.cudy_model }}
+          PROFILE: cudy_${{ matrix.cudy_model }}
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mtd-utils unzip openssl
-          (cd src/frontend && bun x --bun --no-install playwright install --with-deps chromium)
 
           test_root="$GITHUB_WORKSPACE/.build/router-emulator-smoke"
           mkdir -p "$test_root"
