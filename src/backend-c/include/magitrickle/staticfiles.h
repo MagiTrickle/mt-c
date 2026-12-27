@@ -6,8 +6,10 @@
  * (unixsocket.go mounts only the v1 API router).
  *
  * mt_http_req_path() is already Go-path.Clean-equivalent (httpd.c's
- * path_clean, added alongside this module) before it ever reaches here,
- * so joining it onto skins_dir/skin cannot escape that root via "..".
+ * path_clean, added alongside this module) before it ever reaches here.
+ * The configured skin is validated independently as one installed path
+ * component, and request components are opened relative to that directory
+ * without following symlinks.
  */
 #ifndef MAGITRICKLE_STATICFILES_H
 #define MAGITRICKLE_STATICFILES_H
@@ -25,10 +27,12 @@ typedef struct mt_static_ctx {
     void *ud;
 } mt_static_ctx_t;
 
-/* Serves <skins_dir>/<skin_name()>/<path>, retrying once against
+/* Serves regular files under <skins_dir>/<skin_name()>/<path>, retrying once against
  * "<path>/index.html" when <path> is a directory (matches Go's
  * up-to-2-stat loop exactly, including the pathological case in the
- * comments of staticfiles.c). Non-GET requests get a plain 404 (Go relies
+ * comments of staticfiles.c). The skin must be a nonempty installed directory
+ * name, and symlinked skins or path components are not served. Non-GET requests
+ * get a plain 404 (Go relies
  * on chi's method-specific route only ever binding GET here; other
  * methods to arbitrary paths fall through to chi's default 404, which
  * this mirrors at the status-code level, see decisions.md). Missing file

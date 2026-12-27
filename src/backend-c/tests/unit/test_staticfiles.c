@@ -17,17 +17,19 @@
 #include "magitrickle/staticfiles.h"
 
 static char g_skins_dir[] = "/tmp/mt_staticfiles_test_XXXXXX";
-static const char *skin_name(void *ud) {
-    (void)ud;
-    return "default";
-}
 
 typedef struct harness {
     mt_loop_t *loop;
     mt_httpd_t *tcp;
     mt_static_ctx_t ctx;
     pthread_t thread;
+    const char *skin;
 } harness_t;
+
+static const char *skin_name(void *ud) {
+    const harness_t *h = ud;
+    return h->skin;
+}
 
 static void *loop_thread(void *ud) {
     harness_t *h = ud;
@@ -37,10 +39,12 @@ static void *loop_thread(void *ud) {
 
 static uint16_t test_port;
 
-static harness_t *harness_start(const char *skins_dir) {
+static harness_t *harness_start_skin(const char *skins_dir, const char *skin) {
     harness_t *h = calloc(1, sizeof(*h));
+    h->skin = skin;
     h->ctx.skins_dir = skins_dir;
     h->ctx.skin_name = skin_name;
+    h->ctx.ud = h;
     if (mt_loop_create(&h->loop) != MT_OK) { return NULL; }
     if (mt_httpd_create(h->loop, &h->tcp) != MT_OK) { return NULL; }
     mt_httpd_set_not_found(h->tcp, mt_static_handler, &h->ctx);
@@ -48,6 +52,10 @@ static harness_t *harness_start(const char *skins_dir) {
     test_port = mt_httpd_tcp_port(h->tcp);
     pthread_create(&h->thread, NULL, loop_thread, h);
     return h;
+}
+
+static harness_t *harness_start(const char *skins_dir) {
+    return harness_start_skin(skins_dir, "default");
 }
 
 static void harness_stop(harness_t *h) {
@@ -253,6 +261,65 @@ TEST path_traversal_is_contained_under_skin_root(void) {
     PASS();
 }
 
+TEST configured_skin_traversal_is_rejected(void) {
+    char *dir = make_skin_fixture();
+    ASSERT(dir != NULL);
+    char path[512];
+    snprintf(path, sizeof(path), "%s/secret.txt", dir);
+    FILE *f = fopen(path, "w");
+    ASSERT(f != NULL);
+    fputs("outside-selected-skin", f);
+    fclose(f);
+
+    harness_t *h = harness_start_skin(dir, "default/..");
+    ASSERT(h != NULL);
+    char resp[4096];
+    ASSERT_EQ(404, do_get("/secret.txt", resp, sizeof(resp)));
+    ASSERT(strstr(body_of(resp), "outside-selected-skin") == NULL);
+    harness_stop(h);
+    free(dir);
+    PASS();
+}
+
+TEST symlinked_skin_is_rejected(void) {
+    char *dir = make_skin_fixture();
+    ASSERT(dir != NULL);
+    char path[512];
+    snprintf(path, sizeof(path), "%s/alias", dir);
+    ASSERT_EQ(0, symlink("default", path));
+
+    harness_t *h = harness_start_skin(dir, "alias");
+    ASSERT(h != NULL);
+    char resp[4096];
+    ASSERT_EQ(404, do_get("/style.css", resp, sizeof(resp)));
+    ASSERT(strstr(body_of(resp), "body{}") == NULL);
+    harness_stop(h);
+    free(dir);
+    PASS();
+}
+
+TEST symlinked_directory_escape_is_rejected(void) {
+    char *dir = make_skin_fixture();
+    ASSERT(dir != NULL);
+    char path[512];
+    snprintf(path, sizeof(path), "%s/secret.txt", dir);
+    FILE *f = fopen(path, "w");
+    ASSERT(f != NULL);
+    fputs("outside-selected-skin", f);
+    fclose(f);
+    snprintf(path, sizeof(path), "%s/default/escape", dir);
+    ASSERT_EQ(0, symlink("..", path));
+
+    harness_t *h = harness_start(dir);
+    ASSERT(h != NULL);
+    char resp[4096];
+    ASSERT_EQ(404, do_get("/escape/secret.txt", resp, sizeof(resp)));
+    ASSERT(strstr(body_of(resp), "outside-selected-skin") == NULL);
+    harness_stop(h);
+    free(dir);
+    PASS();
+}
+
 TEST non_get_method_is_404(void) {
     char *dir = make_skin_fixture();
     ASSERT(dir != NULL);
@@ -281,6 +348,9 @@ int main(int argc, char **argv) {
     RUN_TEST(missing_file_is_404_json);
     RUN_TEST(missing_skin_at_root_is_html_placeholder);
     RUN_TEST(path_traversal_is_contained_under_skin_root);
+    RUN_TEST(configured_skin_traversal_is_rejected);
+    RUN_TEST(symlinked_skin_is_rejected);
+    RUN_TEST(symlinked_directory_escape_is_rejected);
     RUN_TEST(non_get_method_is_404);
     GREATEST_MAIN_END();
 }
