@@ -100,11 +100,12 @@ gcc -std=c11 -O2 -fno-builtin -D_POSIX_C_SOURCE=200809L -DCOUNT_ALLOCATIONS \
     -I"$src/include" tools/bench/http_static.c "$src"/src/api/{httpd,staticfiles,json}.c \
     "$src"/src/platform/loop.c "$src"/src/util/{err,queue}.c -lcjson -pthread \
     -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=strdup -o "$tmp/http-static"
-python3 - "$tmp/http-static" "$tmp/test.js" <<'PY'
+python3 - "$tmp/http-static" "$tmp/default/test.js" <<'PY'
 import http.client, pathlib, subprocess, sys
 asset = pathlib.Path(sys.argv[2])
+asset.parent.mkdir()
 asset.write_bytes(bytes(range(256)) * 4096)
-with subprocess.Popen([sys.argv[1], asset.parent], stdout=subprocess.PIPE, text=True) as server:
+with subprocess.Popen([sys.argv[1], asset.parent.parent], stdout=subprocess.PIPE, text=True) as server:
     client = http.client.HTTPConnection("127.0.0.1", int(server.stdout.readline()), timeout=10)
     client.request("GET", "/" + asset.name, headers={"Connection": "close"})
     response = client.getresponse()

@@ -1082,6 +1082,15 @@ path before it's exposed via `mt_http_req_path()`. Verified directly:
 sends exactly that request against a real skin fixture directory and
 asserts a plain in-skin 404, not real `/etc/passwd` contents.
 
+**Follow-up security hardening: configured skin containment.** The configured
+`httpWeb.skin` value is independent of the cleaned request path, so the static
+handler now accepts it only as a nonempty installed directory name and opens
+every requested component relative to that directory with `openat()` and
+`O_NOFOLLOW`. This closes configured parent traversal and symlink escapes
+without requiring `openat2()`, which is unavailable on the supported 3.2/3.4
+kernels. Symlinked skins/assets and non-regular targets are intentionally no
+longer served. Packaged WebUI assets are copied into a real `default` directory.
+
 **Static file serving (`staticfiles.c`)** ports `http.go`'s `r.Get("/*",
 ...)` handler closely, including its exact up-to-2-stat retry loop
 (directory → append `/index.html` → retry once, matching Go's
@@ -5690,3 +5699,19 @@ the netfilter committer. In guarded mode, first compare each kernel set's
 reference count with the references in the installed group rules. Reject
 a mismatch before removing any routes. A concurrent external writer can
 still race the check. Bulk replacement and daemon shutdown are unchanged.
+
+## Direct routing interface validation (2026-12-27)
+
+Direct group and subscription routing interfaces now pass the profile module's
+literal Linux interface allowlist before API, YAML, startup or configuration
+apply can activate them. The existing empty compatibility value and explicit
+`blackhole` route remain valid. Profile references still replace their stale
+compatibility shadow with the validated primary interface. Whitespace, control
+characters, wildcard `+`, quotes, separators and overlong names are rejected.
+
+This intentionally rejects malformed direct values that older code copied into
+an argv fragment in the textual `iptables-restore` program. The restore engine
+also rejects carriage returns and newlines in every newly staged rule fragment,
+so a missed model check cannot add a second privileged directive. Regression
+coverage includes direct and YAML model inputs, group/subscription HTTP paths,
+and the restore line boundary.
