@@ -429,6 +429,11 @@ mt_err_t mt_app_suspend(mt_app_t *app) {
         mt_err_t err = mt_ruleset_disable(app->sub_rulesets[i]);
         if (first == MT_OK) { first = err; }
     }
+#ifdef MT_ENTWARE_KN
+    mt_err_t e4 = mt_kn_egress_remove(&app->policy_scope, app->ipt4);
+    mt_err_t e6 = mt_kn_egress_remove(&app->policy_scope, app->ipt6);
+    if (first == MT_OK) { first = e4 != MT_OK ? e4 : e6; }
+#endif
     return first;
 }
 
@@ -736,6 +741,17 @@ mt_err_t mt_app_sync_group(mt_app_t *app, mt_ruleset_t *rs) {
     mt_err_t r = mt_app_sync_group_unlocked(app, rs);
     app_nf_leave(app);
     return r;
+}
+
+mt_err_t mt_app_disable_group_for_edit(mt_app_t *app, mt_ruleset_t *rs) {
+    app_nf_enter(app);
+    mt_err_t err = MT_OK;
+#ifdef MT_ENTWARE_KN
+    err = mt_ruleset_check_detach(rs);
+#endif
+    if (err == MT_OK) { err = mt_ruleset_disable(rs); }
+    app_nf_leave(app);
+    return err;
 }
 
 static void mt_app_clear_groups_unlocked(mt_app_t *app) {
@@ -1356,6 +1372,29 @@ mt_err_t mt_app_reload_config(mt_app_t *app, const char *path) {
     return mt_app_apply_config(app, &next, NULL, NULL);
 }
 
+/* Keep the existing link, kernel sets and guard installed across a reload.
+ * A profile can change its backup links without changing its id or primary. */
+static bool keep_reload_route(const mt_ruleset_deps_t *deps, const mt_config_t *next,
+                              const mt_ruleset_t *live, const mt_group_t *group)
+{
+#ifdef MT_ENTWARE_KN
+    if (!deps->policy || !deps->policy->egress[0] || !mt_ruleset_runtime_enabled(live) ||
+        !mt_kn_policy_config_equal(&deps->config->app.keenetic_policy, &next->app.keenetic_policy) ||
+        !mt_ruleset_same_route(live, group)) { return false; }
+    if (!group->profile || !*group->profile) { return true; }
+    const mt_profile_t *a = mt_profile_find(deps->config, group->profile);
+    const mt_profile_t *b = mt_profile_find(next, group->profile);
+    if (!a || !b || a->n_interfaces != b->n_interfaces) { return false; }
+    for (size_t i = 0; i < a->n_interfaces; i++) {
+        if (!same_text(a->interfaces[i], b->interfaces[i])) { return false; }
+    }
+    return true;
+#else
+    (void)deps; (void)next; (void)live; (void)group;
+    return false;
+#endif
+}
+
 mt_err_t mt_app_apply_config(mt_app_t *app, mt_config_t *candidate,
                               const char *path, const char *version) {
     if (!app || !candidate || candidate == app->cfg || (path && !version)) { return MT_ERR_INVAL; }
@@ -1414,12 +1453,20 @@ mt_err_t mt_app_apply_config(mt_app_t *app, mt_config_t *candidate,
     }
     mt_ruleset_deps_t deps = ruleset_deps(app); /* stable cfg address */
     for (size_t i = 0; i < ng; i++) {
-        groups[i] = mt_ruleset_new(next.groups[i], &deps);
+        if (app->running && i < old_ng && keep_reload_route(&deps, &next, previous_groups[i], next.groups[i])) {
+            groups[i] = previous_groups[i];
+        } else {
+            groups[i] = mt_ruleset_new(next.groups[i], &deps);
+        }
         if (!groups[i]) { err = MT_ERR_NOMEM; goto done; }
     }
     for (size_t i = 0; i < ns; i++) {
         synth[i] = mt_sub_runtime_group(next.subscriptions[i]);
-        if (synth[i]) { subs[i] = mt_ruleset_new(synth[i], &deps); }
+        if (app->running && synth[i] && i < old_ns && keep_reload_route(&deps, &next, previous_subs[i], synth[i])) {
+            subs[i] = previous_subs[i];
+        } else if (synth[i]) {
+            subs[i] = mt_ruleset_new(synth[i], &deps);
+        }
         if (!subs[i]) { err = MT_ERR_NOMEM; goto done; }
     }
     if (app->pipeline) {
@@ -1434,18 +1481,25 @@ mt_err_t mt_app_apply_config(mt_app_t *app, mt_config_t *candidate,
     }
     touched = true;
     for (size_t i = 0; err == MT_OK && i < old_ng; i++) {
+        if (i < ng && groups[i] == previous_groups[i]) { continue; }
         err = mt_ruleset_disable(app->rulesets[i]);
     }
     for (size_t i = 0; err == MT_OK && i < old_ns; i++) {
+        if (i < ns && subs[i] == previous_subs[i]) { continue; }
         err = mt_ruleset_disable(app->sub_rulesets[i]);
     }
     if (err != MT_OK) { goto done; }
     old = *app->cfg; *app->cfg = next; memset(&next, 0, sizeof(next)); swapped = true;
     for (size_t family = 0; app->running && err == MT_OK && family < 2; family++) {
         mt_ruleset_t **sets = family ? subs : groups;
+        mt_ruleset_t **previous = family ? previous_subs : previous_groups;
+        size_t old_count = family ? old_ns : old_ng;
         size_t count = family ? ns : ng;
         for (size_t i = 0; err == MT_OK && i < count; i++) {
-            err = mt_ruleset_enable(sets[i]);
+            if (i < old_count && sets[i] == previous[i]) {
+                err = mt_ruleset_rebind_group(sets[i], family ? synth[i] : app->cfg->groups[i]);
+            }
+            if (err == MT_OK) { err = mt_ruleset_enable(sets[i]); }
             if (err == MT_OK) { err = mt_ruleset_sync(sets[i], app->cache, (int64_t)time(NULL)); }
         }
     }
@@ -1466,9 +1520,12 @@ mt_err_t mt_app_apply_config(mt_app_t *app, mt_config_t *candidate,
         err = mt_config_save_file(app->cfg, version, path);
         if (err != MT_OK) { goto done; }
     }
-    for (size_t i = 0; i < old_ng; i++) { mt_ruleset_free(previous_groups[i]); }
+    for (size_t i = 0; i < old_ng; i++) {
+        if (i >= ng || groups[i] != previous_groups[i]) { mt_ruleset_free(previous_groups[i]); }
+    }
     for (size_t i = 0; i < old_ns; i++) {
-        mt_ruleset_free(previous_subs[i]); mt_group_free(previous_synth[i]);
+        if (i >= ns || subs[i] != previous_subs[i]) { mt_ruleset_free(previous_subs[i]); }
+        mt_group_free(previous_synth[i]);
     }
     free(previous_groups); free(previous_subs); free(previous_synth);
     groups = NULL; subs = NULL; synth = NULL; registry_swapped = false;
@@ -1491,10 +1548,14 @@ mt_err_t mt_app_apply_config(mt_app_t *app, mt_config_t *candidate,
     swapped = false; touched = false;
 done:
     for (size_t i = 0; groups && i < ng; i++) {
-        if (groups[i]) { mt_ruleset_disable(groups[i]); mt_ruleset_free(groups[i]); }
+        if (i < old_ng && groups[i] == previous_groups[i]) {
+            if (swapped) { (void)mt_ruleset_rebind_group(groups[i], old.groups[i]); }
+        } else if (groups[i]) { mt_ruleset_disable(groups[i]); mt_ruleset_free(groups[i]); }
     }
     for (size_t i = 0; i < ns; i++) {
-        if (subs && subs[i]) { mt_ruleset_disable(subs[i]); mt_ruleset_free(subs[i]); }
+        if (subs && i < old_ns && subs[i] == previous_subs[i]) {
+            if (swapped) { (void)mt_ruleset_rebind_group(subs[i], previous_synth[i]); }
+        } else if (subs && subs[i]) { mt_ruleset_disable(subs[i]); mt_ruleset_free(subs[i]); }
         if (synth) { mt_group_free(synth[i]); }
     }
     if (registry_swapped) {

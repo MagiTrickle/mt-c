@@ -35,6 +35,7 @@ typedef struct {
     mt_kn_policy_resolution_t resolution;
     uint32_t mark;
     char gate[64], dispatch[64];
+    char egress[29], deny[29];
 } mt_kn_policy_scope_t;
 
 /* Pure policy decision shared by routing, DNS and downstream guards.
@@ -48,6 +49,8 @@ mt_err_t mt_kn_policy_scope_init(mt_kn_policy_scope_t *scope,
 /* Called once per fresh engine, before any group is staged. The dispatch is
  * a patch chain so append_ordered retains group/subscription precedence. */
 mt_err_t mt_kn_policy_prepare(const mt_kn_policy_scope_t *scope, mt_ipt_t *ipt);
+bool mt_kn_egress_requested(void);
+mt_err_t mt_kn_egress_remove(const mt_kn_policy_scope_t *scope, mt_ipt_t *ipt);
 /* Read-only membership guard, before any MARK/CONNMARK mutation. */
 mt_err_t mt_kn_policy_guard(const mt_kn_policy_scope_t *scope, mt_ipt_t *ipt,
                             const char *table, const char *chain);

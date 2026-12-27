@@ -4,6 +4,7 @@
 #include <ifaddrs.h>
 #include <stdio.h>
 #include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 
 mt_kn_policy_traffic_t mt_kn_policy_traffic_scope(const mt_kn_policy_scope_t *p)
@@ -33,6 +34,12 @@ bool mt_kn_policy_config_equal(const mt_kn_policy_config_t *a, const mt_kn_polic
 {
     return a->enabled == b->enabled && a->mode == b->mode && strcmp(a->policy_id, b->policy_id) == 0;
 }
+bool mt_kn_egress_requested(void)
+{
+    const char *guard = getenv("MT_KN_EGRESS_GUARD");
+    return guard && !strcmp(guard, "1");
+}
+
 mt_err_t mt_kn_policy_scope_init(mt_kn_policy_scope_t *p, const mt_kn_policy_config_t *c, const char *prefix)
 {
     if (!p || !prefix || !mt_kn_policy_config_valid(c)) { return MT_ERR_INVAL; }
@@ -40,6 +47,12 @@ mt_err_t mt_kn_policy_scope_init(mt_kn_policy_scope_t *p, const mt_kn_policy_con
     p->config = *c;
     int a = snprintf(p->gate, sizeof(p->gate), "%sPOLICY", prefix);
     int b = snprintf(p->dispatch, sizeof(p->dispatch), "%sPOLICY_RULES", prefix);
+    if (mt_kn_egress_requested()) {
+        int len = snprintf(p->egress, sizeof(p->egress), "%sEGRESS", prefix);
+        if (len < 0 || len > 28) { return MT_ERR_INVAL; }
+        len = snprintf(p->deny, sizeof(p->deny), "%sDENY", prefix);
+        if (len < 0 || len > 28) { return MT_ERR_INVAL; }
+    }
     /* Kernel user-chain names are limited to 28 characters. Disabled legacy
      * configurations need not satisfy a constraint for unused chains. */
     return c->enabled && (a < 0 || b < 0 || a > 28 || b > 28) ? MT_ERR_INVAL : MT_OK;
@@ -78,7 +91,7 @@ mt_err_t mt_kn_policy_route_guard(const mt_kn_policy_scope_t *p, mt_ipt_t *ipt,
     return mt_ipt_append(ipt, table, chain, args, 7);
 }
 /* Keenetic 1.4.21 can parse addrtype in userspace while its kernel rejects
- * the match at COMMIT. Use core destination matches for assigned router
+ * the match at COMMIT. Use exact matches for assigned router
  * addresses instead; no new xtables extension or module loader is required.
  * Re-enumerate on each rebuild, including address/link change notifications. */
 static const void *local_address(const struct ifaddrs *ifa, int family)
@@ -90,7 +103,7 @@ static const void *local_address(const struct ifaddrs *ifa, int family)
     return &((const struct sockaddr_in6 *)ifa->ifa_addr)->sin6_addr;
 }
 
-static mt_err_t guard_local_addresses(mt_ipt_t *ipt, const char *chain)
+static mt_err_t guard_local_addresses(mt_ipt_t *ipt, const char *chain, bool source)
 {
     struct ifaddrs *addresses = NULL;
     if (getifaddrs(&addresses) != 0) { return mt_err_from_errno(errno); }
@@ -111,18 +124,68 @@ static mt_err_t guard_local_addresses(mt_ipt_t *ipt, const char *chain)
             err = mt_err_from_errno(errno);
             break;
         }
-        snprintf(destination, sizeof(destination), "%s/%u", host, family == AF_INET ? 32u : 128u);
-        const char *args[] = {"-d", destination, "-j", "RETURN"};
-        err = mt_ipt_append(ipt, "mangle", chain, args, 4);
+        if (source) {
+            /* Kernel WireGuard packets need not have an owner socket. SNAT
+             * may already have changed the visible source of LAN traffic. */
+            const char *args[] = {"-m", "conntrack", "--ctorigsrc", host, "-j", "RETURN"};
+            err = mt_ipt_append(ipt, "raw_out", chain, args, 6);
+        } else {
+            snprintf(destination, sizeof(destination), "%s/%u", host, family == AF_INET ? 32u : 128u);
+            const char *args[] = {"-d", destination, "-j", "RETURN"};
+            err = mt_ipt_append(ipt, "mangle", chain, args, 4);
+        }
         if (err != MT_OK) { break; }
     }
     freeifaddrs(addresses);
     return err;
 }
 
+/* Keenetic's ip[6]table_raw module provides a separate POSTROUTING hook.
+ * Guard only forwarded traffic, after route selection and before transmission. */
+static mt_err_t prepare_egress(const mt_kn_policy_scope_t *p, mt_ipt_t *ipt)
+{
+    mt_err_t err = mt_ipt_register_chain_patch(ipt, "raw_out", "POSTROUTING");
+    if (err != MT_OK) { return err; }
+    err = mt_ipt_register_chain_patch(ipt, "mangle", "FORWARD");
+    if (err != MT_OK) { return err; }
+    err = mt_ipt_register_chain_reverse(ipt, "raw_out", p->egress);
+    if (err != MT_OK) { return err; }
+    err = mt_ipt_register_chain_override(ipt, "raw_out", p->deny);
+    if (err != MT_OK) { return err; }
+    const char *reply[] = {"-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"};
+    const char *local[] = {"-m", "owner", "--socket-exists", "-j", "RETURN"};
+    const char *drop[] = {"-j", "DROP"};
+    const char *jump[] = {"-j", p->egress};
+    err = mt_ipt_append_ordered(ipt, "raw_out", p->egress, INT_MAX, reply, 6);
+    if (err != MT_OK) { return err; }
+    err = mt_ipt_append(ipt, "raw_out", p->deny, local, 5);
+    if (err != MT_OK) { return err; }
+    err = guard_local_addresses(ipt, p->deny, true);
+    if (err != MT_OK) { return err; }
+    err = mt_ipt_append(ipt, "raw_out", p->deny, drop, 2);
+    if (err != MT_OK) { return err; }
+    return mt_ipt_insert(ipt, "raw_out", "POSTROUTING", 1, jump, 2);
+}
+
+mt_err_t mt_kn_egress_remove(const mt_kn_policy_scope_t *p, mt_ipt_t *ipt)
+{
+    if (!ipt || !p || !p->egress[0]) { return MT_OK; }
+    const char *jump[] = {"-j", p->egress};
+    mt_err_t err = mt_ipt_delete(ipt, "raw_out", "POSTROUTING", jump, 2);
+    if (err != MT_OK) { return err; }
+    err = mt_ipt_register_chain_delete(ipt, "raw_out", p->egress);
+    if (err == MT_OK) { err = mt_ipt_register_chain_delete(ipt, "raw_out", p->deny); }
+    return err == MT_OK ? mt_ipt_commit(ipt) : err;
+}
+
 mt_err_t mt_kn_policy_prepare(const mt_kn_policy_scope_t *p, mt_ipt_t *ipt)
 {
-    if (!ipt || !p || !p->config.enabled) { return MT_OK; }
+    if (!ipt || !p) { return MT_OK; }
+    if (p->egress[0]) {
+        mt_err_t guard = prepare_egress(p, ipt);
+        if (guard != MT_OK) { return guard; }
+    }
+    if (!p->config.enabled) { return MT_OK; }
     mt_err_t err = mt_ipt_register_chain_patch(ipt, "mangle", p->dispatch);
     if (err != MT_OK) { return err; }
     /* A patch chain with no commands is not created by the engine. Keep an
@@ -139,7 +202,7 @@ mt_err_t mt_kn_policy_prepare(const mt_kn_policy_scope_t *p, mt_ipt_t *ipt)
         if (err != MT_OK) { return err; }
         /* Keep the original Keenetic mark for DNS to the router. The nat
          * guard must see it before deciding whether to redirect to MT. */
-        err = guard_local_addresses(ipt, p->gate);
+        err = guard_local_addresses(ipt, p->gate, false);
         if (err != MT_OK) { return err; }
     }
     /* Membership is independent of local/reply protection above. Unknown

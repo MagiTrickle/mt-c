@@ -223,10 +223,48 @@ TEST prepared_apply_keeps_original_objects_until_persistence_succeeds(void) {
     PASS();
 }
 
+#ifdef MT_ENTWARE_KN
+TEST guarded_reload_preserves_bindings_and_rolls_back_both_registries(void) {
+    mt_config_t cfg = {0}; ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, mt_config_load_buffer(&cfg, original, strlen(original)));
+    ASSERT_EQ(0, setenv("MT_KN_EGRESS_GUARD", "1", 1));
+    mt_app_deps_t deps = {.cfg = &cfg};
+    mt_app_t *app = mt_app_create(&deps); ASSERT(app);
+    mt_app_set_running(app, true);
+    mt_ruleset_t *group = mt_app_user_group_at(app, 0);
+    mt_ruleset_t *sub = mt_app_subscription_ruleset_at(app, 0);
+    ASSERT_EQ(MT_OK, mt_ruleset_enable(group));
+    ASSERT_EQ(MT_OK, mt_ruleset_enable(sub));
+    const mt_group_t *original_group = mt_ruleset_group(group);
+    const mt_group_t *original_sub = mt_ruleset_group(sub);
+    mt_config_t next = {0}; ASSERT_EQ(MT_OK, mt_config_init_defaults(&next));
+    ASSERT_EQ(MT_OK, mt_config_load_buffer(&next, original, strlen(original)));
+    ASSERT(mt_app_apply_config(app, &next, "/dev/null/config", "0.8") != MT_OK);
+    ASSERT(mt_ruleset_group(group) == original_group);
+    ASSERT(mt_ruleset_group(sub) == original_sub);
+    ASSERT_EQ(MT_OK, reload(app, original));
+    ASSERT(group == mt_app_user_group_at(app, 0));
+    ASSERT(sub == mt_app_subscription_ruleset_at(app, 0));
+    ASSERT(mt_ruleset_group(group) == cfg.groups[0]);
+    ASSERT_STR_EQ("old", mt_ruleset_group(sub)->profile);
+    const char *changed = "configVersion: 0.8\nprofiles: [{id: old, name: Old, interfaces: [tun0, tun2]}]\n"
+        "subscriptions: [{id: 11223344, name: Sub, profile: old, enable: false, priority: 219}]\n";
+    ASSERT_EQ(MT_OK, reload(app, changed));
+    ASSERT(group != mt_app_user_group_at(app, 0));
+    ASSERT(sub != mt_app_subscription_ruleset_at(app, 0));
+    ASSERT_EQ(0, unsetenv("MT_KN_EGRESS_GUARD"));
+    mt_app_destroy(app); mt_config_clear(&cfg);
+    PASS();
+}
+#endif
+
 GREATEST_MAIN_DEFS();
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(prepared_apply_keeps_original_objects_until_persistence_succeeds);
+#ifdef MT_ENTWARE_KN
+    RUN_TEST(guarded_reload_preserves_bindings_and_rolls_back_both_registries);
+#endif
     RUN_TEST(failed_apply_restores_definitions_and_all_consumers);
     RUN_TEST(reload_overlay_normalizes_preserved_groups_and_clears_absent_subscriptions);
     RUN_TEST(reload_cardinality_matrix_keeps_config_and_runtime_consistent);

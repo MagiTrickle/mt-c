@@ -18,10 +18,18 @@ void __wrap_freeifaddrs(struct ifaddrs *addresses);
 int __wrap_getifaddrs(struct ifaddrs **out) {
     static struct sockaddr_in local4;
     static struct sockaddr_in6 local6;
+    static struct sockaddr_in mask4;
+    static struct sockaddr_in6 mask6;
     static struct ifaddrs addresses[2];
     local4.sin_family = AF_INET; local6.sin6_family = AF_INET6;
     if (inet_pton(AF_INET, "192.0.2.1", &local4.sin_addr) != 1 ||
         inet_pton(AF_INET6, "2001:db8::1", &local6.sin6_addr) != 1) { return -1; }
+    mask4.sin_family = AF_INET; mask6.sin6_family = AF_INET6;
+    memset(&mask4.sin_addr, 0xff, 3);
+    memset(&mask6.sin6_addr, 0xff, 8);
+    addresses[0].ifa_name = "br0"; addresses[1].ifa_name = "br0";
+    addresses[0].ifa_netmask = (struct sockaddr *)&mask4;
+    addresses[1].ifa_netmask = (struct sockaddr *)&mask6;
     addresses[0].ifa_addr = (struct sockaddr *)&local4;
     addresses[0].ifa_next = &addresses[1];
     addresses[1].ifa_addr = (struct sockaddr *)&local6;
@@ -179,6 +187,47 @@ TEST full_rebuild_restores_interception_without_duplicate_or_foreign_changes(voi
 }
 
 #ifdef MT_ENTWARE_KN
+TEST guarded_dns_checks_the_original_listener_and_respects_exclusions(void) {
+    for (unsigned all = 0; all < 2; all++) {
+        fixture_t f; ASSERT(fixture_start(&f));
+        mt_kn_policy_scope_t scope = {.egress = "MT_EGRESS", .deny = "MT_DENY"};
+        if (all) {
+            const char *links[] = {"lo", "br0"};
+            const char *exclude[] = {"192.0.2.101", "2001:db8::10"};
+            ASSERT_EQ(MT_OK, mt_port_remap_intercept_all(f.remap, links, 2, exclude, 2, NULL));
+        }
+        for (size_t i = 0; i < 2; i++) { ASSERT_EQ(MT_OK, mt_kn_policy_prepare(&scope, f.ipt[i])); }
+        mt_port_remap_set_policy(f.remap, &scope);
+        ASSERT_EQ(MT_OK, mt_port_remap_enable(f.remap));
+        for (size_t i = 0; i < 2; i++) {
+            const char *local = i ? "2001:db8::1" : "192.0.2.1";
+            mt_fake_ipt_t *fake = f.fake[i];
+            ASSERT_EQ(1u, rules_with(fake, "raw_out", scope.deny, "--ctorigsrc", local));
+            ASSERT_EQ(2u, rules_with(fake, "raw_out", "POSTROUTING", "-j", "MT_DNSOR"));
+            ASSERT_EQ(2u, rules_with(fake, "raw_out", "MT_DNSOR", "--ctreplsrcport", "3553"));
+            ASSERT_EQ(2u + all, rules_with(fake, "raw_out", "MT_DNSOR", "--ctorigdstport", "53"));
+            ASSERT_EQ(2u + all, rules_with(fake, "raw_out", "MT_DNSOR", "-j", "DROP"));
+            if (all) {
+                ASSERT_EQ(1u, rules_with(fake, "raw_out", "MT_DNSOR", "--ctorigsrc",
+                                        i ? "2001:db8::/64" : "192.0.2.0/24"));
+                ASSERT_EQ(2u, rules_with(fake, "raw_out", "MT_DNSOR", "-o", "br0"));
+                ASSERT_EQ(0u, rules_with(fake, "raw_out", "MT_DNSOR", "-o", "lo"));
+                ASSERT_EQ(1u, rules_with(fake, "raw_out", "MT_DNSOR", "--ctorigsrc",
+                                        i ? "2001:db8::10" : "192.0.2.101"));
+            } else {
+                ASSERT_EQ(2u, rules_with(fake, "raw_out", "MT_DNSOR", "--ctorigdst", local));
+            }
+        }
+        ASSERT_EQ(MT_OK, mt_port_remap_disable(f.remap));
+        for (size_t i = 0; i < 2; i++) {
+            ASSERT_FALSE(mt_fake_ipt_chain_exists(f.fake[i], "raw_out", "MT_DNSOR"));
+            ASSERT_EQ(0u, rules_with(f.fake[i], "raw_out", "POSTROUTING", "-j", "MT_DNSOR"));
+        }
+        fixture_stop(&f);
+    }
+    PASS();
+}
+
 TEST canceled_policy_parent_rebuild_can_be_disabled_without_stale_references(void) {
     for (unsigned scenario = 0; scenario < 4; scenario++) {
         bool enabled = (scenario & 1u) != 0;
@@ -280,6 +329,7 @@ int main(int argc, char **argv) {
     RUN_TEST(invalid_configuration_can_be_retried_without_partial_state);
     RUN_TEST(full_rebuild_restores_interception_without_duplicate_or_foreign_changes);
 #ifdef MT_ENTWARE_KN
+    RUN_TEST(guarded_dns_checks_the_original_listener_and_respects_exclusions);
     RUN_TEST(canceled_policy_parent_rebuild_can_be_disabled_without_stale_references);
     RUN_TEST(policy_guard_precedes_interception_and_routes_through_scoped_dispatch);
 #endif

@@ -47,6 +47,7 @@ struct mt_dnsproxy {
     mt_dnsproxy_config_t cfg;
     mt_loop_t *loop;
     mt_dnsproxy_msg_cb cb;
+    bool rejected;
     void *cb_ud;
     mt_dnsproxy_local_cb local_resolver;
     void *local_ud;
@@ -464,6 +465,30 @@ static long long dns_diagnostic_elapsed_ms(const exchange_t *ex)
     return elapsed < 0 ? -1 : (long long)elapsed;
 }
 
+void mt_dnsproxy_reject_answer(mt_dnsproxy_t *p)
+{
+    if (p) { p->rejected = true; }
+}
+
+/* The loop dispatches response callbacks serially. Never emit a partial
+ * A/AAAA RRset when only some of the required kernel writes succeeded. */
+static bool accept_answer(mt_dnsproxy_t *p, const mt_dns_msg_t *msg, const char *network)
+{
+    p->rejected = false;
+    if (p->cb) { p->cb(msg, NULL, network, p->cb_ud); }
+    return !p->rejected;
+}
+
+static mt_dns_msg_t servfail(const mt_dns_msg_t *src)
+{
+    return (mt_dns_msg_t){
+        .id = src->id,
+        .flags = (uint16_t)(MT_DNS_FLAG_QR | (src->flags & 0x7990u) | 2u),
+        .questions = src->questions,
+        .n_questions = src->n_questions,
+    };
+}
+
 static void dns_log_response(const exchange_t *ex, const mt_dns_msg_t *msg,
                              size_t bytes, bool from_hosts)
 {
@@ -552,15 +577,23 @@ static void deliver_response(exchange_t *ex, const uint8_t *resp,
             return;
         }
     }
-    dns_log_response(ex, msg, resp_len, false);
-    if (p->cb != NULL) {
-        p->cb(msg, NULL, network, p->cb_ud);
-    }
-
     const uint8_t *out = resp;
     size_t out_len = resp_len;
     uint8_t *packed = NULL;
-    if (!p->cfg.disable_drop_aaaa) {
+    bool accepted = accept_answer(p, msg, network);
+    if (!accepted) {
+        mt_dns_msg_t failure = servfail(msg);
+        if (mt_dns_msg_pack(&failure, &packed, &out_len) != MT_OK) {
+            mt_dns_msg_free(msg);
+            exchange_finish(ex, false);
+            return;
+        }
+        out = packed;
+        dns_log_response(ex, &failure, out_len, false);
+    } else {
+        dns_log_response(ex, msg, resp_len, false);
+    }
+    if (accepted && !p->cfg.disable_drop_aaaa) {
         size_t answers_before = msg->n_answers;
         mt_dns_msg_strip_aaaa(msg);
         /* UDP can retain an unchanged upstream representation. TCP keeps its
@@ -927,15 +960,21 @@ static request_disp_t deliver_local_response(mt_dnsproxy_t *p, exchange_t *ex,
         delivered = &truncated;
         if (mt_dns_msg_pack(delivered, &packed, &length) != MT_OK) { return REQ_DROP; }
     }
+    mt_dns_msg_t failure;
+    if (!accept_answer(p, delivered, ex->is_tcp ? "tcp" : "udp")) {
+        failure = servfail(request);
+        free(packed);
+        packed = NULL;
+        delivered = &failure;
+        if (mt_dns_msg_pack(delivered, &packed, &length) != MT_OK) { return REQ_DROP; }
+    }
     if (ex->is_tcp) {
         bool framed = queue_tcp_response(ex, packed, length);
         free(packed);
         if (!framed) { return REQ_DROP; }
-        if (p->cb) { p->cb(delivered, NULL, "tcp", p->cb_ud); }
         dns_log_response(ex, delivered, length, true);
         return REQ_REPLIED_ASYNC;
     }
-    if (p->cb) { p->cb(delivered, NULL, "udp", p->cb_ud); }
     if (udp_reply(p, ex, packed, length)) {
         dns_log_response(ex, delivered, length, true);
     }
