@@ -106,6 +106,20 @@ void mt_ipset_to_link_set_policy(mt_ipset_to_link_t *self, const mt_kn_policy_sc
 #endif
 
 #ifdef MT_ENTWARE_KN
+/* Refuse a known busy set before detaching the live path. This check cannot
+ * exclude a new external reference between the header dump and DESTROY. */
+mt_err_t mt_ipset_to_link_check_detach(mt_ipset_to_link_t *l)
+{
+    if (!l || !l->policy || !l->policy->egress[0]) { return MT_OK; }
+    size_t refs = 4; /* MARK, CONNMARK, MASQUERADE and the egress selector */
+    size_t count = l->n_interfaces ? l->n_interfaces : 1;
+    for (size_t i = 0; i < count; i++) {
+        const char *name = l->n_interfaces ? l->interfaces[i] : l->iface_name;
+        if (strcmp(name, MT_IPSET_TO_LINK_BLACKHOLE) != 0) { refs += 2; } /* filter and reply */
+    }
+    return mt_ipset_check_refs(l->ipset, l->ipt4 ? refs : 0, l->ipt6 ? refs : 0);
+}
+
 static mt_err_t stage_guard(mt_ipset_to_link_t *l, mt_ipt_t *ipt, const char *set, bool remove)
 {
     const mt_kn_policy_scope_t *p = l->policy;

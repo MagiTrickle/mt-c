@@ -5677,3 +5677,11 @@ set write. DNS payloads never enter a new userspace queue.
 This depends on the firmware retaining the hook and sets. Accelerated
 connections established before classification, topology changes and process
 restarts can still bypass the guard. This is not a general VPN kill switch.
+
+## Experimental group detach check (2026-12-27)
+
+For a single group DELETE or route-changing PUT, serialize teardown with
+the netfilter committer. In guarded mode, first compare each kernel set's
+reference count with the references in the installed group rules. Reject
+a mismatch before removing any routes. A concurrent external writer can
+still race the check. Bulk replacement and daemon shutdown are unchanged.

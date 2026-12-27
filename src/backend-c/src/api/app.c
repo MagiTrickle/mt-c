@@ -743,6 +743,17 @@ mt_err_t mt_app_sync_group(mt_app_t *app, mt_ruleset_t *rs) {
     return r;
 }
 
+mt_err_t mt_app_disable_group_for_edit(mt_app_t *app, mt_ruleset_t *rs) {
+    app_nf_enter(app);
+    mt_err_t err = MT_OK;
+#ifdef MT_ENTWARE_KN
+    err = mt_ruleset_check_detach(rs);
+#endif
+    if (err == MT_OK) { err = mt_ruleset_disable(rs); }
+    app_nf_leave(app);
+    return err;
+}
+
 static void mt_app_clear_groups_unlocked(mt_app_t *app) {
     for (size_t i = 0; i < app->n_rulesets; i++) {
         mt_ruleset_disable(app->rulesets[i]);

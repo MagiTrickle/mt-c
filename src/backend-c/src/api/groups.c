@@ -456,7 +456,7 @@ static void handle_put_group(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
         return;
     }
     if (was_enabled) {
-        err = mt_ruleset_disable(rs);
+        err = mt_app_disable_group_for_edit(ctx->app, rs);
         if (err != MT_OK) { mt_group_free(built); mt_http_res_write_error(res, 500, mt_err_str(err)); return; }
     }
     group_move_into(live, built);
@@ -480,7 +480,7 @@ static void handle_delete_group(mt_http_req_t *req, mt_http_res_t *res, void *ud
     mt_ruleset_t *rs;
     if (!resolve_group(ctx, req, res, &rs)) { return; }
     if (mt_ruleset_runtime_enabled(rs)) {
-        mt_err_t err = mt_ruleset_disable(rs);
+        mt_err_t err = mt_app_disable_group_for_edit(ctx->app, rs);
         if (err != MT_OK) {
             mt_http_res_write_error(res, 500, mt_err_str(err));
             return;

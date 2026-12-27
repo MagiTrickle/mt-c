@@ -297,6 +297,28 @@ TEST address_tests_distinguish_missing_members_from_query_failures(void) {
     PASS();
 }
 
+#ifdef MT_ENTWARE_KN
+TEST busy_set_check_leaves_both_families_enabled(void) {
+    mt_fake_ipset_nl_t *fake = mt_fake_ipset_nl_new();
+    mt_ipset_t *r = mt_ipset_new(mt_fake_ipset_nl_as_transport(fake), "mt_test");
+    ASSERT_EQ(MT_OK, mt_ipset_enable(r));
+    mt_ipset_params_t p = {.refs_known = true, .references = 4};
+    ASSERT_EQ(MT_OK, mt_fake_ipset_nl_set_params(fake, "mt_test_4", &p));
+    ASSERT_EQ(MT_ERR_AGAIN, mt_ipset_check_refs(r, 4, 4));
+    p.references = 5;
+    ASSERT_EQ(MT_OK, mt_fake_ipset_nl_set_params(fake, "mt_test_6", &p));
+    ASSERT_EQ(MT_ERR_AGAIN, mt_ipset_check_refs(r, 4, 4));
+    ASSERT_EQ(MT_ERR_AGAIN, mt_ipset_check_refs(r, 3, 5));
+    ASSERT_EQ(MT_OK, mt_ipset_check_refs(r, 4, 5));
+    ASSERT(mt_ipset_enabled(r));
+    ASSERT(mt_fake_ipset_nl_set_exists(fake, "mt_test_4"));
+    ASSERT(mt_fake_ipset_nl_set_exists(fake, "mt_test_6"));
+    ASSERT_EQ(MT_OK, mt_ipset_disable(r));
+    mt_ipset_free(r);
+    PASS();
+}
+#endif
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -305,6 +327,9 @@ int main(int argc, char **argv) {
     RUN_TEST(enable_is_noop_when_already_enabled);
     RUN_TEST(disable_destroys_both_and_resets_enabled);
     RUN_TEST(add_noop_while_disabled);
+#ifdef MT_ENTWARE_KN
+    RUN_TEST(busy_set_check_leaves_both_families_enabled);
+#endif
     RUN_TEST(add4_nil_timeout_sends_zero);
     RUN_TEST(add4_explicit_timeout_passed_through);
     RUN_TEST(add6_targets_the_6_suffixed_set);

@@ -60,6 +60,10 @@ typedef struct mt_ipset_params {
     char type[MT_IPSET_NAME_SIZE];
     uint8_t family, revision;
     uint32_t default_timeout, hashsize, maxelem;
+#ifdef MT_ENTWARE_KN
+    uint32_t references;
+    bool refs_known;
+#endif
 } mt_ipset_params_t;
 
 typedef struct mt_ipset_nl mt_ipset_nl_t;
@@ -144,6 +148,9 @@ mt_err_t mt_ipset_del6(mt_ipset_t *r, mt_ipv6_subnet_t subnet);
 /* Read-only kernel membership, not inferred from configured rules. iplen is
  * 4 or 16. Disabled sets return false without I/O; failures propagate. */
 mt_err_t mt_ipset_test_address(mt_ipset_t *r, const uint8_t *ip, uint8_t iplen, bool *out);
+#ifdef MT_ENTWARE_KN
+mt_err_t mt_ipset_check_refs(mt_ipset_t *r, size_t expected4, size_t expected6);
+#endif
 /* out/out_n are set to NULL/0 (not an error) while disabled, matching
  * Go's ListIPv4Subnets/ListIPv6Subnets returning (nil, nil). */
 mt_err_t mt_ipset_list4(mt_ipset_t *r, mt_ipset_entry4_t **out, size_t *out_n);
