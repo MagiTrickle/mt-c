@@ -8,6 +8,48 @@
 static unsigned checks;
 #define CHECK(x) do { checks++; assert(x); } while (0)
 
+static cJSON *asset(const char *name, const char *url, size_t size, char digest) {
+    cJSON *item = cJSON_CreateObject();
+    char sha256[72] = "sha256:";
+    memset(sha256 + 7, digest, 64);
+    sha256[71] = '\0';
+    cJSON_AddStringToObject(item, "name", name);
+    cJSON_AddStringToObject(item, "browser_download_url", url);
+    cJSON_AddStringToObject(item, "state", "uploaded");
+    cJSON_AddNumberToObject(item, "size", (double)size);
+    cJSON_AddStringToObject(item, "digest", sha256);
+    return item;
+}
+
+static size_t manifest_size(const char *name, const char *tag, const char *suffix, bool pre) {
+    char platform[16], firmware[64], target[128], architecture[128];
+    const char *extension = strrchr(suffix, '.');
+    if (!strncmp(suffix, "entware_", 8)) {
+        snprintf(platform, sizeof(platform), "entware");
+        snprintf(firmware, sizeof(firmware), "entware");
+        snprintf(target, sizeof(target), "%.*s", (int)(extension - suffix - 8), suffix + 8);
+        snprintf(architecture, sizeof(architecture), "%s", target);
+        size_t len = strlen(architecture);
+        if (len > 3 && !strcmp(architecture + len - 3, "_kn")) { architecture[len - 3] = '\0'; }
+    } else {
+        const char *separator = strchr(suffix + 8, '_');
+        snprintf(platform, sizeof(platform), "openwrt");
+        snprintf(firmware, sizeof(firmware), "%.*s", (int)(separator - suffix), suffix);
+        snprintf(target, sizeof(target), "%.*s", (int)(extension - separator - 1), separator + 1);
+        snprintf(architecture, sizeof(architecture), "%s", target);
+    }
+    char manifest[MT_UPDATE_MANIFEST_LIMIT + 1];
+    int n = snprintf(manifest, sizeof(manifest),
+        "schema=mt-c-release-manifest-v1\nproject=MagiTrickle/mt-c\nchannel=%s\n"
+        "version=%s\nrevision=1\nplatform=%s\nfirmware=%s\ntarget=%s\n"
+        "architecture=%s\nformat=%s\nasset=%s\nsize=123\n"
+        "sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        pre ? "preview" : "stable", tag, platform, firmware, target, architecture,
+        extension + 1, name);
+    assert(n > 0 && (size_t)n < sizeof(manifest));
+    return (size_t)n;
+}
+
 static cJSON *fixture(const char *tag, const char *suffix, const char *date, bool pre) {
     cJSON *release = cJSON_CreateObject();
     cJSON_AddNumberToObject(release, "id", 100);
@@ -17,16 +59,17 @@ static cJSON *fixture(const char *tag, const char *suffix, const char *date, boo
     cJSON_AddStringToObject(release, "published_at", date);
     cJSON *assets = cJSON_CreateArray();
     cJSON_AddItemToObject(release, "assets", assets);
-    cJSON *asset = cJSON_CreateObject();
     char name[256], url[1024];
     snprintf(name, sizeof(name), "mt-c_%s-1_%s", tag, suffix);
     snprintf(url, sizeof(url), "https://github.com/MagiTrickle/mt-c/releases/download/%s/%s", tag, name);
-    cJSON_AddStringToObject(asset, "name", name);
-    cJSON_AddStringToObject(asset, "browser_download_url", url);
-    cJSON_AddStringToObject(asset, "state", "uploaded");
-    cJSON_AddNumberToObject(asset, "size", 123);
-    cJSON_AddStringToObject(asset, "digest", "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-    cJSON_AddItemToArray(assets, asset);
+    cJSON_AddItemToArray(assets, asset(name, url, 123, 'a'));
+    size_t expected_manifest_size = manifest_size(name, tag, suffix, pre);
+    strncat(name, ".manifest", sizeof(name) - strlen(name) - 1);
+    strncat(url, ".manifest", sizeof(url) - strlen(url) - 1);
+    cJSON_AddItemToArray(assets, asset(name, url, expected_manifest_size, 'b'));
+    strncat(name, ".sig", sizeof(name) - strlen(name) - 1);
+    strncat(url, ".sig", sizeof(url) - strlen(url) - 1);
+    cJSON_AddItemToArray(assets, asset(name, url, 72, 'c'));
     return release;
 }
 
@@ -55,6 +98,7 @@ int main(void) {
     CHECK(mt_update_version_parse("0.8.4~git20261010000000.abcdef0", 1, &b));
     CHECK(mt_update_version_compare(&a, &b) < 0);
     CHECK(mt_update_version_parse("v0.8.3-rev2", 1, &a));
+    CHECK(strcmp(a.base, "0.8.3") == 0);
     CHECK(mt_update_version_parse("0.8.3", 1, &b));
     CHECK(mt_update_version_compare(&a, &b) > 0);
     CHECK(mt_update_version_parse("0.8.3", 2, &b));
@@ -88,6 +132,9 @@ int main(void) {
     cJSON *release = fixture("0.8.3", suffix, "2026-10-09T18:26:19Z", false);
     CHECK(resolve(release, false, "0.8.3", suffix, &out) == NULL);
     CHECK(out.size == 123 && out.revision == 1 && strcmp(out.version, "0.8.3") == 0);
+    CHECK(strstr(out.manifest, "project=MagiTrickle/mt-c\nchannel=stable\nversion=0.8.3\n") != NULL);
+    CHECK(strstr(out.manifest, "target=aarch64-3.10_kn\narchitecture=aarch64-3.10\n") != NULL);
+    CHECK(strstr(out.manifest, "asset=mt-c_0.8.3-1_entware_aarch64-3.10_kn.ipk\n") != NULL);
     CHECK(resolve(release, false, "0.8.3", "entware_aarch64-3.10.ipk", &out) != NULL);
     CHECK(resolve(release, false, "0.8.4", suffix, &out) != NULL);
     cJSON *asset = cJSON_GetObjectItemCaseSensitive(release, "assets")->child;
@@ -96,6 +143,44 @@ int main(void) {
     cJSON_AddStringToObject(asset, "digest", "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     cJSON_DeleteItemFromObjectCaseSensitive(asset, "browser_download_url");
     cJSON_AddStringToObject(asset, "browser_download_url", "https://example.org/package.ipk");
+    CHECK(resolve(release, false, "0.8.3", suffix, &out) != NULL);
+    cJSON_Delete(release);
+
+    release = fixture("0.8.3", suffix, "2026-10-09T18:26:19Z", false);
+    cJSON *assets = cJSON_GetObjectItemCaseSensitive(release, "assets");
+    cJSON_DeleteItemFromArray(assets, 1);
+    CHECK(resolve(release, false, "0.8.3", suffix, &out) != NULL);
+    cJSON_Delete(release);
+
+    release = fixture("0.8.3", suffix, "2026-10-09T18:26:19Z", false);
+    assets = cJSON_GetObjectItemCaseSensitive(release, "assets");
+    cJSON_DeleteItemFromArray(assets, 2);
+    CHECK(resolve(release, false, "0.8.3", suffix, &out) != NULL);
+    cJSON_Delete(release);
+
+    release = fixture("0.8.3", suffix, "2026-10-09T18:26:19Z", false);
+    assets = cJSON_GetObjectItemCaseSensitive(release, "assets");
+    cJSON_AddItemReferenceToArray(assets, cJSON_GetArrayItem(assets, 1));
+    CHECK(resolve(release, false, "0.8.3", suffix, &out) != NULL);
+    cJSON_Delete(release);
+
+    release = fixture("0.8.3", suffix, "2026-10-09T18:26:19Z", false);
+    cJSON *manifest = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(release, "assets"), 1);
+    cJSON_ReplaceItemInObjectCaseSensitive(manifest, "browser_download_url",
+        cJSON_CreateString("https://example.org/package.ipk.manifest"));
+    CHECK(resolve(release, false, "0.8.3", suffix, &out) != NULL);
+    cJSON_Delete(release);
+
+    release = fixture("0.8.3", suffix, "2026-10-09T18:26:19Z", false);
+    assets = cJSON_GetObjectItemCaseSensitive(release, "assets");
+    cJSON_AddItemReferenceToArray(assets, cJSON_GetArrayItem(assets, 2));
+    CHECK(resolve(release, false, "0.8.3", suffix, &out) != NULL);
+    cJSON_Delete(release);
+
+    release = fixture("0.8.3", suffix, "2026-10-09T18:26:19Z", false);
+    cJSON *signature = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(release, "assets"), 2);
+    cJSON_ReplaceItemInObjectCaseSensitive(signature, "browser_download_url",
+        cJSON_CreateString("https://example.org/package.ipk.manifest.sig"));
     CHECK(resolve(release, false, "0.8.3", suffix, &out) != NULL);
     cJSON_Delete(release);
 

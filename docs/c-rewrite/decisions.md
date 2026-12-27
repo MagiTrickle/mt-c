@@ -5660,3 +5660,47 @@ The SDK's default prerm exits silently without /opt/lib/functions.sh. On
 KN-1910 this leaves the deleted daemon and its firewall rules active.
 Stop a running daemon on removal only. Upgrades keep the single postinst
 restart and offline installs leave the host untouched.
+
+## Authenticated release packages (2026-12-27)
+
+GitHub's release asset digest remains a transport-integrity check, not a trust
+root: the release publisher controls both values. Every published IPK and APK
+therefore gains exact `<package>.manifest` and `<package>.manifest.sig`
+companions produced with the existing MagiTrickle P-256 release key. The
+deterministic record binds project, stable/preview channel, canonical version and
+revision, platform, firmware, target, architecture, format, exact asset name,
+complete size and SHA-256. The daemon verifies the bounded manifest against the
+package-installed public key, byte-compares it with locally reconstructed
+expectations, and only then downloads the package. Missing, ambiguous,
+malformed, relabelled, wrong-target and invalid records fail closed before
+attempt persistence or package-manager handoff.
+
+The public key is installed read-only under the platform's MagiTrickle shared
+data directory. It is not added to OpenWrt's system-wide apk trust store;
+MagiTrickle passes that project-only directory to its one APK update command.
+That command-scoped directory replaces apk's normal trust set for the
+transaction, so update dependencies must already have been installed through
+the normal package/feed path.
+`openssl-util` is a declared dependency for every target. Capability reporting
+requires both the fixed verifier executable and a root-owned, non-writable
+regular key file. Release CI completes APK signing first, constructs and verifies
+the signed manifest over those final bytes, and uploads package, manifest and
+signature together. The existing APK ADB signature uses the same key; runtime
+installation now passes its dedicated key directory to `apk` and removes
+`--allow-untrusted`. IPK continues through ordinary `opkg install`, but only
+after signed-manifest verification.
+
+TLS, exact repository/tag/asset/target matching, size limits and SHA-256 remain
+defense in depth. Version ordering, administrator initiation, retry semantics,
+status/result persistence, service restart and private temporary-package cleanup
+are unchanged. Disposable router tests distinguish a legacy compatibility
+bootstrap from a signed-to-signed update. They provision an ephemeral key only
+on the disposable guest, require a real successful signed update, and reject
+tampered, missing, duplicate, wrong-key, relabelled and wrong-target records
+before manager launch. Production artifacts keep the pinned release key and
+fixture private keys are never saved as evidence or uploaded. Public-key
+replacement remains in the release-signing administration boundary, separate
+from release publication access. Deployed legacy devices require a trusted
+out-of-band first install. Key rotation uses an
+old-key-signed transition package which installs the new key before subsequent
+releases switch signers.

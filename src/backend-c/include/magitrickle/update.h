@@ -12,6 +12,8 @@
 #define MT_UPDATE_WEB "https://github.com/" MT_UPDATE_REPO "/releases"
 #define MT_UPDATE_JSON_LIMIT (4U * 1024U * 1024U)
 #define MT_UPDATE_PACKAGE_LIMIT (64U * 1024U * 1024U)
+#define MT_UPDATE_MANIFEST_LIMIT 2048U
+#define MT_UPDATE_SIGNATURE_LIMIT 1024U
 #ifndef MT_BUILD_TARGET
 #define MT_BUILD_TARGET ""
 #endif
@@ -34,6 +36,14 @@ typedef struct mt_update_asset {
     char url[1024];
     char sha256[65];
     size_t size;
+    char manifest[MT_UPDATE_MANIFEST_LIMIT + 1];
+    size_t manifest_length;
+    char manifest_url[1024];
+    char manifest_sha256[65];
+    size_t manifest_size;
+    char manifest_signature_url[1024];
+    char manifest_signature_sha256[65];
+    size_t manifest_signature_size;
 } mt_update_asset_t;
 
 bool mt_update_version_parse(const char *text, uint32_t revision, mt_update_version_t *out);

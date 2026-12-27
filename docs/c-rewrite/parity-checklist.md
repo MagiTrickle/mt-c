@@ -283,6 +283,9 @@ regressed from the source contract.
 
 - Keep browser/server GitHub selection and package checks. D-78 removes the
   updater-specific root JWT requirement; normal WebUI auth remains unchanged.
+- Require an exact signed per-asset manifest binding release/device identity and
+  complete package bytes to the packaged MagiTrickle public key; APK handoff also
+  uses a command-scoped project key directory without an untrusted bypass.
 - Volatile preparation status; external installer lock may have no job ID after
   restart. A free lock is not success; WebUI verifies the running version.
 - Package handoff survives the daemon's process-group termination; no inherited

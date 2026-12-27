@@ -5,6 +5,7 @@
 #include <sys/syscall.h>
 #include <assert.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <string.h>
 #include <unistd.h>
@@ -12,6 +13,12 @@
 /* The shell receives the unique result directory as $6. Scope pidof
  * to this handoff, even across simultaneous runs of the same suite. */
 #define MT_UPDATE_PROCESS_NAME "mt-up-${6##*-}"
+static char test_release_verify_tool[PATH_MAX];
+static char test_release_keys_dir[PATH_MAX];
+static char test_release_public_key[PATH_MAX];
+#define RELEASE_VERIFY_TOOL test_release_verify_tool
+#define RELEASE_KEYS_DIR test_release_keys_dir
+#define RELEASE_PUBLIC_KEY test_release_public_key
 
 #if defined(MT_TEST_ENTWARE_SHELL)
 /* Keep the production Entware path selection, but execute a real host shell.
@@ -31,9 +38,13 @@ static int fixture_access(const char *path, int mode) {
 }
 static uid_t fixture_geteuid(void) { return 0; }
 static int fixture_execve(const char *path, char *const args[], char *const env[]) {
-    if (strcmp(path, "/opt/bin/sh") != 0) { errno = ENOEXEC; return -1; }
-    if (!fixture_shell_available) { errno = ENOENT; return -1; }
-    return execve("/bin/sh", args, env);
+    if (strcmp(path, RELEASE_VERIFY_TOOL) == 0) { return execve(path, args, env); }
+    if (strcmp(path, "/opt/bin/sh") == 0) {
+        if (!fixture_shell_available) { errno = ENOENT; return -1; }
+        return execve("/bin/sh", args, env);
+    }
+    errno = ENOEXEC;
+    return -1;
 }
 #define access fixture_access
 #define geteuid fixture_geteuid
@@ -194,14 +205,16 @@ static void handoff(bool apk, int manager_status, int init_status, unsigned clos
     install_result_t pending = {0};
     assert(read_install_result(dir, &pending) == 1 && !strcmp(pending.stage, "interrupted"));
     char text[4096];
-    /* Exact argument counts also reject flags that bypass manager space checks. */
+    /* Exact argument counts also reject flags that bypass package trust. */
     snprintf(text, sizeof(text),
         "#!/bin/sh\nset -eu\n[ ! -e /proc/self/fd/3 ]\n[ ! -e /proc/self/fd/19 ]\n"
-        "[ \"$#\" -eq %d ]\n[ \"$1\" = '%s' ]\n%s[ -f \"$%d\" ]\n"
+        "[ \"$#\" -eq %d ]\n%s[ -f \"$%d\" ]\n"
         "%secho package-manager-progress\necho package-manager-diagnostics >&2\ntouch '%s'\n"
         "while [ ! -f '%s' ]; do sleep 0.01; done\nexit %d\n",
-        apk ? 3 : 2, apk ? "add" : "install", apk ? "[ \"$2\" = '--allow-untrusted' ]\n" : "",
-        apk ? 3 : 2, noisy ? "head -c 20000 /dev/zero | tr '\\000' x\n" : "", ready, gate, manager_status);
+        apk ? 4 : 2,
+        apk ? "[ \"$1\" = '--keys-dir' ]\n[ -d \"$2\" ]\n[ \"$3\" = 'add' ]\n" :
+              "[ \"$1\" = 'install' ]\n",
+        apk ? 4 : 2, noisy ? "head -c 20000 /dev/zero | tr '\\000' x\n" : "", ready, gate, manager_status);
     script(manager, text);
     snprintf(text, sizeof(text), "#!/bin/sh\nset -eu\n[ \"$#\" -eq 1 ]\n"
         "[ ! -e /proc/self/fd/3 ]\n[ ! -e /proc/self/fd/19 ]\ncase \"$1\" in\n"
@@ -226,7 +239,7 @@ static void handoff(bool apk, int manager_status, int init_status, unsigned clos
         for (int stream = 0; stream < 3; stream++) {
             if (closed_stdio & (1U << stream)) { close(stream); }
         }
-        assert(launch_install(lock, manager, package, init, temp, apk, "/dev/null", root));
+        assert(launch_install(lock, manager, package, init, temp, apk, "/dev/null", root, temp));
         close(lock);
         assert(write_all(notice[1], "x", 1));
         close(notice[1]);
@@ -312,7 +325,7 @@ static void repeated_failure_cleanup(bool apk, int manager_status) {
         script(manager, text);
         int lock = open_lock(dir);
         assert(lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == 0);
-        assert(launch_install(lock, manager, package, init, temp, apk, "/dev/null", root));
+        assert(launch_install(lock, manager, package, init, temp, apk, "/dev/null", root, temp));
         close(lock);
         lock = open_lock(dir);
         assert(lock >= 0);
@@ -351,6 +364,34 @@ int main(void) {
     saved_result_validation();
 #if defined(MT_TEST_ENTWARE_SHELL)
     char suffix[192];
+    char release_root[] = "/tmp/mt-release-verifier-XXXXXX";
+    assert(mkdtemp(release_root));
+    char manifest[PATH_MAX], signature[PATH_MAX], marker[PATH_MAX], verifier_text[4096];
+    snprintf(test_release_keys_dir, sizeof(test_release_keys_dir), "%s", release_root);
+    snprintf(test_release_verify_tool, sizeof(test_release_verify_tool), "%s/openssl", release_root);
+    snprintf(test_release_public_key, sizeof(test_release_public_key), "%s/magitrickle.pem", release_root);
+    snprintf(manifest, sizeof(manifest), "%s/package.manifest", release_root);
+    snprintf(signature, sizeof(signature), "%s/package.manifest.sig", release_root);
+    snprintf(marker, sizeof(marker), "%s/verifier-ran", release_root);
+    script(RELEASE_PUBLIC_KEY, "test release public key\n");
+    script(manifest, "authenticated manifest\n");
+    script(signature, "signature bytes\n");
+    mt_update_asset_t verified = {0};
+    snprintf(verified.manifest, sizeof(verified.manifest), "authenticated manifest\n");
+    verified.manifest_length = strlen(verified.manifest);
+    snprintf(verifier_text, sizeof(verifier_text),
+        "#!/bin/sh\nset -eu\nprintf rejected > '%s'\nexit 9\n", marker);
+    script(RELEASE_VERIFY_TOOL, verifier_text);
+    assert(!verify_release_manifest(manifest, signature, &verified));
+    assert(access(marker, F_OK) == 0 && unlink(marker) == 0);
+    snprintf(verifier_text, sizeof(verifier_text),
+        "#!/bin/sh\nset -eu\n[ \"$#\" -eq 7 ]\n[ \"$1\" = dgst ]\n[ \"$2\" = -sha256 ]\n"
+        "[ \"$3\" = -verify ]\n[ \"$4\" = '%s' ]\n[ \"$5\" = -signature ]\n"
+        "[ \"$6\" = '%s' ]\n[ \"$7\" = '%s' ]\nprintf accepted > '%s'\n",
+        RELEASE_PUBLIC_KEY, signature, manifest, marker);
+    script(RELEASE_VERIFY_TOOL, verifier_text);
+    assert(verify_release_manifest(manifest, signature, &verified));
+    assert(access(marker, F_OK) == 0);
     assert(strcmp(INSTALL_SHELL, "/opt/bin/sh") == 0);
     assert(capability(suffix, sizeof(suffix)) == NULL);
     assert(fixture_shell_checked);
@@ -362,7 +403,8 @@ int main(void) {
     int unavailable_lock = open("/dev/null", O_RDONLY | O_CLOEXEC);
     assert(unavailable_lock >= 0);
     assert(!launch_install(unavailable_lock, "/nonexistent-manager", "/missing-package",
-                           "/missing-init", "/missing-temp", false, "/dev/null", "/missing-result"));
+                           "/missing-init", "/missing-temp", false, "/dev/null", "/missing-result",
+                           "/missing-keys"));
     close(unavailable_lock);
     fixture_shell_available = true;
 #elif !defined(MT_PLATFORM_ENTWARE)
@@ -390,13 +432,22 @@ int main(void) {
     int lock = open("/dev/null", O_RDONLY | O_CLOEXEC);
     assert(lock >= 0);
     assert(!launch_install(lock, "/nonexistent-manager", "/missing-package", "/missing-init",
-                           "/missing-temp", false, "/nonexistent-console", "/missing-result"));
+                           "/missing-temp", false, "/nonexistent-console", "/missing-result",
+                           "/missing-keys"));
     close(lock);
     atomic_store(&stopping, true);
     assert(cancel_transfer(NULL, 0, 0, 0, 0) == 1);
     mt_update_shutdown();
     while (waitpid(-1, NULL, 0) > 0 || errno == EINTR) {}
     assert(errno == ECHILD);
+#if defined(MT_TEST_ENTWARE_SHELL)
+    assert(unlink(marker) == 0);
+    assert(unlink(manifest) == 0);
+    assert(unlink(signature) == 0);
+    assert(unlink(RELEASE_PUBLIC_KEY) == 0);
+    assert(unlink(RELEASE_VERIFY_TOOL) == 0);
+    assert(rmdir(release_root) == 0);
+#endif
     puts("system package handoff, parent death, descriptor isolation, failure and cleanup: passed");
     return 0;
 }

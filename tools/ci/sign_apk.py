@@ -9,12 +9,10 @@ import subprocess
 import tempfile
 
 
-# https://bin.magitrickle.dev/packages/openwrt/snapshots-apk/magitrickle.pub.pem
-RELEASE_PUBLIC_KEY = b"""-----BEGIN PUBLIC KEY-----
-MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEv9mleNnFrh4DSKs4G6ZTlqACRNO9
-/tt9OYLWXtOIuJec/thiqBJ6B6iKp50sSEi8+6DJ7H7T9c1PwmrVbIL9Lg==
------END PUBLIC KEY-----
-"""
+# This exact file is installed on routers as the updater's pinned trust root.
+RELEASE_PUBLIC_KEY_PATH = (Path(__file__).resolve().parents[2] /
+                           "files/common/usr/share/magitrickle/keys/magitrickle.pem")
+RELEASE_PUBLIC_KEY = RELEASE_PUBLIC_KEY_PATH.read_bytes()
 
 
 def sign_apk(tool, source, destination, private_key, public_key):

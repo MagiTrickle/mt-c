@@ -56,7 +56,7 @@ define Package/mt-c
   TITLE:=DNS-based routing application
   URL:=https://github.com/MagiTrickle/mt-c
   CONFLICTS:=magitrickle
-  DEPENDS:=+iptables +libyaml +libpcre2 +libmnl +libcurl +cJSON $(if $(MAGITRICKLE_IS_KN),+socat)
+  DEPENDS:=+iptables +libyaml +libpcre2 +libmnl +libcurl +openssl-util +cJSON $(if $(MAGITRICKLE_IS_KN),+socat)
 endef
 
 define Package/mt-c/description
@@ -99,6 +99,11 @@ define Package/mt-c/install
 	$(INSTALL_BIN) \
 		$(PKG_BUILD_DIR)/src/backend-c/build/entware-$(MAGITRICKLE_TARGET)/magitrickled-c \
 		$(1)/opt/bin/magitrickled
+
+	$(INSTALL_DIR) $(1)/opt/usr/share/magitrickle/keys
+	$(INSTALL_DATA) \
+		$(PKG_BUILD_DIR)/files/common/usr/share/magitrickle/keys/magitrickle.pem \
+		$(1)/opt/usr/share/magitrickle/keys/magitrickle.pem
 
 	$(INSTALL_DIR) $(1)/opt/usr/share/magitrickle/skins/default
 	$(CP) $(PKG_BUILD_DIR)/src/frontend/dist/. \

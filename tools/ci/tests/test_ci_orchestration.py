@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Guard parallel builds, complete test coverage and per-package publication."""
+import hashlib
 import importlib.util
 import json
 import os
@@ -95,6 +96,7 @@ class TestCIOrchestration(unittest.TestCase):
         self.assertEqual(build.count("if: " + both), 2)
         self.assertEqual(build.count("if: env.RUN_OPENWRT == 'true'"), 5)
         self.assertIn("--baseline-package", build)
+        self.assertIn("--bootstrap-package", build)
         self.assertIn("tools/ci/router-emulator-smoke.py", build)
         self.assertIn("Prepare published baseline and current WebUI update candidate", build)
         self.assertIn("--baseline-release", build)
@@ -229,6 +231,7 @@ class TestCIOrchestration(unittest.TestCase):
         self.assertIn("hook-failure-package.json", em_upload)
         self.assertIn("/work/logs/", em_upload)
         self.assertNotIn("/update-fixture/", em_upload)
+        self.assertNotIn("update-signing.key", em_upload)
 
         package_upload = build.split(
             "      - name: Upload package artifact 1\n", 1
@@ -241,19 +244,40 @@ class TestCIOrchestration(unittest.TestCase):
         self.assertIn("test_ghcr_login.py", workflow("check-packaging.yml"))
         self.assertIn("Authenticate Entware builder registry", workflow("build.yml"))
 
-    def test_only_release_apks_receive_the_signing_key_before_upload(self):
+    def test_all_release_packages_are_signed_before_upload(self):
         ci, build = workflow("ci.yml"), workflow("build.yml")
         release = "(github.event_name == 'release' || github.event_name == 'workflow_dispatch')"
         self.assertIn(f"{release} && secrets.BUILD_KEY_APK_SEC || ''", ci)
         self.assertEqual(build.count("secrets.BUILD_KEY_APK_SEC"), 1)
-        signing = build.split("      - name: Sign and verify release APK\n")[1].split("\n      - name:", 1)[0]
-        self.assertIn(f"if: matrix.package_ext == 'apk' && {release}", signing)
+        signing = build.split("      - name: Sign and verify release package\n")[1].split("\n      - name:", 1)[0]
+        self.assertIn(f"if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'", signing)
         self.assertIn("BUILD_KEY_APK_SEC: ${{ secrets.BUILD_KEY_APK_SEC }}", signing)
         self.assertIn("PACKAGE: ${{ steps.package_outputs.outputs.package_1_path }}", signing)
+        self.assertIn('python3 tools/ci/sign_release.py "$PACKAGE" --channel "$channel"', signing)
+        self.assertIn('--release-tag "$RELEASE_TAG"', signing)
+        self.assertIn("gh api --header 'Accept: application/vnd.github+json'", signing)
+        self.assertIn("if [ '${{ matrix.package_ext }}' = apk ]", signing)
         self.assertNotIn("continue-on-error", signing)
         self.assertLess(build.index("tools/ci/check-openwrt-apk.py"), build.index(signing))
         for upload in ("Upload package artifact 1", "Upload package to release"):
             self.assertLess(build.index(signing), build.index(upload))
+        release_upload = build.split("      - name: Upload package to release\n")[1]
+        self.assertIn('gh release upload "$RELEASE_TAG" "$PACKAGE" "$MANIFEST" "$SIGNATURE"', release_upload)
+
+    def test_update_verification_key_and_tool_are_packaged(self):
+        public_key = ROOT / "files/common/usr/share/magitrickle/keys/magitrickle.pem"
+        self.assertIn("BEGIN PUBLIC KEY", public_key.read_text())
+        root_make = (ROOT / "Makefile").read_text()
+        self.assertIn("openssl-util", root_make)
+        for relative, destination in (
+            ("tools/ci/openwrt-package/Makefile", "/usr/share/magitrickle/keys/magitrickle.pem"),
+            ("tools/ci/entware-package/Makefile", "/opt/usr/share/magitrickle/keys/magitrickle.pem"),
+        ):
+            recipe = (ROOT / relative).read_text()
+            self.assertIn("+openssl-util", recipe)
+            self.assertIn(destination, recipe)
+        self.assertNotIn("/etc/apk/keys/magitrickle.pem",
+                         (ROOT / "tools/ci/openwrt-package/Makefile").read_text())
 
     def test_release_apk_signing_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -284,6 +308,67 @@ esac
                         self.assertIn("BUILD_KEY_APK_SEC is required", result.stderr)
                     self.assertEqual(package.read_bytes(), b"original SDK package")
                     self.assertEqual(set(Path(directory).iterdir()), {tool, package})
+
+    def test_manifest_signing_is_atomic_on_verification_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "mt-c_1.2.3-1_entware_aarch64-3.10.ipk"
+            package.write_bytes(b"original package")
+            tool = root / "openssl"
+            tool.write_text("""#!/bin/sh
+set -eu
+case " $* " in
+  *" -sign "*)
+    while [ "$1" != -out ]; do shift; done
+    printf signature > "$2"
+    ;;
+  *" -verify "*) exit 1 ;;
+  *) exit 2 ;;
+esac
+""")
+            tool.chmod(0o700)
+            result = subprocess.run(
+                [sys.executable, ROOT / "tools/ci/sign_release.py", package,
+                 "--channel", "stable", "--release-tag", "1.2.3"],
+                env={**os.environ, "PATH": str(root), "BUILD_KEY_APK_SEC": "test-only-private-key"},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(package.read_bytes(), b"original package")
+            self.assertFalse((root / (package.name + ".manifest")).exists())
+            self.assertFalse((root / (package.name + ".manifest.sig")).exists())
+
+    def test_release_manifest_binds_final_asset_identity_and_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "mt-c_1.2.3-r2_openwrt-25.12.6_aarch64_cortex-a53.apk"
+            package.write_bytes(b"final signed APK bytes")
+            tool = root / "openssl"
+            tool.write_text("""#!/bin/sh
+set -eu
+case " $* " in
+  *" -sign "*) while [ "$1" != -out ]; do shift; done; printf signature > "$2" ;;
+  *" -verify "*) exit 0 ;;
+  *) exit 2 ;;
+esac
+""")
+            tool.chmod(0o700)
+            result = subprocess.run(
+                [sys.executable, ROOT / "tools/ci/sign_release.py", package,
+                 "--channel", "preview", "--release-tag", "1.2.3-rev2",
+                 "--apk-tool", "/bin/true"],
+                env={**os.environ, "PATH": str(root), "BUILD_KEY_APK_SEC": "test-only-private-key"},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            manifest = (root / (package.name + ".manifest")).read_text()
+            for line in ("project=MagiTrickle/mt-c", "channel=preview", "version=1.2.3",
+                         "revision=2", "platform=openwrt", "firmware=openwrt-25.12.6",
+                         "target=aarch64_cortex-a53", "architecture=aarch64_cortex-a53",
+                         "format=apk", f"asset={package.name}"):
+                self.assertIn(line + "\n", manifest)
+            self.assertIn(f"size={package.stat().st_size}\n", manifest)
+            self.assertIn(f"sha256={hashlib.sha256(package.read_bytes()).hexdigest()}\n", manifest)
 
     def test_release_upload_follows_each_packages_own_checks(self):
         ci = workflow("ci.yml")

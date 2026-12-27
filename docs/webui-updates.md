@@ -17,7 +17,15 @@ are not updates.
 On Update, **the existing daemon** prepares the package on a background thread.
 It independently re-fetches that same release list and verifies release ID/tag,
 newer version/revision, exact build/firmware target, official download URL, size
-and SHA-256 over HTTPS. A failed installation can explicitly retry the same
+and SHA-256 over HTTPS. It also requires exactly one `<package>.manifest` and
+one `<package>.manifest.sig`. The deterministic manifest binds the project,
+stable/preview channel, canonical version and revision, platform, firmware,
+compiled target, package architecture and format, exact asset name, complete
+size and SHA-256. The daemon checks both companions' GitHub metadata, verifies
+the manifest signature with `openssl dgst -sha256 -verify` and its pinned
+MagiTrickle release key, then requires a byte-for-byte match with locally
+reconstructed device/release expectations before downloading the package.
+There is no unsigned fallback. A failed installation can explicitly retry the same
 version only when its tag and release ID match the saved failed attempt;
 downgrades remain forbidden. It saves the current configuration before preparation.
 In startup recovery there is no running application graph to save, so the
@@ -26,7 +34,14 @@ No download or package-manager wait runs in the DNS/HTTP event loop.
 
 Once verified, a detached **shell command** uses **`/opt/bin/sh` on Entware**
 and **`/bin/sh` on OpenWrt** to invoke the configured `opkg install` or
-`apk add --allow-untrusted`, restarts the existing init service
+`apk --keys-dir <MagiTrickle release keys> add`. The APK manager therefore
+checks its embedded signature against the same pinned release key. This key
+directory is private to MagiTrickle's update command; the project key is not
+installed into apk's system-wide `/etc/apk/keys` trust store. `--keys-dir`
+replaces apk's normal key set for this transaction, so the updater trusts only
+the local MagiTrickle package; its declared dependencies must already be
+installed by the package/feed installation path. Signed manifests authenticate
+both package formats before handoff. The shell restarts the existing init service
 on success, and removes its private temporary package. On failure, if the
 `magitrickled` process has disappeared, it makes one best-effort `start` through
 the same init script while preserving the original installation failure. It
@@ -42,6 +57,9 @@ the paths needed for installation and cleanup. A missing/non-executable
 `/opt/bin/sh` makes installation unavailable; failure to exec it aborts the
 handoff rather than trying the firmware shell. This is the 2026-10-20 amendment
 to D-75, not a change to OpenWrt's shell or the installation/status protocol.
+The fixed platform `openssl` utility and root-owned packaged release key are
+also capability requirements; their absence fails closed before an update is
+accepted. `openssl-util` is a declared package dependency on every target.
 
 The shell starts a package manager only after a startup handshake completes.
 Its stdin/stdout/stderr and inherited descriptors do not depend on the daemon.
@@ -83,6 +101,29 @@ For affected older Entware builds, see [Entware update recovery](entware-update-
 They need a one-time installation of a **fixed build** through the package
 manager; reinstalling the unpatched 0.8.5 release does not repair its updater.
 Do not replace the firmware's `/bin/sh` as a workaround.
+
+### Legacy bootstrap and key rotation
+
+An already deployed daemon which predates manifest verification cannot safely
+bootstrap this boundary through mutable GitHub release metadata: it cannot
+authenticate the new manifest or trust root. Administrators must install the
+first signature-aware package through a trusted out-of-band path, such as a
+vendor-signed package feed or a package copied over an authenticated management
+channel after its digest and signer are checked against independently obtained
+release information. Merely clicking Update in the legacy WebUI is not that
+bootstrap. The emulator retains a clearly labelled compatibility transition to
+prove old-package migration mechanics, then provisions only its disposable test
+guest's ephemeral key out of band before requiring a real signed-to-signed update.
+
+Protect `magitrickle.pem` as root-owned package content and restrict its
+replacement to the release-signing administration boundary, kept separate from
+release publication access.
+Rotate it in two releases: publish a transition package whose manifest and APK
+are signed by the old key and whose payload installs the new public key, require
+devices to reach that version, then sign subsequent manifests/APKs only with the
+new key. Keep the old private key available only for a bounded rollback window;
+never publish an unsigned key replacement or add the project key to global APK
+trust. Devices which miss the transition need the trusted out-of-band bootstrap.
 
 `<state-dir>/update/lock` keeps its existing `flock` serialization path, including
 an upgrade launched by an older updater. Obsolete `request.json`, `status.json`,
@@ -140,6 +181,8 @@ HTTP auth middleware may return 401. Errors retain `{"error":"..."}`.
 Numeric two-to-four-component tags and package revisions are compared numerically;
 installed `~git...` and APK `_pre...` versions sort before their matching release.
 Unknown formats, unavailable exact targets, missing digests and downgrades fail closed.
+Missing, ambiguous, malformed, relabelled, wrong-target or invalid signed manifests
+and manifest signatures fail closed too.
 
 ## Tests and device checks
 
@@ -155,7 +198,10 @@ Entware/OpenWrt variants verify platform-specific shell
 selection. The Entware variant rejects the firmware `/bin/sh` path and tests
 both an unavailable shell during capability checks and its disappearance before
 exec, without falling back. The synthetic handoff suite still checks argument
-passing, locking, daemon death, restart and cleanup for both platforms.
+passing, locking, daemon death, restart and cleanup for both platforms. It also
+requires APK handoff to use the pinned keys directory and contains no
+`--allow-untrusted` path. Release metadata tests require one exact manifest and
+signature asset and reject missing, duplicated or foreign-URL companions.
 Packaging tests assert absence of the old updater from IPK/APK payloads.
 Bun mock routes cover both older volatile status and saved terminal results.
 Frontend unit/Playwright tests cover failed opkg/apk installs, replaced binaries
@@ -167,11 +213,17 @@ startup recovery, authentication, unchanged configuration and restoration.
 The two OpenWrt router-emulator CI targets use a real previous GitHub release
 with an exact firmware/architecture/format match. They install it with the guest
 package manager, then use its actual WebUI to update to current source built by
-the same SDK with a test-only numeric version `999.999.999`. All builds use the
+the same SDK with a test-only numeric bootstrap version `999.999.999`. The old
+daemon is not expected to fetch companions it does not understand. The upgraded
+daemon then receives an ephemeral test key through the disposable guest harness
+and performs a real signed update to a separately compiled/package-identified
+`999.999.1000` build. Tampered, missing, duplicate and wrong-key signatures,
+relabelled older identities, wrong targets and missing manifest metadata must
+fail before package download, attempt persistence or manager launch. All builds use the
 fixed YAML format version `MT_CONFIG_VERSION` (`0.8.8`), independent of release
 identity; the YAML loader is unchanged (D-99). Normal CI artifacts keep their
 original application version. A disposable HTTPS fixture advertises this candidate;
-production HTTPS, target, size and digest checks remain active. The next fixture
+production HTTPS, target, size and digest checks remain active. A later fixture
 release has a deliberately invalid archive with a valid digest to exercise the
 real opkg/apk error path, then repeats the failed update with a new job ID. After
 each completed attempt, a guest filesystem check requires the downloaded package

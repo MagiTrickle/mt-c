@@ -27,7 +27,7 @@ import urllib.error
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from router_emulator_updates import GitHubFixture, TEST_VERSION, UpdateTestError
+from router_emulator_updates import GitHubFixture, SIGNED_VERSION, UpdateTestError
 from sign_apk import sign_apk
 
 
@@ -275,11 +275,8 @@ def download_package(serial, package, guest_path, http_port, name):
     serial.run(f"printf '%s  %s\\n' '{package_sha256}' '{guest_path}' | sha256sum -c -")
 
 
-def sign_test_apks(tool, directory, package, baseline, hook_failure):
+def sign_test_apks(tool, directory, package, baseline, bootstrap, hook_failure, key, public):
     """Sign copies after checking the published baseline's original SHA-256."""
-    key = subprocess.check_output(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout"])
-    public = subprocess.check_output(["openssl", "pkey", "-pubout"], input=key)
-
     def signed(source, name):
         if source is None:
             return None
@@ -288,7 +285,7 @@ def sign_test_apks(tool, directory, package, baseline, hook_failure):
         return destination
 
     return (signed(package, "candidate.apk"), signed(baseline, "baseline.apk"),
-            signed(hook_failure, "hook-failure.apk"), public)
+            signed(bootstrap, "bootstrap.apk"), signed(hook_failure, "hook-failure.apk"), public)
 
 
 def install_package(serial, manager, guest_package):
@@ -296,8 +293,8 @@ def install_package(serial, manager, guest_package):
         run_package_command(serial, f"opkg install {guest_package}", timeout=240)
         serial.run("opkg list-installed mt-c | grep -q '^mt-c - '")
     else:
-        serial.run(f"apk verify {guest_package}", show_output=True)
-        run_package_command(serial, f"apk add {guest_package}", timeout=240)
+        serial.run(f"apk --keys-dir /tmp/mtci-apk-keys verify {guest_package}", show_output=True)
+        run_package_command(serial, f"apk --keys-dir /tmp/mtci-apk-keys add {guest_package}", timeout=240)
         serial.run("apk info -e mt-c")
 
 
@@ -354,6 +351,52 @@ def router_api(path, data=None):
     )
     with urllib.request.urlopen(request, timeout=30) as response:
         return json.load(response)
+
+
+def wait_for_update(stage, timeout=240):
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            last = router_api("system/update/status")
+            if last.get("stage") in ("succeeded", "failed", "interrupted"):
+                if last["stage"] != stage:
+                    raise SmokeFailure(f"update ended in {last!r}, expected {stage}")
+                return last
+        except (OSError, urllib.error.URLError):
+            pass
+        time.sleep(1)
+    raise SmokeFailure(f"update did not reach {stage} before timeout; last status: {last!r}")
+
+
+def request_fixture_update(fixture, scenario, expected_stage):
+    fixture.scenario = scenario
+    release = fixture.metadata(scenario)[0]
+    accepted = router_api("system/update/install", {
+        "tag": release["tag_name"], "release_id": release["id"], "preview": False,
+    })
+    if not re.fullmatch(r"[0-9a-f]{32}", accepted.get("job_id", "")) or accepted.get("stage") != "queued":
+        raise SmokeFailure(f"update request was not queued: {accepted!r}")
+    return wait_for_update(expected_stage)
+
+
+def reject_before_manager(serial, fixture, scenario, expected_version):
+    """Require authentication/identity failures before attempt persistence or restart."""
+    serial.run("sha256sum /etc/magitrickle/state/update/attempt > /tmp/mtci-attempt-before && "
+               "set -- $(pidof magitrickled); test \"$#\" -eq 1; "
+               "printf 'MTCI_REJECT_PID=%s\\n' \"$1\"")
+    match = re.search(rb"(?:^|\n)MTCI_REJECT_PID=([0-9]+)\r?\n", serial.recent)
+    if not match:
+        raise SmokeFailure("could not record daemon identity before rejected update")
+    pid = match[1].decode()
+    result = request_fixture_update(fixture, scenario, "failed")
+    if not result.get("error"):
+        raise SmokeFailure(f"{scenario} rejection omitted its error")
+    serial.run(f"test \"$(pidof magitrickled)\" = '{pid}' && "
+               "sha256sum -c /tmp/mtci-attempt-before")
+    info = router_api("system/update")
+    if info.get("installed_version") != expected_version or info.get("installed_revision") != 1:
+        raise SmokeFailure(f"{scenario} reached the package manager or changed installed identity")
 
 
 def preserve_upgrade_config(log_dir, expected=None):
@@ -423,7 +466,8 @@ def check_update_package_cleanup(serial, phase, log_dir):
 
 
 def run_webui_upgrade(serial, package, baseline_release, log_dir, browser_script,
-                      hook_failure_package=None):
+                      hook_failure_package=None, signing_key=None,
+                      bootstrap_package=None):
     if hook_failure_package is None:
         raise SmokeFailure("real WebUI update test requires a package with a failing pre-install hook")
     release = json.loads(baseline_release.read_text())
@@ -444,10 +488,31 @@ def run_webui_upgrade(serial, package, baseline_release, log_dir, browser_script
         preserve_upgrade_config(log_dir, preserved)
         before_hook.update(record_daemon_evidence(serial, "current-before-hook-failure", log_dir))
 
+    signed_transition = {"complete": False}
+
+    def before_scenario_change(previous, _next):
+        check_update_package_cleanup(serial, previous, log_dir)
+        if previous != "success" or signed_transition["complete"]:
+            return
+        # The published baseline predates manifest verification, so its first
+        # compatibility update intentionally fetches no companions. Once that
+        # package is running, provision only the disposable guest's pinned key
+        # and require a real signed-to-signed package-manager update.
+        check_upgraded_service(serial)
+        preserve_upgrade_config(log_dir, preserved)
+        record_daemon_evidence(serial, "signature-aware-bootstrap", log_dir)
+        fixture.provision_release_key(serial)
+        record_upgrade_baseline(serial)
+        request_fixture_update(fixture, "signed-success", "succeeded")
+        check_upgraded_service(serial)
+        preserve_upgrade_config(log_dir, preserved)
+        record_daemon_evidence(serial, "signed-success", log_dir)
+        signed_transition["complete"] = True
+
     fixture = GitHubFixture(package, release["suffix"], log_dir.parent / "update-fixture",
                             hook_failure_package, before_hook_failure=record_before_hook,
-                            before_scenario_change=lambda previous, _next: check_update_package_cleanup(
-                                serial, previous, log_dir))
+                            before_scenario_change=before_scenario_change, signing_key=signing_key,
+                            bootstrap_package=bootstrap_package)
     # Test CA and host mapping exist only in the disposable guest. The browser
     # overrides only GitHub discovery; every router API and package operation is real.
     with fixture.serve():
@@ -464,8 +529,13 @@ def run_webui_upgrade(serial, package, baseline_release, log_dir, browser_script
             with (log_dir / "webui-update-driver.log").open("w") as log:
                 subprocess.run(command, cwd=browser_script.parents[2], stdout=log,
                                stderr=subprocess.STDOUT, timeout=900, check=True)
-            fixture.require_backend_downloads()
             check_update_package_cleanup(serial, "hook-failure", log_dir)
+            for scenario in ("tampered-signature", "missing-signature", "duplicate-signature",
+                             "wrong-key-signature", "relabelled-package", "wrong-target",
+                             "missing-manifest-metadata"):
+                reject_before_manager(serial, fixture, scenario, SIGNED_VERSION)
+                check_update_package_cleanup(serial, scenario, log_dir)
+            fixture.require_backend_downloads()
         finally:
             fixture.restore_guest(serial)
             (log_dir / "update-fixture-requests.json").write_text(json.dumps(fixture.events, indent=2) + "\n")
@@ -481,13 +551,16 @@ def run_webui_upgrade(serial, package, baseline_release, log_dir, browser_script
         raise SmokeFailure("failed package hook did not restore the same executable in a new daemon process")
     serial.run(f"test ! -e /proc/{before_hook['pid']}/exe")
     info = router_api("system/update")
-    if info.get("installed_version") != TEST_VERSION or info.get("installed_revision") != 1:
-        raise SmokeFailure("failed update replaced the working candidate version")
-    print("PASS: published release -> current SDK build via real WebUI; invalid archive and stopped-daemon hook failures are visible", flush=True)
+    if info.get("installed_version") != SIGNED_VERSION or info.get("installed_revision") != 1:
+        raise SmokeFailure("failed update replaced the working signed candidate version")
+    if not signed_transition["complete"]:
+        raise SmokeFailure("browser did not transition from legacy bootstrap to a signed update")
+    print("PASS: legacy bootstrap -> signed SDK update; manifest rejections, invalid archive and stopped-daemon recovery are visible", flush=True)
 
 
 def run_test(emulator, package, preset, log_dir, openwrt_version, baseline_package=None,
-             baseline_release=None, browser_script=None, hook_failure_package=None, apk_key=None):
+             baseline_release=None, browser_script=None, hook_failure_package=None, apk_key=None,
+             update_signing_key=None, bootstrap_package=None):
     manager = "opkg" if package.suffix == ".ipk" else "apk"
     guest_package = f"/tmp/mt-c-ci{package.suffix}"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -529,7 +602,10 @@ def run_test(emulator, package, preset, log_dir, openwrt_version, baseline_packa
             run_package_command(serial, f"{manager} update", timeout=180)
             if apk_key:
                 lines = shlex.join(apk_key.decode("ascii").splitlines())
-                serial.run(f"printf '%s\\n' {lines} > /etc/apk/keys/mt-c-ci.pem")
+                serial.run("install -d -m 0700 /tmp/mtci-apk-keys && "
+                           f"printf '%s\\n' {lines} > /tmp/mtci-apk-keys/magitrickle.pem && "
+                           "chmod 0600 /tmp/mtci-apk-keys/magitrickle.pem && "
+                           "test ! -e /etc/apk/keys/magitrickle.pem")
             if baseline_package is not None:
                 if baseline_release is not None:
                     serial.run("! command -v iptables-save && ! command -v iptables-restore")
@@ -552,7 +628,7 @@ def run_test(emulator, package, preset, log_dir, openwrt_version, baseline_packa
                 run_package_command(serial, f"{install} ip-full kmod-veth ipset uhttpd curl ca-bundle", timeout=240)
             if baseline_release is not None:
                 run_webui_upgrade(serial, package, baseline_release, log_dir, browser_script,
-                                  hook_failure_package)
+                                  hook_failure_package, update_signing_key, bootstrap_package)
             else:
                 install_package(serial, manager, guest_package)
             serial.run("test -x /usr/bin/magitrickled && test -x /etc/init.d/magitrickle")
@@ -632,8 +708,12 @@ def main():
                         help="previous package to install before upgrading to --package")
     parser.add_argument("--baseline-release", type=Path,
                         help="verified GitHub baseline metadata; use the real WebUI update path")
+    parser.add_argument("--bootstrap-package", type=Path,
+                        help="first signature-aware package installed by the legacy baseline")
     parser.add_argument("--hook-failure-package", type=Path,
                         help="valid newer package whose pre-install hook stops the daemon and fails")
+    parser.add_argument("--update-signing-key", type=Path,
+                        help="ephemeral private key matching the unpublished package trust root")
     parser.add_argument("--browser-script", type=Path,
                         default=Path(__file__).resolve().parents[2] / "src/frontend/tests/emulator/router-update.ts")
     parser.add_argument("--preset", default="cudy-wr3000p-v1")
@@ -650,27 +730,36 @@ def main():
     if baseline is not None and (not baseline.is_file() or baseline.suffix != expected_suffix or baseline == package):
         parser.error("--baseline-package must be a separate existing package of the same format")
     release = args.baseline_release.resolve() if args.baseline_release else None
+    bootstrap = args.bootstrap_package.resolve() if args.bootstrap_package else None
     hook_failure = args.hook_failure_package.resolve() if args.hook_failure_package else None
     browser_script = args.browser_script.resolve()
-    if release is not None and (baseline is None or not release.is_file() or not browser_script.is_file()):
-        parser.error("WebUI upgrade requires --baseline-package, --baseline-release and an existing browser script")
+    if release is not None and (baseline is None or bootstrap is None or not bootstrap.is_file() or
+                                bootstrap.suffix != expected_suffix or bootstrap in (package, baseline) or
+                                not release.is_file() or not browser_script.is_file()):
+        parser.error("WebUI upgrade requires distinct baseline/bootstrap packages, release metadata and browser script")
     if release is not None:
         if (hook_failure is None or not hook_failure.is_file() or hook_failure.suffix != expected_suffix or
-                hook_failure in (package, baseline)):
+                hook_failure in (package, baseline, bootstrap)):
             parser.error("WebUI upgrade requires a separate valid --hook-failure-package of the same format")
         metadata = json.loads(release.read_text())
         if hashlib.sha256(baseline.read_bytes()).hexdigest() != metadata.get("sha256"):
             parser.error("baseline package SHA-256 differs from verified GitHub metadata")
+    signing_key = args.update_signing_key.resolve() if args.update_signing_key else None
+    if release is not None and (signing_key is None or not signing_key.is_file()):
+        parser.error("WebUI upgrade requires --update-signing-key")
     if not (emulator / "emulator.sh").is_file():
         parser.error("--emulator-dir does not contain emulator.sh")
     try:
         with tempfile.TemporaryDirectory() as work:
             apk_key = None
             if package.suffix == ".apk":
-                package, baseline, hook_failure, apk_key = sign_test_apks(
-                    args.apk_tool, Path(work), package, baseline, hook_failure)
+                key = signing_key.read_bytes() if signing_key else subprocess.check_output(
+                    ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout"])
+                public = subprocess.check_output(["openssl", "pkey", "-pubout"], input=key)
+                package, baseline, bootstrap, hook_failure, apk_key = sign_test_apks(
+                    args.apk_tool, Path(work), package, baseline, bootstrap, hook_failure, key, public)
             run_test(emulator, package, args.preset, emulator / "work" / "logs", args.openwrt_version,
-                     baseline, release, browser_script, hook_failure, apk_key)
+                     baseline, release, browser_script, hook_failure, apk_key, signing_key, bootstrap)
     except (SmokeFailure, UpdateTestError, OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"FAIL: {error}", file=sys.stderr, flush=True)
         return 1
