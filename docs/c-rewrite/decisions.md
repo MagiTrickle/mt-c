@@ -5666,8 +5666,8 @@ restart and offline installs leave the host untouched.
 The Keenetic init script enables the guard when both iptables and ip6tables
 can read `raw_out` POSTROUTING. It tries loading missing raw modules first.
 If either hook is unavailable, startup logs a warning and continues without
-the guard. Set `MT_KN_EGRESS_GUARD=1` to require both hooks before starting
-or stopping a running daemon for restart, or `0` to opt out.
+the guard. The init script always passes the probe result to the daemon,
+overriding any inherited value.
 
 Check the winning group's mark and output interface after routing, preserve
 the connection mark on replies and reconcile missing owned lookup rules on

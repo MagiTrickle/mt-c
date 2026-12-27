@@ -54,7 +54,7 @@ rm -f "$ENTWARE_INIT_TEST_ROOT/running"
 ''',
             "magitrickled": '''#!/bin/sh
 printf 'start\\n' >> "$ENTWARE_INIT_TEST_ROOT/actions"
-echo "${MT_KN_EGRESS_GUARD:-0}" > "$ENTWARE_INIT_TEST_ROOT/guard"
+echo "$MT_KN_EGRESS_GUARD" > "$ENTWARE_INIT_TEST_ROOT/guard"
 printf '%s\\n' "$@" > "$ENTWARE_INIT_TEST_ROOT/daemon-args"
 [ "${ENTWARE_INIT_DAEMON_FAIL:-0}" = 1 ] && exit 1
 touch "$ENTWARE_INIT_TEST_ROOT/running"
@@ -187,27 +187,19 @@ exec /bin/sleep 0.02
         self.assertEqual(0, result.returncode, result.stdout)
         self.assertEqual("0", (self.directory / "guard").read_text().strip())
 
-    def test_required_guard_fails_before_stopping_running_daemon(self):
+    def test_inherited_value_cannot_disable_supported_guard(self):
+        self.env["MT_KN_EGRESS_GUARD"] = "0"
+        result, _ = self.service_action("start", running=False)
+        self.assertEqual(0, result.returncode, result.stdout)
+        self.assertEqual("1", (self.directory / "guard").read_text().strip())
+
+    def test_inherited_value_cannot_force_unsupported_guard(self):
         (self.directory / "ip6tables").unlink()
         self.env["MT_KN_EGRESS_GUARD"] = "1"
         result, actions = self.restart(running=True)
-        self.assertNotEqual(0, result.returncode, result.stdout)
-        self.assertIn("raw_out", result.stdout)
-        self.assertEqual([], actions)
-        self.assertTrue((self.directory / "running").exists())
-
-    def test_guard_opt_out(self):
-        self.env["MT_KN_EGRESS_GUARD"] = "0"
-        result, _ = self.restart(running=True)
         self.assertEqual(0, result.returncode, result.stdout)
+        self.assertEqual(["stop", "start", "probe"], actions)
         self.assertEqual("0", (self.directory / "guard").read_text().strip())
-
-    def test_invalid_guard_mode_leaves_running_daemon_alone(self):
-        self.env["MT_KN_EGRESS_GUARD"] = "invalid"
-        result, actions = self.restart(running=True)
-        self.assertNotEqual(0, result.returncode, result.stdout)
-        self.assertIn("MT_KN_EGRESS_GUARD", result.stdout)
-        self.assertEqual([], actions)
 
     def test_failed_stop_cannot_report_restart_success_or_attempt_start(self):
         result, actions = self.restart(running=True, stop_fails=True)

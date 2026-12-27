@@ -64,6 +64,23 @@ wait_for_routing() {
   return 1
 }
 
+has_raw_out() {
+  "${1}tables" -t raw_out -S POSTROUTING >/dev/null 2>&1
+}
+
+configure_egress_guard() {
+  for family in ip ip6; do
+    has_raw_out "$family" && continue
+    insmod "/lib/modules/$(uname -r)/${family}table_raw.ko" 2>/dev/null || :
+    if ! has_raw_out "$family"; then
+      logger "$DESC egress guard disabled: ${family}tables raw_out POSTROUTING unavailable"
+      export MT_KN_EGRESS_GUARD=0
+      return
+    fi
+  done
+  export MT_KN_EGRESS_GUARD=1
+}
+
 start() {
   [ "$CRITICAL" != "yes" -a "$CALLER" = "cron" ] && return 7
   [ "$ENABLED" != "yes" ] && return 8
@@ -72,6 +89,7 @@ start() {
   started_pid=
   if ! pidof "$PROC" >/dev/null 2>&1; then
     $PRECMD > /dev/null 2>&1
+    configure_egress_guard
     $PREARGS $PROC $ARGS > /dev/null 2>&1 &
     started_pid=$!
   fi
@@ -129,39 +147,6 @@ reconfigure() {
   echo -e "$ansi_white Sending $SIGNAL to $PROC... $ansi_std"
   killall -$SIGNAL $PROC 2>/dev/null
 }
-
-has_raw_out() {
-  "${1}tables" -t raw_out -S POSTROUTING >/dev/null 2>&1
-}
-
-configure_egress_guard() {
-  case "${MT_KN_EGRESS_GUARD:-auto}" in
-    0) return 0 ;;
-    1|auto) ;;
-    *) echo "MT_KN_EGRESS_GUARD must be auto, 0 or 1" >&2; return 1 ;;
-  esac
-
-  for family in ip ip6; do
-    has_raw_out "$family" && continue
-    insmod "/lib/modules/$(uname -r)/${family}table_raw.ko" 2>/dev/null || :
-    if ! has_raw_out "$family"; then
-      reason="${family}tables raw_out POSTROUTING unavailable"
-      if [ "${MT_KN_EGRESS_GUARD:-auto}" = 1 ]; then
-        echo "$reason" >&2
-        return 1
-      fi
-      logger "$DESC egress guard disabled: $reason"
-      export MT_KN_EGRESS_GUARD=0
-      return 0
-    fi
-  done
-  export MT_KN_EGRESS_GUARD=1
-}
-
-# Probe both hooks before restart can stop a working daemon.
-case "$ACTION" in
-  start|restart) configure_egress_guard || exit 1 ;;
-esac
 
 for PROC in $PROCS; do
   case $ACTION in
