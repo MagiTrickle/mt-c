@@ -341,6 +341,24 @@ TEST watcher_scheduler_failure_stops_instead_of_losing_recovery(void)
 }
 
 #ifdef MT_ENTWARE_KN
+TEST guarded_recovery_bounds_transient_retries_only_during_rebuild(void)
+{
+    ASSERT(setup());
+    d.egress_guard = true;
+    fx.result = MT_ERR_AGAIN;
+    on_route_change(&d);
+    for (unsigned i = 0; i < 9; i++) {
+        ASSERT(fire_next());
+        ASSERT(next_delay() <= 500u);
+        ASSERT_EQ(1u, timer_count());
+    }
+    fx.result = MT_ERR_IO;
+    ASSERT(fire_next()); ASSERT(next_delay() > 500u);
+    fx.result = MT_OK;
+    ASSERT(fire_next()); ASSERT_EQ(0u, timer_count()); ASSERT_EQ(0u, d.route_retry_ms);
+    daemon_teardown(&d); PASS();
+}
+
 TEST ndm_events_coalesce_only_affected_profiles_and_never_rebuild_iptables(void)
 {
     ASSERT(setup());
@@ -415,6 +433,7 @@ int main(int argc, char **argv)
     GREATEST_MAIN_BEGIN();
 #ifdef MT_ENTWARE_KN
     RUN_TEST(policy_local_addresses_refresh_only_on_topology_events);
+    RUN_TEST(guarded_recovery_bounds_transient_retries_only_during_rebuild);
     RUN_TEST(ndm_events_coalesce_only_affected_profiles_and_never_rebuild_iptables);
     RUN_TEST(ndm_busy_retry_retains_names_and_kernel_events_share_the_same_timer);
     RUN_TEST(ndm_pending_overflow_falls_back_to_all_profiles_not_all_direct_routes);

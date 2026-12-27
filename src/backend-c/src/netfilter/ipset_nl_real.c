@@ -200,6 +200,14 @@ static int header_data_cb(const struct nlattr *attr, void *ud) {
     case IPSET_ATTR_TIMEOUT: field = &ctx->params.default_timeout; bit = 8; break;
     case IPSET_ATTR_HASHSIZE: field = &ctx->params.hashsize; bit = 16; break;
     case IPSET_ATTR_MAXELEM: field = &ctx->params.maxelem; bit = 32; break;
+#ifdef MT_ENTWARE_KN
+    case IPSET_ATTR_REFERENCES:
+        if (mnl_attr_validate(attr, MNL_TYPE_U32) == 0 && (attr->nla_type & NLA_F_NET_BYTEORDER)) {
+            ctx->params.references = ntohl(mnl_attr_get_u32(attr));
+            ctx->params.refs_known = true;
+        }
+        return MNL_CB_OK;
+#endif
     default: return MNL_CB_OK;
     }
     if ((ctx->seen & bit) || mnl_attr_validate(attr, MNL_TYPE_U32) != 0 ||

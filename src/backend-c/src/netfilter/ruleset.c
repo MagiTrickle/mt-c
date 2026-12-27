@@ -236,6 +236,12 @@ mt_err_t mt_ruleset_enable(mt_ruleset_t *rs) {
     return MT_OK;
 }
 
+#ifdef MT_ENTWARE_KN
+mt_err_t mt_ruleset_check_detach(mt_ruleset_t *rs) {
+    return mt_ipset_to_link_check_detach(rs->ipset_to_link);
+}
+#endif
+
 mt_err_t mt_ruleset_disable(mt_ruleset_t *rs) {
     if (!rs->enabled) { return MT_OK; }
     rs->enabled = false;

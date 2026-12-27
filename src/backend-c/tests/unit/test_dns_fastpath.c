@@ -179,6 +179,64 @@ static greatest_test_res assert_baseline_pack(const uint8_t *buf, size_t len)
     free(packed); mt_dns_msg_free(parsed);
     PASS();
 }
+static void reject_once(const mt_dns_msg_t *msg, const char *client, const char *net, void *ud)
+{
+    (void)msg; (void)client; (void)net;
+    if (++callbacks == 1u) { mt_dnsproxy_reject_answer(ud); }
+}
+
+TEST failed_route_write_replaces_only_one_reply_with_servfail(void)
+{
+    uint8_t buf[128];
+    size_t n = response(buf, true, false, false);
+    mt_dns_msg_t *answer = NULL;
+    ASSERT_EQ(MT_OK, __real_mt_dns_msg_parse(buf, n, &answer));
+    mt_dns_msg_t request = {.id = answer->id, .flags = 0x0100, .n_questions = 1,
+                            .questions = answer->questions};
+    for (unsigned mode = 0; mode < 4; mode++) {
+        reset();
+        bool tcp = (mode & 1) != 0, local = (mode & 2) != 0;
+        mt_loop_t *loop = NULL;
+        ASSERT_EQ(MT_OK, mt_loop_create(&loop));
+        mt_dnsproxy_t proxy = {.loop = loop, .udp_fd = -1, .cb = reject_once};
+        proxy.cb_ud = &proxy;
+        proxy.cfg.disable_drop_aaaa = true;
+        for (unsigned i = 0; i < 2; i++) {
+            delivered_len = 0;
+            exchange_t *ex = exchange(&proxy, tcp);
+            int peer = tcp ? watch_client(ex) : -1;
+            if (local) {
+                request_disp_t outcome = deliver_local_response(&proxy, ex, &request, answer);
+                ASSERT_EQ(tcp ? REQ_REPLIED_ASYNC : REQ_DROP, outcome);
+            } else {
+                deliver_response(ex, buf, n);
+            }
+            if (tcp) {
+                ASSERT(ex->out_len > 2 && ex->out_len - 2 <= sizeof(delivered));
+                delivered_len = ex->out_len - 2;
+                memcpy(delivered, ex->out + 2, delivered_len);
+                close(peer);
+            }
+            if (tcp || local) { exchange_finish(ex, false); }
+            mt_dns_msg_t *result = NULL;
+            ASSERT_EQ(MT_OK, __real_mt_dns_msg_parse(delivered, delivered_len, &result));
+            ASSERT_EQ(request.id, result->id);
+            ASSERT_EQ(1u, result->n_questions);
+            ASSERT(result->flags & MT_DNS_FLAG_QR);
+            ASSERT_EQ(i ? 0u : 2u, result->flags & 15u);
+            ASSERT_EQ(i ? 2u : 0u, result->n_answers);
+            ASSERT_EQ(0u, result->n_authority);
+            ASSERT_EQ(0u, result->n_additional);
+            mt_dns_msg_free(result);
+        }
+        ASSERT_EQ(2u, callbacks);
+        ASSERT(proxy.exchanges == NULL);
+        mt_loop_destroy(loop);
+    }
+    mt_dns_msg_free(answer);
+    PASS();
+}
+
 TEST unchanged_udp_is_verbatim_and_tcp_retains_baseline_filtering_pack(void)
 {
     for (unsigned tcp = 0; tcp < 2; tcp++) {
@@ -1000,6 +1058,7 @@ int main(int argc, char **argv)
     RUN_TEST(tcp_pool_excludes_nonstandard_requests_and_falls_back_on_oom);
     RUN_TEST(idle_socket_pool_grows_only_on_demand_for_large_limit);
     RUN_TEST(unchanged_udp_is_verbatim_and_tcp_retains_baseline_filtering_pack);
+    RUN_TEST(failed_route_write_replaces_only_one_reply_with_servfail);
     RUN_TEST(answer_filter_keeps_original_hook_and_additional_records);
     RUN_TEST(compressed_cname_multi_a_and_authority_preserve_transport_policy);
     RUN_TEST(compressed_large_replies_survive_real_udp_filter_and_tcp_repacking);

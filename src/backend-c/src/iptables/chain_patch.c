@@ -26,6 +26,7 @@ typedef struct chain_patch {
     mt_ipt_chain_t base;
     patch_entry_t *entries;
     size_t n, cap;
+    bool reverse;
 } chain_patch_t;
 
 static mt_err_t add_rule(chain_patch_t *c, mt_ipt_option_t option, int rule_num,
@@ -141,6 +142,19 @@ static int ordered_compare(const void *lhs, const void *rhs) {
     return (a->rule->n_parts > b->rule->n_parts) - (a->rule->n_parts < b->rule->n_parts);
 }
 
+static int reverse_target_compare(const void *lhs, const void *rhs) {
+    const patch_entry_t *a = *(const patch_entry_t *const *)lhs;
+    const patch_entry_t *b = *(const patch_entry_t *const *)rhs;
+    if (a->priority == b->priority && a->rule->n_parts && b->rule->n_parts) {
+        /* Ties in PREROUTING compare "-j <chain>". Ignore the extra
+         * set match before "-g <chain>" in the egress dispatcher. */
+        int cmp = strcmp(b->rule->parts[b->rule->n_parts - 1],
+                         a->rule->parts[a->rule->n_parts - 1]);
+        if (cmp) { return cmp; }
+    }
+    return ordered_compare(rhs, lhs);
+}
+
 static size_t ordered_rule_index(const patch_entry_t *const *ordered, size_t n,
                                  const mt_ipt_rule_t *rule) {
     for (size_t i = 0; i < n; i++) {
@@ -167,7 +181,7 @@ static mt_err_t compile_ordered(chain_patch_t *c, const char *chain_name,
     for (size_t i = 0; i < c->n; i++) {
         if (c->entries[i].ordered) { ordered[at++] = &c->entries[i]; }
     }
-    qsort(ordered, n, sizeof(*ordered), ordered_compare);
+    qsort(ordered, n, sizeof(*ordered), c->reverse ? reverse_target_compare : ordered_compare);
 
     size_t present = 0, distinct = 0;
     bool same = true;
@@ -373,4 +387,10 @@ mt_ipt_chain_t *mt_ipt_chain_patch_new(void) {
     if (!c) { return NULL; }
     c->base.ops = &k_patch_ops;
     return &c->base;
+}
+
+mt_ipt_chain_t *mt_ipt_chain_reverse_new(void) {
+    mt_ipt_chain_t *chain = mt_ipt_chain_patch_new();
+    if (chain) { ((chain_patch_t *)chain)->reverse = true; }
+    return chain;
 }

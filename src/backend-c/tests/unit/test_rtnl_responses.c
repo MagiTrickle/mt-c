@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <libmnl/libmnl.h>
+#include <linux/fib_rules.h>
 #include <linux/rtnetlink.h>
 #include <stdint.h>
 #include <string.h>
@@ -22,6 +23,11 @@ static struct {
     int status, recv_error;
     size_t status_size;
     bool interrupted, early_ack, stale_done, extack;
+#ifdef MT_ENTWARE_KN
+    bool block, masked, broken;
+    uint32_t mark;
+    unsigned writes;
+#endif
 } reply;
 
 ssize_t __wrap_mnl_socket_sendto(const struct mnl_socket *nl, const void *data, size_t len)
@@ -29,7 +35,11 @@ ssize_t __wrap_mnl_socket_sendto(const struct mnl_socket *nl, const void *data, 
     (void)nl;
     if (len < sizeof(struct nlmsghdr)) { errno = EINVAL; return -1; }
     const struct nlmsghdr *h = data;
+#ifdef MT_ENTWARE_KN
+    if (h->nlmsg_type == RTM_NEWRULE) { reply.writes++; }
+#endif
     if (h->nlmsg_type != RTM_GETROUTE && h->nlmsg_type != RTM_NEWROUTE &&
+        h->nlmsg_type != RTM_GETRULE && h->nlmsg_type != RTM_NEWRULE &&
         h->nlmsg_type != RTM_DELROUTE) { errno = EINVAL; return -1; }
     reply.type = h->nlmsg_type;
     reply.flags = h->nlmsg_flags;
@@ -52,7 +62,7 @@ ssize_t __wrap_mnl_socket_recvfrom(const struct mnl_socket *nl, void *data, size
     struct nlmsghdr *h = mnl_nlmsg_put_header(data);
     h->nlmsg_seq = reply.seq;
     h->nlmsg_flags = NLM_F_MULTI;
-    if (reply.type != RTM_GETROUTE) {
+    if (reply.type != RTM_GETROUTE && reply.type != RTM_GETRULE) {
         h->nlmsg_type = NLMSG_ERROR;
         struct nlmsgerr *ack = mnl_nlmsg_put_extra_header(h, sizeof(*ack));
         ack->error = reply.status;
@@ -67,12 +77,31 @@ ssize_t __wrap_mnl_socket_recvfrom(const struct mnl_socket *nl, void *data, size
         h->nlmsg_type = NLMSG_ERROR;
         struct nlmsgerr *ack = mnl_nlmsg_put_extra_header(h, sizeof(*ack));
         ack->error = 0;
+#ifdef MT_ENTWARE_KN
+    } else if (reply.type == RTM_GETRULE && !reply.part) {
+        reply.part++;
+        h->nlmsg_type = RTM_NEWRULE;
+        struct fib_rule_hdr *hdr = mnl_nlmsg_put_extra_header(h, sizeof(*hdr));
+        hdr->family = AF_INET;
+        hdr->action = FR_ACT_TO_TBL;
+        mnl_attr_put_u32(h, FRA_TABLE, 1000);
+        if (reply.broken) { mnl_attr_put_u8(h, FRA_FWMARK, 1); }
+        else { mnl_attr_put_u32(h, FRA_FWMARK, reply.mark); }
+        if (reply.masked) { mnl_attr_put_u32(h, FRA_FWMASK, 0xffff); }
+#endif
     } else if (reply.part++ == 0) {
         h->nlmsg_type = RTM_NEWROUTE;
         struct rtmsg *rt = mnl_nlmsg_put_extra_header(h, sizeof(*rt));
         rt->rtm_family = AF_INET;
         rt->rtm_type = RTN_UNICAST;
         mnl_attr_put_u32(h, RTA_TABLE, 1000);
+#ifdef MT_ENTWARE_KN
+        if (reply.block) {
+            rt->rtm_type = RTN_BLACKHOLE;
+            mnl_attr_put_u32(h, RTA_PRIORITY, 20);
+            return (ssize_t)h->nlmsg_len;
+        }
+#endif
         mnl_attr_put_u32(h, RTA_PRIORITY, 10);
         mnl_attr_put_u32(h, RTA_OIF, 7);
     } else {
@@ -197,6 +226,38 @@ TEST receive_interrupt_retries_but_receive_loss_is_an_error(void)
     mt_rtnl_close(r); PASS();
 }
 
+#ifdef MT_ENTWARE_KN
+TEST rule_repair_requires_a_complete_inventory_and_an_owned_blackhole(void)
+{
+    mt_rtnl_t *r = mt_rtnl_open(); ASSERT(r);
+    reset_reply();
+    ASSERT_EQ(MT_ERR_INVAL, mt_rtnl_restore_rules(NULL, AF_INET));
+    ASSERT_EQ(MT_ERR_INVAL, mt_rtnl_restore_rules(r, AF_UNSPEC));
+    ASSERT_EQ(MT_OK, mt_rtnl_restore_rules(r, AF_INET));
+    ASSERT_EQ(0u, reply.reads);
+    ASSERT_EQ(MT_OK, mt_rtnl_reserve_table(r, 1000));
+    reply.mark = 1000; reply.block = true;
+    ASSERT_EQ(MT_OK, mt_rtnl_restore_rules(r, AF_INET));
+    ASSERT_EQ(0u, reply.writes); ASSERT_EQ(2u, reply.reads);
+    reset_reply(); reply.mark = 999;
+    ASSERT_EQ(MT_OK, mt_rtnl_restore_rules(r, AF_INET));
+    ASSERT_EQ(0u, reply.writes); ASSERT_EQ(4u, reply.reads);
+    reset_reply(); reply.block = true; reply.interrupted = true;
+    ASSERT_EQ(MT_ERR_AGAIN, mt_rtnl_restore_rules(r, AF_INET));
+    ASSERT_EQ(0u, reply.writes);
+    reset_reply(); reply.block = true; reply.broken = true;
+    ASSERT_EQ(MT_ERR_PROTO, mt_rtnl_restore_rules(r, AF_INET));
+    ASSERT_EQ(0u, reply.writes);
+    reset_reply(); reply.block = true; reply.mark = 999;
+    ASSERT_EQ(MT_OK, mt_rtnl_restore_rules(r, AF_INET));
+    ASSERT_EQ(1u, reply.writes);
+    reset_reply(); reply.block = true; reply.mark = 1000; reply.masked = true;
+    ASSERT_EQ(MT_OK, mt_rtnl_restore_rules(r, AF_INET));
+    ASSERT_EQ(1u, reply.writes);
+    mt_rtnl_close(r); PASS();
+}
+#endif
+
 GREATEST_MAIN_DEFS();
 int main(int argc, char **argv)
 {
@@ -207,5 +268,8 @@ int main(int argc, char **argv)
     RUN_TEST(ack_and_extack_do_not_hide_completion_error);
     RUN_TEST(interface_route_operations_keep_distinct_flags_and_error_handling);
     RUN_TEST(receive_interrupt_retries_but_receive_loss_is_an_error);
+#ifdef MT_ENTWARE_KN
+    RUN_TEST(rule_repair_requires_a_complete_inventory_and_an_owned_blackhole);
+#endif
     GREATEST_MAIN_END();
 }

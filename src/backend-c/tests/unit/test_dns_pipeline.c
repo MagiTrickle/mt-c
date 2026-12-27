@@ -173,6 +173,69 @@ TEST warm_cname_last_ttl_and_independent_groups(void)
     mt_cache_destroy(ca); mt_cache_destroy(cr); PASS();
 }
 
+#ifdef MT_ENTWARE_KN
+TEST service_hints_follow_the_owner_and_ttl_only_when_enabled(void)
+{
+    mt_cache_t *cache;
+    mt_dns_pipeline_t *p = pipeline(&cache, &actual, 1, 15);
+    mt_dns_pipeline_set_snapshot(p, snapshot(1, "app.test"));
+    uint8_t params[] = {
+        0, 1, 3, 'c', 'd', 'n', 0, 0, 3, 0, 2, 1, 187,
+        0, 4, 0, 8, 192, 0, 2, 1, 192, 0, 2, 2,
+        0, 6, 0, 16, 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+    };
+    mt_dns_rr_t a = rr("app.test", MT_DNS_TYPE_HTTPS, 60, params, sizeof(params));
+    mt_dns_msg_t msg = {.answers = &a, .n_answers = 1};
+    reset_capture(&actual);
+    mt_dns_pipeline_handle_message(p, &msg, 1000);
+    ASSERT_EQ(0u, actual.n);
+    mt_dns_pipeline_set_service_hints(p, true);
+    mt_dns_pipeline_handle_message(p, &msg, 1001);
+    ASSERT_EQ(3u, actual.n);
+    ASSERT_EQ(75u, actual.rows[0].ttl);
+    ASSERT_STR_EQ("app.test", actual.rows[1].domain);
+    ASSERT_STR_EQ("HTTPS", actual.rows[2].kind);
+    ASSERT_EQ(1, actual.rows[0].addr[3]);
+    ASSERT_EQ(2, actual.rows[1].addr[3]);
+    ASSERT_EQ(16, actual.rows[2].len);
+    ASSERT_EQ(0xb8, actual.rows[2].addr[3]);
+    reset_capture(&actual);
+    a = rr("else.test", MT_DNS_TYPE_SVCB, 30, params, sizeof(params));
+    mt_dns_pipeline_handle_message(p, &msg, 1002);
+    ASSERT_EQ(0u, actual.n);
+    uint8_t root[] = {0, 1, 0, 0, 4, 0, 4, 192, 0, 2, 3};
+    a = rr("app.test", MT_DNS_TYPE_SVCB, 30, root, sizeof(root));
+    mt_dns_pipeline_handle_message(p, &msg, 1003);
+    ASSERT_EQ(1u, actual.n);
+    ASSERT_STR_EQ("SVCB", actual.rows[0].kind);
+    ASSERT_EQ(3, actual.rows[0].addr[3]);
+    mt_dns_pipeline_destroy(p); mt_cache_destroy(cache); PASS();
+}
+
+TEST malformed_service_params_never_publish_partial_hints(void)
+{
+    mt_cache_t *cache;
+    mt_dns_pipeline_t *p = pipeline(&cache, &actual, 1, 0);
+    mt_dns_pipeline_set_service_hints(p, true);
+    uint8_t data[] = {0, 1, 0, 0, 4, 0, 4, 192, 0, 2, 1, 0, 6, 0, 3, 1, 2, 3};
+    mt_dns_rr_t a = rr("app.test", MT_DNS_TYPE_HTTPS, 60, data, sizeof(data));
+    mt_dns_msg_t msg = {.answers = &a, .n_answers = 1};
+    reset_capture(&actual);
+    for (size_t n = 0; n <= sizeof(data); n++) {
+        if (n == 11) { continue; } /* the first complete hint alone is valid */
+        a.rdata_len = n;
+        mt_dns_pipeline_handle_message(p, &msg, 1000);
+    }
+    a.rdata_len = 11;
+    data[1] = 0; /* AliasMode */
+    mt_dns_pipeline_handle_message(p, &msg, 1000);
+    data[1] = 1; data[2] = 0xc0;
+    mt_dns_pipeline_handle_message(p, &msg, 1000);
+    ASSERT_EQ(0u, actual.n);
+    mt_dns_pipeline_destroy(p); mt_cache_destroy(cache); PASS();
+}
+#endif
+
 TEST additional_ttl_saturates_instead_of_wrapping(void)
 {
     mt_cache_t *cache;
@@ -692,6 +755,10 @@ int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN(); mt_log_set_level(MT_LOG_ERROR);
     RUN_TEST(warm_cname_last_ttl_and_independent_groups);
+#ifdef MT_ENTWARE_KN
+    RUN_TEST(service_hints_follow_the_owner_and_ttl_only_when_enabled);
+    RUN_TEST(malformed_service_params_never_publish_partial_hints);
+#endif
     RUN_TEST(additional_ttl_saturates_instead_of_wrapping);
     RUN_TEST(address_runs_match_once_and_keep_record_order);
     RUN_TEST(address_runs_refresh_matches_after_alias_changes);

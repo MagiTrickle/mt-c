@@ -1,4 +1,7 @@
 #include "magitrickle/netlink_watcher.h"
+#ifdef MT_ENTWARE_KN
+#include "magitrickle/keenetic_policy.h"
+#endif
 #include "magitrickle/log.h"
 
 #include <arpa/inet.h>
@@ -35,10 +38,21 @@ struct mt_nl_watcher {
     void *resync_ud;
     int reconnect_timer;
     unsigned reconnect_delay_ms;
+#ifdef MT_ENTWARE_KN
+    bool rules_dirty;
+#endif
 };
+
+#ifdef MT_ENTWARE_KN
+bool mt_nl_rules_dirty(const mt_nl_watcher_t *w) { return w && w->rules_dirty; }
+void mt_nl_rules_synced(mt_nl_watcher_t *w) { w->rules_dirty = false; }
+#endif
 
 static void notify_resync(mt_nl_watcher_t *w)
 {
+#ifdef MT_ENTWARE_KN
+    w->rules_dirty = mt_kn_egress_requested();
+#endif
     if (w->resync_cb) { w->resync_cb(w->resync_ud); }
 }
 
@@ -168,6 +182,11 @@ static mt_err_t watcher_open_socket(mt_nl_watcher_t *w)
     if (!nl) { return mt_err_from_errno(errno); }
     unsigned int groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR |
                           RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
+#ifdef MT_ENTWARE_KN
+    if (mt_kn_egress_requested()) {
+        groups |= RTMGRP_IPV4_RULE | (1u << (RTNLGRP_IPV6_RULE - 1));
+    }
+#endif
     if (mnl_socket_bind(nl, groups, MNL_SOCKET_AUTOPID) < 0) {
         mt_err_t err = mt_err_from_errno(errno);
         mnl_socket_close(nl);
@@ -266,6 +285,12 @@ static void on_readable(mt_loop_t *loop, int fd, uint32_t events, void *ud)
             case RTM_DELADDR:
                 if (!handle_addr_msg(w, nh)) { notify_resync(w); }
                 break;
+#ifdef MT_ENTWARE_KN
+            case RTM_DELRULE:
+                w->rules_dirty = true;
+                if (w->route_cb) { w->route_cb(w->route_ud); }
+                break;
+#endif
             case RTM_NEWROUTE:
             case RTM_DELROUTE:
                 if (mnl_nlmsg_get_payload_len(nh) < sizeof(struct rtmsg)) {

@@ -145,6 +145,7 @@ mt_err_t mt_app_add_group(mt_app_t *app, mt_group_t *group);
  * reaches a.recordsCache through the RuleSet's owning *App). rs must be one
  * of app's own rulesets (e.g. from mt_app_find_group_by_id). */
 mt_err_t mt_app_sync_group(mt_app_t *app, mt_ruleset_t *rs);
+mt_err_t mt_app_disable_group_for_edit(mt_app_t *app, mt_ruleset_t *rs);
 /* Content-only replacements consume candidate/rules on success and failure.
  * Same routing identity is required. Keep live model and DNS snapshot until
  * the private ipset fill succeeds; nf_mu covers rebind, apply and ownership. */
