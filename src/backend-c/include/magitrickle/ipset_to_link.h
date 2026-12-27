@@ -59,6 +59,9 @@ void mt_ipset_to_link_set_priority(mt_ipset_to_link_t *l, uint16_t priority);
 
 mt_err_t mt_ipset_to_link_enable(mt_ipset_to_link_t *l);
 mt_err_t mt_ipset_to_link_disable(mt_ipset_to_link_t *l);
+#ifdef MT_ENTWARE_KN
+mt_err_t mt_ipset_to_link_check_detach(mt_ipset_to_link_t *l);
+#endif
 /* No-op unless currently disabled (matches Go's ClearIfDisabled: tears
  * down any leftover iptables/rule/route state from a previous run without
  * touching a group that's actively enabled). */

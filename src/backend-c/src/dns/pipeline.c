@@ -11,6 +11,9 @@ struct mt_dns_pipeline {
     mt_match_sink_cb sink;
     void *sink_ud;
     mt_ruleset_snapshot_t *snapshot; /* owned; loop-thread only (D-17) */
+#ifdef MT_ENTWARE_KN
+    bool service_hints;
+#endif
 };
 
 /* Bound both stack use and quadratic duplicate comparisons independently of
@@ -237,6 +240,59 @@ static void handle_address_record(mt_dns_pipeline_t *p, const mt_dns_rr_t *rr,
     if (remember) { owner->previous = rr; }
 }
 
+#ifdef MT_ENTWARE_KN
+void mt_dns_pipeline_set_service_hints(mt_dns_pipeline_t *p, bool enabled)
+{
+    p->service_hints = enabled;
+}
+
+/* RFC 9460 ServiceMode addresses can be used before any A/AAAA response.
+ * Validate the entire parameter list before publishing even the first IP. */
+static void handle_service_hints(mt_dns_pipeline_t *p, const mt_dns_rr_t *rr,
+                                 int64_t now, action_batch_t *batch, answer_owner_t *owner)
+{
+    uint8_t *data = rr->rdata;
+    size_t n = rr->rdata_len;
+    if (rr->rclass != 1 || n < 3 || (!data[0] && !data[1])) { return; }
+    size_t pos = 2;
+    /* TargetName is uncompressed, including when the owner is compressed. */
+    while (pos < n && data[pos]) {
+        size_t label = data[pos++];
+        if (label > 63 || label > n - pos) { return; }
+        pos += label;
+    }
+    if (pos >= n || pos - 2 >= MT_DNS_MAX_NAME) { return; }
+    pos++;
+    struct { uint8_t *bytes; size_t size; } hints[2] = {0};
+    int prev = -1;
+    while (pos < n) {
+        if (n - pos < 4) { return; }
+        int key = (data[pos] << 8) | data[pos + 1];
+        size_t size = ((size_t)data[pos + 2] << 8) | data[pos + 3];
+        pos += 4;
+        if (key <= prev || size > n - pos) { return; }
+        prev = key;
+        if (key == 4 || key == 6) {
+            if (!size || size % (key == 4 ? 4u : 16u)) { return; }
+            hints[key == 6].bytes = data + pos;
+            hints[key == 6].size = size;
+        }
+        pos += size;
+    }
+    mt_dns_rr_t hint = *rr;
+    const char *kind = rr->rtype == MT_DNS_TYPE_HTTPS ? "HTTPS" : "SVCB";
+    for (size_t i = 0; i < 2; i++) {
+        uint8_t width = i ? 16 : 4;
+        hint.rdata_len = width;
+        for (size_t j = 0; j < hints[i].size; j += width) {
+            hint.rdata = hints[i].bytes + j;
+            handle_address_record(p, &hint, width, kind, now, batch, owner);
+        }
+    }
+    owner->previous = NULL; /* hint is local */
+}
+#endif
+
 static void handle_cname_record(mt_dns_pipeline_t *p, const mt_dns_rr_t *rr,
                                 const answer_owner_t *owner, int64_t now, action_batch_t *batch)
 {
@@ -313,6 +369,13 @@ void mt_dns_pipeline_handle_message(mt_dns_pipeline_t *p,
         case MT_DNS_TYPE_AAAA:
             handle_address_record(p, rr, 16, "AAAA", now, pending, &owner);
             break;
+#ifdef MT_ENTWARE_KN
+            case MT_DNS_TYPE_HTTPS:
+            case MT_DNS_TYPE_SVCB:
+                owner.previous = NULL;
+                if (p->service_hints) { handle_service_hints(p, rr, now, pending, &owner); }
+                break;
+#endif
         case MT_DNS_TYPE_CNAME:
             /* Even a same-owner CNAME can change the reverse alias order. */
             if (read_owner(&owner, rr)) {

@@ -147,6 +147,7 @@ static struct nlmsghdr *header_message(uint8_t *buf, uint8_t family, uint8_t rev
     struct nlattr *data = mnl_attr_nest_start(h, IPSET_ATTR_DATA);
     mnl_attr_put_u32(h, IPSET_ATTR_TIMEOUT | NLA_F_NET_BYTEORDER, htonl(300));
     mnl_attr_put_u32(h, IPSET_ATTR_HASHSIZE | NLA_F_NET_BYTEORDER, htonl(4096));
+    mnl_attr_put_u32(h, IPSET_ATTR_REFERENCES | NLA_F_NET_BYTEORDER, htonl(7));
     if (maxelem) {
         mnl_attr_put_u32(h, (uint16_t)(IPSET_ATTR_MAXELEM | (byteorder ? NLA_F_NET_BYTEORDER : 0)),
                            htonl(123456));
@@ -164,6 +165,9 @@ TEST header_clone_preserves_network_order_family_timeout_and_capacity(void) {
         ASSERT_STR_EQ("hash:net", p.type); ASSERT_EQ(families[i], p.family);
         ASSERT_EQ(0u, p.revision); ASSERT_EQ(300u, p.default_timeout);
         ASSERT_EQ(4096u, p.hashsize); ASSERT_EQ(123456u, p.maxelem);
+#ifdef MT_ENTWARE_KN
+        ASSERT(p.refs_known); ASSERT_EQ(7u, p.references);
+#endif
     }
     PASS();
 }

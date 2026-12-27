@@ -15,7 +15,7 @@ static bool delivered;
 static const char *skin(void *arg)
 {
     (void)arg;
-    return ".";
+    return "default";
 }
 
 static void finish(void *arg, bool sent)

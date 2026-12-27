@@ -3,6 +3,10 @@
 #include "magitrickle/models.h"
 
 #include <arpa/inet.h>
+#ifdef MT_ENTWARE_KN
+#include <errno.h>
+#include <ifaddrs.h>
+#endif
 #include <limits.h>
 #include <net/if.h>
 #include <stdio.h>
@@ -26,6 +30,7 @@ struct mt_port_remap {
     char route_policy_parent[29];
 #ifdef MT_ENTWARE_KN
     const mt_kn_policy_scope_t *policy;
+    bool guarded;
 #endif
 };
 
@@ -206,6 +211,124 @@ static mt_err_t build_intercept_rules(mt_port_remap_t *p, mt_ipt_t *ipt) {
 void mt_port_remap_set_policy(mt_port_remap_t *self, const mt_kn_policy_scope_t *scope) {
     if (self) { self->policy = scope; }
 }
+
+/* Keep non-DNS traffic out of the exclusion list in both directions. */
+static mt_err_t dns_jumps(mt_port_remap_t *p, mt_ipt_t *ipt, bool remove)
+{
+    char port[8];
+    snprintf(port, sizeof(port), "%u", p->from);
+    const char *protocols[] = {"udp", "tcp"};
+    for (size_t i = 0; i < 2; i++) {
+        const char *jump[] = {"-p", protocols[i], "-m", "multiport", "--ports", port, "-j", p->chain_name};
+        mt_err_t err = remove ? mt_ipt_delete(ipt, "raw_out", "POSTROUTING", jump, 8)
+                              : mt_ipt_insert(ipt, "raw_out", "POSTROUTING", 1, jump, 8);
+        if (err != MT_OK) { return err; }
+    }
+    return MT_OK;
+}
+
+/* POSTROUTING has no input device. Limit request protection to directly
+ * connected networks of the selected LANs, using the pre-SNAT address. */
+static mt_err_t guard_forwarded_dns(mt_port_remap_t *p, mt_ipt_t *ipt, const char *port)
+{
+    const char *local[] = {"-m", "owner", "--socket-exists", "-j", "RETURN"};
+    mt_err_t err = mt_ipt_append(ipt, "raw_out", p->chain_name, local, 5);
+    if (err != MT_OK) { return err; }
+    struct ifaddrs *addresses = NULL;
+    if (getifaddrs(&addresses) != 0) { return mt_err_from_errno(errno); }
+    int family = mt_ipt_proto(ipt) == MT_IPT_PROTO_IPV4 ? AF_INET : AF_INET6;
+    size_t width = family == AF_INET ? 4u : 16u;
+    for (struct ifaddrs *a = addresses; a; a = a->ifa_next) {
+        if (!a->ifa_addr || a->ifa_addr->sa_family != family || !a->ifa_netmask ||
+            !a->ifa_name || !strcmp(a->ifa_name, "lo")) { continue; }
+        size_t i = 0;
+        while (i < p->n_links && strcmp(a->ifa_name, p->links[i]) != 0) { i++; }
+        if (i == p->n_links) { continue; }
+        const uint8_t *addr = family == AF_INET
+            ? (const uint8_t *)&((struct sockaddr_in *)a->ifa_addr)->sin_addr
+            : (const uint8_t *)&((struct sockaddr_in6 *)a->ifa_addr)->sin6_addr;
+        const uint8_t *mask = family == AF_INET
+            ? (const uint8_t *)&((struct sockaddr_in *)a->ifa_netmask)->sin_addr
+            : (const uint8_t *)&((struct sockaddr_in6 *)a->ifa_netmask)->sin6_addr;
+        uint8_t network[16];
+        unsigned prefix = 0;
+        for (size_t j = 0; j < width; j++) {
+            network[j] = addr[j] & mask[j];
+            for (unsigned bits = mask[j]; bits; bits >>= 1) { prefix += bits & 1u; }
+        }
+        if (!prefix || prefix > 128u) { continue; }
+        char host[INET6_ADDRSTRLEN], subnet[INET6_ADDRSTRLEN + 4];
+        if (!inet_ntop(family, network, host, sizeof(host))) { err = MT_ERR_INVAL; break; }
+        snprintf(subnet, sizeof(subnet), "%s/%u", host, prefix);
+        const char *args[] = {"-m", "conntrack", "--ctdir", "ORIGINAL", "--ctorigsrc", subnet,
+                              "--ctorigdstport", port, "-j", "DROP"};
+        err = mt_ipt_append(ipt, "raw_out", p->chain_name, args, 10);
+        if (err != MT_OK) { break; }
+    }
+    freeifaddrs(addresses);
+    return err;
+}
+
+/* After reverse NAT both the proxy and the router answer from port 53.
+ * The reply tuple still identifies the actual listener (normally 3553). */
+static mt_err_t guard_dns(mt_port_remap_t *p, mt_ipt_t *ipt)
+{
+    const mt_kn_policy_scope_t *scope = p->policy;
+    if (!scope || !scope->egress[0] || p->from == p->to) { return MT_OK; }
+    p->guarded = true;
+    const char *chain = p->chain_name;
+    mt_err_t err = mt_ipt_register_chain_override(ipt, "raw_out", chain);
+    if (err != MT_OK) { return err; }
+    err = dns_jumps(p, ipt, false);
+    if (err != MT_OK) { return err; }
+    mt_kn_policy_traffic_t traffic = mt_kn_policy_traffic_scope(scope);
+    if (traffic == MT_KN_TRAFFIC_NONE) {
+        const char *skip[] = {"-j", "RETURN"};
+        return mt_ipt_append(ipt, "raw_out", chain, skip, 2);
+    }
+    if (traffic != MT_KN_TRAFFIC_ALL) {
+        char mark[32];
+        snprintf(mark, sizeof(mark), "0x%x/0x0fffffff", scope->mark);
+        const char *include[] = {"-m", "connmark", "!", "--mark", mark, "-j", "RETURN"};
+        const char *exclude[] = {"-m", "connmark", "--mark", mark, "-j", "RETURN"};
+        err = traffic == MT_KN_TRAFFIC_INCLUDE
+            ? mt_ipt_append(ipt, "raw_out", chain, include, 7)
+            : mt_ipt_append(ipt, "raw_out", chain, exclude, 6);
+        if (err != MT_OK) { return err; }
+    }
+    mt_ipt_proto_t proto = mt_ipt_proto(ipt);
+    for (size_t i = 0; i < p->n_exclude; i++) {
+        if (!source_family(p->exclude[i], proto)) { continue; }
+        const char *skip[] = {"-m", "conntrack", "--ctorigsrc", p->exclude[i], "-j", "RETURN"};
+        err = mt_ipt_append(ipt, "raw_out", chain, skip, 6);
+        if (err != MT_OK) { return err; }
+    }
+    char port[8], proxy[8];
+    snprintf(port, sizeof(port), "%u", p->from);
+    snprintf(proxy, sizeof(proxy), "%u", p->to);
+    size_t count = p->route_gate ? p->n_links : p->n_addrs;
+    for (size_t i = 0; i < count; i++) {
+        const char *ifname = NULL;
+        char host[INET6_ADDRSTRLEN];
+        if (p->route_gate) {
+            ifname = p->links[i];
+            if (!strcmp(ifname, "lo")) { continue; }
+        } else {
+            int family = proto == MT_IPT_PROTO_IPV4 ? AF_INET : AF_INET6;
+            if (p->addrs[i].iplen != (family == AF_INET ? 4 : 16)) { continue; }
+            if (!inet_ntop(family, p->addrs[i].ip, host, sizeof(host))) { return MT_ERR_INVAL; }
+        }
+        const char *protocols[] = {"udp", "tcp"};
+        for (size_t j = 0; j < 2; j++) {
+            const char *args[] = {"-p", protocols[j], "--sport", port, "-m", "conntrack",
+                                  "--ctdir", "REPLY", "--ctorigdstport", port, "!", "--ctreplsrcport", proxy,
+                                  ifname ? "-o" : "--ctorigdst", ifname ? ifname : host, "-j", "DROP"};
+            err = mt_ipt_append(ipt, "raw_out", chain, args, 17);
+            if (err != MT_OK) { return err; }
+        }
+    }
+    return p->route_gate ? guard_forwarded_dns(p, ipt, port) : MT_OK;
+}
 #endif
 
 /* Stages the remap chain without writing it -- see
@@ -219,6 +342,8 @@ static mt_err_t build_rules(mt_port_remap_t *p, mt_ipt_t *ipt) {
 
 #ifdef MT_ENTWARE_KN
     err = mt_kn_policy_guard(p->policy, ipt, "nat", p->chain_name);
+    if (err != MT_OK) { return err; }
+    err = guard_dns(p, ipt);
     if (err != MT_OK) { return err; }
 #endif
     if (p->route_gate) {
@@ -282,6 +407,14 @@ static mt_err_t delete_rules(mt_port_remap_t *p, mt_ipt_t *ipt) {
     const char *pre_args[] = {"-j", p->chain_name};
     mt_err_t err = mt_ipt_delete(ipt, "nat", "PREROUTING", pre_args, 2);
     if (err != MT_OK && first_err == MT_OK) { first_err = err; }
+#ifdef MT_ENTWARE_KN
+    if (p->guarded) {
+        err = dns_jumps(p, ipt, true);
+        if (first_err == MT_OK) { first_err = err; }
+        err = mt_ipt_register_chain_delete(ipt, "raw_out", p->chain_name);
+        if (first_err == MT_OK) { first_err = err; }
+    }
+#endif
 
     if (p->route_gate) {
         const char *route_jump[] = {"-j", p->route_gate};

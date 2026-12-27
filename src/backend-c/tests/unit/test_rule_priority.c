@@ -600,6 +600,65 @@ TEST applied_interface_diagnostics_are_family_specific_and_do_no_kernel_work(voi
 }
 
 #ifdef MT_ENTWARE_KN
+TEST egress_first_match_mirrors_marking_in_both_families(void) {
+    make_links();
+    mt_kn_policy_scope_t scope = {.egress = "TST_EGRESS", .deny = "TST_DENY"};
+    for (unsigned i = 0; i < 2; i++) {
+        mt_ipset_to_link_set_policy(fixture.links[i], &scope);
+        ASSERT_EQ(MT_OK, mt_kn_policy_prepare(&scope, fixture.ipt[i]));
+    }
+    for (unsigned pass = 0; pass < 3; pass++) {
+        /* The winner changes on an exact tie and when priorities swap. */
+        mt_ipset_to_link_set_priority(fixture.links[1], (uint16_t)(100u + 200u * pass));
+        ASSERT_EQ(MT_OK, prepare_links());
+        for (unsigned family = 0; family < 2; family++) {
+            mt_ipt_rule_t *const *marks = NULL, *const *guard = NULL, *const *rules = NULL;
+            size_t n = 0;
+            mt_fake_ipt_t *f = fixture.fake[family];
+            ASSERT(mt_fake_ipt_get_rules(f, "mangle", "PREROUTING", &marks, &n));
+            ASSERT_EQ(2u, n);
+            ASSERT(mt_fake_ipt_get_rules(f, "raw_out", "TST_EGRESS", &guard, &n));
+            ASSERT_EQ(3u, n);
+            ASSERT_STR_EQ("REPLY", rule_option(guard[0], "--ctdir"));
+            ASSERT(mt_fake_ipt_get_rules(f, "raw_out", "TST_DENY", &rules, &n));
+            ASSERT(n >= 2u);
+            ASSERT_STR_EQ("owner", rule_option(rules[0], "-m"));
+            ASSERT_STR_EQ("DROP", rule_option(rules[n - 1], "-j"));
+            for (size_t i = 0; i < 2; i++) {
+                const char *chain = rule_option(marks[1 - i], "-j");
+                ASSERT_STR_EQ(chain, rule_option(guard[1 + i], "-g"));
+                ASSERT(mt_fake_ipt_get_rules(f, "raw_out", chain, &rules, &n));
+                ASSERT_EQ(2u, n);
+                ASSERT(rule_option(rules[0], "-o") != NULL);
+                ASSERT(rule_option(rules[0], "--mark") != NULL);
+                ASSERT_STR_EQ("RETURN", rule_option(rules[0], "-j"));
+                ASSERT_STR_EQ("TST_DENY", rule_option(rules[1], "-g"));
+            }
+            ASSERT(mt_fake_ipt_get_rules(f, "mangle", "FORWARD", &rules, &n));
+            ASSERT_EQ(2u, n);
+            ASSERT_STR_EQ("REPLY", rule_option(rules[0], "--ctdir"));
+            ASSERT(mt_fake_ipt_get_rules(f, "mangle", "TST_00000001_R", &rules, &n));
+            ASSERT_EQ(1u, n);
+            ASSERT_STR_EQ("vpn_group", rule_option(rules[0], "-i"));
+            ASSERT_STR_EQ("CONNMARK", rule_option(rules[0], "-j"));
+        }
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        fixture.links[i]->enabled = false;
+        for (unsigned family = 0; family < 2; family++) {
+            ASSERT_EQ(MT_OK, delete_iptables_rules(fixture.links[i], fixture.ipt[family]));
+            ASSERT(!mt_fake_ipt_chain_exists(fixture.fake[family], "raw_out",
+                                             fixture.links[i]->chain_name));
+        }
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        ASSERT_EQ(MT_OK, mt_kn_egress_remove(&scope, fixture.ipt[i]));
+        ASSERT(!mt_fake_ipt_chain_exists(fixture.fake[i], "raw_out", scope.egress));
+        ASSERT(!mt_fake_ipt_chain_exists(fixture.fake[i], "raw_out", scope.deny));
+    }
+    PASS();
+}
+
 TEST policy_membership_is_checked_before_any_group_overwrites_the_mark(void) {
     make_links();
     /* Local DNS must bypass routing even if the destination belongs to a
@@ -658,6 +717,7 @@ int main(int argc, char **argv) {
     SET_SETUP(fixture_setup, NULL);
     SET_TEARDOWN(fixture_teardown, NULL);
 #ifdef MT_ENTWARE_KN
+    RUN_TEST(egress_first_match_mirrors_marking_in_both_families);
     RUN_TEST(policy_membership_is_checked_before_any_group_overwrites_the_mark);
 #endif
     RUN_TEST(live_priority_changes_reorder_existing_jumps);

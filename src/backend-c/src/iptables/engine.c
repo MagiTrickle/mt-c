@@ -148,11 +148,32 @@ mt_err_t mt_ipt_register_chain_delete(mt_ipt_t *ipt, const char *table, const ch
 mt_err_t mt_ipt_register_chain_patch(mt_ipt_t *ipt, const char *table, const char *chain) {
     return register_chain(ipt, table, chain, mt_ipt_chain_patch_new, false);
 }
+mt_err_t mt_ipt_register_chain_reverse(mt_ipt_t *ipt, const char *table, const char *chain) {
+    return register_chain(ipt, table, chain, mt_ipt_chain_reverse_new, false);
+}
 mt_err_t mt_ipt_register_chain_override(mt_ipt_t *ipt, const char *table, const char *chain) {
     return register_chain(ipt, table, chain, mt_ipt_chain_override_new, true);
 }
 
 /* ---- Append/Insert/Delete dispatch -------------------------------------- */
+
+static bool restore_rule_part_valid(const char *part) {
+    /* Rules are serialized one command per line. Keep line delimiters out of
+     * every caller-supplied argv fragment even when an upstream model check is
+     * accidentally bypassed. Other quoting belongs to iptables-save/restore. */
+    return part && !strchr(part, '\n') && !strchr(part, '\r');
+}
+
+static mt_err_t new_staged_rule(const char *const *args, size_t n_args,
+                                mt_ipt_rule_t **out) {
+    *out = NULL;
+    if (n_args && !args) { return MT_ERR_INVAL; }
+    for (size_t i = 0; i < n_args; i++) {
+        if (!restore_rule_part_valid(args[i])) { return MT_ERR_INVAL; }
+    }
+    *out = mt_ipt_rule_new(args, n_args);
+    return *out ? MT_OK : MT_ERR_NOMEM;
+}
 
 static mt_err_t dispatch_rule_op(mt_ipt_t *ipt, const char *table, const char *chain,
                                  const char *const *args, size_t n_args, int rule_num,
@@ -161,10 +182,10 @@ static mt_err_t dispatch_rule_op(mt_ipt_t *ipt, const char *table, const char *c
     chain_reg_t *c = t ? find_chain_reg(t, chain) : NULL;
     if (!c) { return MT_ERR_STATE; /* Go: ErrChainNotInitialized */ }
 
-    mt_ipt_rule_t *rule = mt_ipt_rule_new(args, n_args);
-    if (!rule) { return MT_ERR_NOMEM; }
+    mt_ipt_rule_t *rule = NULL;
+    mt_err_t err = new_staged_rule(args, n_args, &rule);
+    if (err != MT_OK) { return err; }
 
-    mt_err_t err;
     switch (op) {
     case 0: err = c->chain->ops->append(c->chain, rule); break;
     case 1: err = c->chain->ops->insert(c->chain, rule_num, rule); break;
@@ -185,9 +206,10 @@ mt_err_t mt_ipt_append_ordered(mt_ipt_t *ipt, const char *table, const char *cha
     if (!c) { return MT_ERR_STATE; }
     if (!c->chain->ops->append_ordered) { return MT_ERR_INVAL; }
 
-    mt_ipt_rule_t *rule = mt_ipt_rule_new(args, n_args);
-    if (!rule) { return MT_ERR_NOMEM; }
-    mt_err_t err = c->chain->ops->append_ordered(c->chain, rule, priority);
+    mt_ipt_rule_t *rule = NULL;
+    mt_err_t err = new_staged_rule(args, n_args, &rule);
+    if (err != MT_OK) { return err; }
+    err = c->chain->ops->append_ordered(c->chain, rule, priority);
     mt_ipt_rule_free(rule);
     return err;
 }
@@ -202,9 +224,10 @@ mt_err_t mt_ipt_append_terminal(mt_ipt_t *ipt, const char *table, const char *ch
     chain_reg_t *c = t ? find_chain_reg(t, chain) : NULL;
     if (!c) { return MT_ERR_STATE; }
     if (!c->chain->ops->append_terminal) { return MT_ERR_INVAL; }
-    mt_ipt_rule_t *rule = mt_ipt_rule_new(args, n_args);
-    if (!rule) { return MT_ERR_NOMEM; }
-    mt_err_t err = c->chain->ops->append_terminal(c->chain, rule);
+    mt_ipt_rule_t *rule = NULL;
+    mt_err_t err = new_staged_rule(args, n_args, &rule);
+    if (err != MT_OK) { return err; }
+    err = c->chain->ops->append_terminal(c->chain, rule);
     mt_ipt_rule_free(rule);
     return err;
 }
@@ -704,6 +727,7 @@ static void buckets_free(prio_bucket_t *buckets, size_t n) {
 static mt_err_t write_rule_string(mt_bytebuf_t *buf, const mt_ipt_rule_t *rule) {
     mt_err_t err = MT_OK;
     for (size_t i = 0; i < rule->n_parts && err == MT_OK; i++) {
+        if (!restore_rule_part_valid(rule->parts[i])) { return MT_ERR_INVAL; }
         if (i > 0) { err = mt_bytebuf_append_byte(buf, ' '); }
         if (err == MT_OK) { err = mt_bytebuf_append_str(buf, rule->parts[i]); }
     }

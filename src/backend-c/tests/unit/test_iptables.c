@@ -417,6 +417,29 @@ TEST error_on_uninitialized_chain(void) {
     PASS();
 }
 
+TEST restore_rule_parts_cannot_add_directives(void) {
+    mt_fake_ipt_t *fake = mt_fake_ipt_new(MT_IPT_PROTO_IPV4);
+    mt_ipt_t *ipt = mt_ipt_new(mt_fake_ipt_as_executable(fake));
+    ASSERT_EQ(MT_OK, mt_ipt_register_chain_override(ipt, "filter", "MT_SAFE"));
+    const char *newline[] = {"-o", "lan\nwan", "-j", "ACCEPT"};
+    const char *carriage[] = {"-o", "lan\rwan", "-j", "ACCEPT"};
+    const char *valid[] = {"-o", "eth0.42", "-j", "ACCEPT"};
+    ASSERT_EQ(MT_ERR_INVAL, mt_ipt_append(ipt, "filter", "MT_SAFE", newline, 4));
+    ASSERT_EQ(MT_ERR_INVAL, mt_ipt_append(ipt, "filter", "MT_SAFE", carriage, 4));
+    ASSERT_EQ(MT_ERR_INVAL, mt_ipt_insert(ipt, "filter", "MT_SAFE", 1, newline, 4));
+    ASSERT_EQ(MT_ERR_INVAL, mt_ipt_delete(ipt, "filter", "MT_SAFE", carriage, 4));
+    ASSERT_EQ(MT_OK, mt_ipt_register_chain_patch(ipt, "mangle", "MT_ORDER"));
+    ASSERT_EQ(MT_ERR_INVAL, mt_ipt_append_ordered(ipt, "mangle", "MT_ORDER", 1, newline, 4));
+    ASSERT_EQ(MT_ERR_INVAL, mt_ipt_append_terminal(ipt, "mangle", "MT_ORDER", carriage, 4));
+    ASSERT_EQ(MT_OK, mt_ipt_append(ipt, "filter", "MT_SAFE", valid, 4));
+    ASSERT_EQ(MT_OK, mt_ipt_commit(ipt));
+    mt_ipt_rule_t *const *got = NULL; size_t n_got = 0;
+    ASSERT(mt_fake_ipt_get_rules(fake, "filter", "MT_SAFE", &got, &n_got));
+    ASSERT_EQ(1u, n_got); ASSERT(rule_eq_strs(got[0], valid, 4));
+    mt_ipt_free(ipt);
+    PASS();
+}
+
 /* TestPatchRemovesDuplicates */
 TEST patch_removes_duplicates(void) {
     mt_fake_ipt_t *fake = mt_fake_ipt_new(MT_IPT_PROTO_IPV4);
@@ -515,6 +538,7 @@ int main(int argc, char **argv) {
     RUN_TEST(multiple_commits_accumulate);
     RUN_TEST(ipv6_rules);
     RUN_TEST(error_on_uninitialized_chain);
+    RUN_TEST(restore_rule_parts_cannot_add_directives);
     RUN_TEST(patch_removes_duplicates);
     RUN_TEST(reconcile_prunes_only_unwanted_managed_rules);
     GREATEST_MAIN_END();

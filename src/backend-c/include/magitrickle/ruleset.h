@@ -68,6 +68,9 @@ mt_err_t mt_ruleset_enable(mt_ruleset_t *rs);
 mt_err_t mt_ruleset_reconfigure_profile(mt_ruleset_t *rs);
 bool mt_ruleset_uses_interface(const mt_ruleset_t *rs, const char *name);
 mt_err_t mt_ruleset_disable(mt_ruleset_t *rs);
+#ifdef MT_ENTWARE_KN
+mt_err_t mt_ruleset_check_detach(mt_ruleset_t *rs);
+#endif
 
 /* Re-stages this group's iptables chains for a full table rebuild without
  * writing them (the rebuild commits the whole table at once) and without
