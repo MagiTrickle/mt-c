@@ -10,7 +10,8 @@
 #define MT_UPDATE_REPO "MagiTrickle/mt-c"
 #define MT_UPDATE_API "https://api.github.com/repos/" MT_UPDATE_REPO "/releases"
 #define MT_UPDATE_WEB "https://github.com/" MT_UPDATE_REPO "/releases"
-#define MT_UPDATE_JSON_LIMIT (4U * 1024U * 1024U)
+#define MT_UPDATE_RELEASE_COUNT 100U
+#define MT_UPDATE_RELEASE_LIMIT (4U * 1024U * 1024U) /* one release, including its assets */
 #define MT_UPDATE_PACKAGE_LIMIT (64U * 1024U * 1024U)
 #define MT_UPDATE_MANIFEST_LIMIT 2048U
 #define MT_UPDATE_SIGNATURE_LIMIT 1024U
@@ -49,11 +50,18 @@ typedef struct mt_update_asset {
 bool mt_update_version_parse(const char *text, uint32_t revision, mt_update_version_t *out);
 int mt_update_version_compare(const mt_update_version_t *a, const mt_update_version_t *b);
 bool mt_update_download_host_allowed(const char *url);
+/* Stream GitHub's outer array. A partial or malformed list is never usable.
+ * The feed owns its buffers and selected release until mt_update_feed_free. */
+typedef struct mt_update_feed mt_update_feed_t;
+mt_update_feed_t *mt_update_feed_new(bool preview);
+bool mt_update_feed_write(mt_update_feed_t *feed, const char *data, size_t len);
+void mt_update_feed_free(mt_update_feed_t *feed);
+
 /* suffix is compiled target + validated local OS identity, never browser input.
  * retry permits only an equal version, never a downgrade. The caller must
  * verify it against the saved failed attempt before enabling it.
  * Returns a stable error key, or NULL on success. */
-const char *mt_update_resolve(const char *json, size_t len, bool preview,
+const char *mt_update_resolve(const mt_update_feed_t *feed,
                              const char *tag, uint64_t release_id, const char *suffix,
                              const char *installed, uint32_t installed_revision,
                              bool retry, mt_update_asset_t *out);

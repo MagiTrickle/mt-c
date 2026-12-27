@@ -596,7 +596,7 @@ static int cancel_transfer(void *ud, curl_off_t dt, curl_off_t dn, curl_off_t ut
 }
 
 typedef struct transfer {
-    char *data;
+    mt_update_feed_t *feed;
     size_t len;
     size_t limit;
     int fd;
@@ -607,17 +607,9 @@ static size_t receive(void *data, size_t size, size_t count, void *ud) {
     transfer_t *t = ud;
     if (size && count > SIZE_MAX / size) { return 0; }
     size_t len = size * count;
-    if (len > t->limit - t->len) { return 0; }
-    if (t->fd >= 0) {
-        if (!write_all(t->fd, data, len)) { return 0; }
-        mt_sha256_update(&t->hash, data, len);
-    } else {
-        char *next = realloc(t->data, t->len + len + 1);
-        if (!next) { return 0; }
-        t->data = next;
-        memcpy(t->data + t->len, data, len);
-        t->data[t->len + len] = '\0';
-    }
+    if (t->feed) { return mt_update_feed_write(t->feed, data, len) ? len : 0; }
+    if (len > t->limit - t->len || !write_all(t->fd, data, len)) { return 0; }
+    mt_sha256_update(&t->hash, data, len);
     t->len += len;
     return len;
 }
@@ -647,19 +639,31 @@ static CURL *http_client(transfer_t *t, const char *url) {
     return curl;
 }
 
-static bool fetch_metadata(transfer_t *t) {
-    /* Share the browser's bounded list, but fetch it independently at install
-     * time. Both sides select by published_at with the same channel filter. */
-    CURL *curl = http_client(t, MT_UPDATE_API "?per_page=100");
-    if (!curl) { return false; }
+static const char *fetch_metadata(const update_job_t *job, mt_update_asset_t *asset) {
+    /* Re-fetch the same list as the browser. Never trust its choice until
+     * we have validated the entire response, including the last release. */
+    const char *error = "Cannot contact GitHub; try again later";
+    transfer_t t = {.fd = -1, .feed = mt_update_feed_new(job->preview)};
+    if (!t.feed) { return error; }
+    CURL *curl = http_client(&t, MT_UPDATE_API "?per_page=100");
     struct curl_slist *headers = curl_slist_append(NULL, "Accept: application/vnd.github+json");
-    if (!headers) { curl_easy_cleanup(curl); return false; }
-    bool ok = curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers) == CURLE_OK;
-    long status = 0;
-    if (ok) { ok = curl_easy_perform(curl) == CURLE_OK && curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) == CURLE_OK && status == 200; }
+    if (curl && headers && curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "") == CURLE_OK) {
+        CURLcode code = curl_easy_perform(curl);
+        long status = 0;
+        if (curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) == CURLE_OK && status == 200) {
+            if (code == CURLE_OK) {
+                error = mt_update_resolve(t.feed, job->tag, job->release_id, job->suffix,
+                    MT_VERSION, MT_PACKAGE_REVISION, job->retry, asset);
+            } else if (code == CURLE_WRITE_ERROR) {
+                error = "Invalid release metadata";
+            }
+        }
+    }
+    if (curl) { curl_easy_cleanup(curl); }
     curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
-    return ok;
+    mt_update_feed_free(t.feed);
+    return error;
 }
 
 static bool download(const char *source, transfer_t *t) {
@@ -692,13 +696,10 @@ static void *prepare_install(void *ud) {
     char package[512] = "", manifest[512] = "", signature[512] = "";
     bool handed_off = false, temp_ready = false;
     int fd = -1;
-    transfer_t metadata = {.fd = -1, .limit = MT_UPDATE_JSON_LIMIT};
     mt_update_asset_t asset;
     set_stage("checking", NULL);
-    if (atomic_load(&stopping) || !fetch_metadata(&metadata)) { goto done; }
-    error = mt_update_resolve(metadata.data, metadata.len, job->preview, job->tag,
-        job->release_id, job->suffix, MT_VERSION, MT_PACKAGE_REVISION, job->retry, &asset);
-    free(metadata.data); metadata.data = NULL;
+    if (atomic_load(&stopping)) { goto done; }
+    error = fetch_metadata(job, &asset);
     if (error) { goto done; }
     /* Let the package manager check installation space. Download storage errors
      * are handled by write_all()/fsync(), not a guessed free-space threshold. */
@@ -775,7 +776,6 @@ done:
         if (temp_ready) { rmdir(temp); }
         set_stage("failed", atomic_load(&stopping) ? "Update preparation stopped" : error);
     }
-    free(metadata.data);
     close(job->lock);
     free(job);
     return NULL;

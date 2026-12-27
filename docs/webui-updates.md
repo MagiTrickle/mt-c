@@ -14,6 +14,15 @@ request, with GitHub rate-limit backoff; empty/error responses never display
 "Up to date". Router tokens are never sent to GitHub. Actions-only artifacts
 are not updates.
 
+Each client reads the array incrementally. The 4 MiB byte limit applies to
+**one release object**, including its assets. The first 100 objects can together
+exceed that limit. The browser keeps the two channel candidates and the daemon
+keeps one. A tie keeps the first entry. An asset's upload time never overrides
+the release publication time on mt-c. A truncated response, malformed array,
+101st entry or oversized object invalidates the entire check, even when an
+earlier object matched. Both clients still make one request each. The daemon
+asks for compression when supported and applies bounds to decompressed data.
+
 On Update, **the existing daemon** prepares the package on a background thread.
 It independently re-fetches that same release list and verifies release ID/tag,
 newer version/revision, exact build/firmware target, official download URL, size
@@ -103,6 +112,16 @@ manager; reinstalling the unpatched 0.8.5 release does not repair its updater.
 Do not replace the firmware's `/bin/sh` as a workaround.
 
 ### Legacy bootstrap and key rotation
+
+Version 0.9.3 requests the same 100 entries but still limits the **entire**
+response. Its browser counts JavaScript string units and its daemon checks
+4 MiB of bytes independently. Before the first rollout, check the size of the
+public response with the full set of packages, manifests and signatures.
+While it fits, the installed WebUI can initiate the transition. Reload the
+page after upgrading to load the new client. A 0.9.3 router that already sees
+an oversized list needs a one-time installation through a trusted package
+channel. Updating the browser alone or compressing the response cannot change
+the old daemon's limit. Do not remove signatures to make the list fit.
 
 An already deployed daemon which predates manifest verification cannot safely
 bootstrap this boundary through mutable GitHub release metadata: it cannot

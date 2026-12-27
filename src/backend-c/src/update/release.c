@@ -1,4 +1,6 @@
 #include "magitrickle/update.h"
+#include "magitrickle/bytebuf.h"
+#include "magitrickle/json.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -96,6 +98,88 @@ static bool published(const cJSON *release) {
            strlen(string(release, "published_at")) == 20;
 }
 
+/* Frame the outer array only. cJSON validates each complete object, including
+ * nested arrays and objects. Chunks may end anywhere, even inside an escape.
+ * Keep one candidate, never the entire release history. */
+struct mt_update_feed {
+    mt_bytebuf_t object;
+    cJSON *latest;
+    size_t total;
+    unsigned count, depth;
+    bool preview, quoted, escaped;
+    enum { FEED_START, FEED_FIRST, FEED_NEXT, FEED_OBJECT, FEED_AFTER, FEED_END, FEED_FAILED } state;
+};
+
+mt_update_feed_t *mt_update_feed_new(bool preview) {
+    mt_update_feed_t *feed = calloc(1, sizeof(*feed));
+    if (feed) {
+        feed->preview = preview;
+        mt_bytebuf_init_bounded(&feed->object, MT_UPDATE_RELEASE_LIMIT);
+    }
+    return feed;
+}
+
+void mt_update_feed_free(mt_update_feed_t *feed) {
+    if (!feed) { return; }
+    mt_bytebuf_free(&feed->object);
+    cJSON_Delete(feed->latest);
+    free(feed);
+}
+
+static bool consider_release(mt_update_feed_t *feed) {
+    cJSON *item = mt_json_parse_document((const char *)feed->object.data, feed->object.len);
+    feed->object.len = 0;
+    if (!item) { return false; }
+    if (published(item) &&
+        (feed->preview || cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(item, "prerelease"))) &&
+        (!feed->latest || strcmp(string(item, "published_at"), string(feed->latest, "published_at")) > 0)) {
+        cJSON_Delete(feed->latest);
+        feed->latest = item;
+    } else {
+        cJSON_Delete(item);
+    }
+    return true;
+}
+
+bool mt_update_feed_write(mt_update_feed_t *feed, const char *data, size_t len) {
+    /* Also bound whitespace outside the release objects. */
+    const size_t max_bytes = MT_UPDATE_RELEASE_COUNT * MT_UPDATE_RELEASE_LIMIT + 1024U;
+    if (!feed || feed->state == FEED_FAILED) { return false; }
+    if (!data || len > max_bytes - feed->total) { goto invalid; }
+    feed->total += len;
+    size_t start = 0;
+    for (size_t i = 0; i < len; i++) {
+        char ch = data[i];
+        if (feed->state != FEED_OBJECT) {
+            if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') { continue; }
+            if (feed->state == FEED_START && ch == '[') { feed->state = FEED_FIRST; }
+            else if ((feed->state == FEED_FIRST || feed->state == FEED_AFTER) && ch == ']') { feed->state = FEED_END; }
+            else if (feed->state == FEED_AFTER && ch == ',') { feed->state = FEED_NEXT; }
+            else if ((feed->state == FEED_FIRST || feed->state == FEED_NEXT) && ch == '{') {
+                if (++feed->count > MT_UPDATE_RELEASE_COUNT) { goto invalid; }
+                feed->state = FEED_OBJECT;
+                start = i;
+            } else { goto invalid; }
+            if (feed->state != FEED_OBJECT) { continue; }
+        }
+        if (feed->escaped) { feed->escaped = false; }
+        else if (feed->quoted && ch == '\\') { feed->escaped = true; }
+        else if (ch == '"') { feed->quoted = !feed->quoted; }
+        else if (!feed->quoted && ch == '{') { feed->depth++; }
+        else if (!feed->quoted && ch == '}' && --feed->depth == 0) {
+            if (mt_bytebuf_append(&feed->object, data + start, i + 1 - start) != MT_OK ||
+                !consider_release(feed)) { goto invalid; }
+            feed->state = FEED_AFTER;
+        }
+    }
+    if (feed->state == FEED_OBJECT &&
+        mt_bytebuf_append(&feed->object, data + start, len - start) != MT_OK) { goto invalid; }
+    return true;
+invalid:
+    feed->state = FEED_FAILED;
+    return false;
+}
+
 static bool asset_metadata(const cJSON *asset, size_t limit, char sha256[65], size_t *size) {
     const char *digest = string(asset, "digest");
     const cJSON *value = cJSON_GetObjectItemCaseSensitive(asset, "size");
@@ -184,7 +268,7 @@ static bool release_manifest(mt_update_asset_t *out, const char *suffix, bool pr
     return true;
 }
 
-const char *mt_update_resolve(const char *json, size_t len, bool preview,
+const char *mt_update_resolve(const mt_update_feed_t *feed,
                              const char *tag, uint64_t release_id, const char *suffix,
                              const char *installed, uint32_t installed_revision,
                              bool retry, mt_update_asset_t *out) {
@@ -195,95 +279,69 @@ const char *mt_update_resolve(const char *json, size_t len, bool preview,
     if (!mt_update_version_parse(tag, 1, &target) || target.development) { return "Invalid release tag"; }
     int comparison = mt_update_version_compare(&target, &current);
     if (comparison < 0 || (comparison == 0 && !retry)) { return "No newer version"; }
-    if (!json || !len || len > MT_UPDATE_JSON_LIMIT || memchr(json, '\0', len)) { return "Invalid release metadata"; }
-    cJSON *root = cJSON_ParseWithLength(json, len);
-    if (!root) { return "Invalid release metadata"; }
-    const char *error = "Release changed; check again";
-    const cJSON *release = NULL;
-    /* Same bounded list and published_at policy as the browser, for BOTH
-     * channels. /latest's designation is not necessarily this selection. */
-    if (cJSON_IsArray(root)) {
-        const cJSON *item;
-        cJSON_ArrayForEach(item, root) {
-            if (published(item) && (preview || cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(item, "prerelease"))) &&
-                (!release || strcmp(string(item, "published_at"), string(release, "published_at")) > 0)) {
-                release = item;
-            }
-        }
-    }
+    if (!feed || feed->state != FEED_END) { return "Invalid release metadata"; }
+    const cJSON *release = feed->latest;
     const cJSON *id = cJSON_GetObjectItemCaseSensitive(release, "id");
     if (!release || strcmp(string(release, "tag_name"), tag) || !cJSON_IsNumber(id) ||
-        release_id == 0 || release_id > UINT64_C(9007199254740991) || id->valuedouble != (double)release_id) { goto done; }
+        release_id == 0 || release_id > UINT64_C(9007199254740991) || id->valuedouble != (double)release_id) { return "Release changed; check again"; }
     memset(out, 0, sizeof(*out));
     snprintf(out->tag, sizeof(out->tag), "%s", tag);
     snprintf(out->version, sizeof(out->version), "%s", target.base);
     out->revision = target.revision;
     char expected[256], alternate[256];
     int n = snprintf(expected, sizeof(expected), "mt-c_%s-%u_%s", target.base, target.revision, suffix);
-    if (n < 0 || (size_t)n >= sizeof(expected)) { error = "Unsupported build target"; goto done; }
+    if (n < 0 || (size_t)n >= sizeof(expected)) { return "Unsupported build target"; }
     snprintf(alternate, sizeof(alternate), "mt-c_%s-r%u_%s", target.base, target.revision, suffix);
     const cJSON *assets = cJSON_GetObjectItemCaseSensitive(release, "assets");
     const cJSON *asset, *selected = NULL;
-    error = "No compatible package";
-    if (!cJSON_IsArray(assets)) { goto done; }
+    if (!cJSON_IsArray(assets)) { return "No compatible package"; }
     cJSON_ArrayForEach(asset, assets) {
         const char *name = string(asset, "name");
         bool apk = strlen(suffix) > 4 && strcmp(suffix + strlen(suffix) - 4, ".apk") == 0;
         if (strcmp(name, expected) && (!apk || strcmp(name, alternate))) { continue; }
-        if (selected) { error = "Ambiguous package assets"; goto done; }
+        if (selected) { return "Ambiguous package assets"; }
         selected = asset;
     }
-    if (!selected) { goto done; }
-    error = "Package verification metadata missing";
-    if (!asset_metadata(selected, MT_UPDATE_PACKAGE_LIMIT, out->sha256, &out->size)) { goto done; }
+    if (!selected) { return "No compatible package"; }
+    if (!asset_metadata(selected, MT_UPDATE_PACKAGE_LIMIT, out->sha256, &out->size)) { return "Package verification metadata missing"; }
     snprintf(out->name, sizeof(out->name), "%s", string(selected, "name"));
     snprintf(out->url, sizeof(out->url), MT_UPDATE_WEB "/download/%s/%s", tag, out->name);
-    error = "Invalid package URL";
-    if (strcmp(out->url, string(selected, "browser_download_url"))) { goto done; }
+    if (strcmp(out->url, string(selected, "browser_download_url"))) { return "Invalid package URL"; }
 
     const cJSON *prerelease = cJSON_GetObjectItemCaseSensitive(release, "prerelease");
     if (!release_manifest(out, suffix, cJSON_IsTrue(prerelease))) {
-        error = "Unsupported build target"; goto done;
+        return "Unsupported build target";
     }
     char manifest_name[sizeof(out->name) + 10];
     char signature_name[sizeof(out->name) + 14];
     n = snprintf(manifest_name, sizeof(manifest_name), "%s.manifest", out->name);
-    if (n < 0 || (size_t)n >= sizeof(manifest_name)) { error = "Unsupported build target"; goto done; }
+    if (n < 0 || (size_t)n >= sizeof(manifest_name)) { return "Unsupported build target"; }
     n = snprintf(signature_name, sizeof(signature_name), "%s.sig", manifest_name);
-    if (n < 0 || (size_t)n >= sizeof(signature_name)) { error = "Unsupported build target"; goto done; }
+    if (n < 0 || (size_t)n >= sizeof(signature_name)) { return "Unsupported build target"; }
     const cJSON *manifest = NULL, *signature = NULL;
     cJSON_ArrayForEach(asset, assets) {
         const char *name = string(asset, "name");
         if (!strcmp(name, manifest_name)) {
-            if (manifest) { error = "Ambiguous package manifests"; goto done; }
+            if (manifest) { return "Ambiguous package manifests"; }
             manifest = asset;
         } else if (!strcmp(name, signature_name)) {
-            if (signature) { error = "Ambiguous package manifest signatures"; goto done; }
+            if (signature) { return "Ambiguous package manifest signatures"; }
             signature = asset;
         }
     }
-    error = "Package manifest missing";
-    if (!manifest) { goto done; }
-    error = "Package manifest metadata missing";
+    if (!manifest) { return "Package manifest missing"; }
     if (!asset_metadata(manifest, MT_UPDATE_MANIFEST_LIMIT,
                         out->manifest_sha256, &out->manifest_size) ||
-        out->manifest_size != out->manifest_length) { goto done; }
+        out->manifest_size != out->manifest_length) { return "Package manifest metadata missing"; }
     snprintf(out->manifest_url, sizeof(out->manifest_url),
              MT_UPDATE_WEB "/download/%s/%s", tag, manifest_name);
-    error = "Invalid package manifest URL";
-    if (strcmp(out->manifest_url, string(manifest, "browser_download_url"))) { goto done; }
-    error = "Package manifest signature missing";
-    if (!signature) { goto done; }
-    error = "Package manifest signature metadata missing";
+    if (strcmp(out->manifest_url, string(manifest, "browser_download_url"))) { return "Invalid package manifest URL"; }
+    if (!signature) { return "Package manifest signature missing"; }
     if (!asset_metadata(signature, MT_UPDATE_SIGNATURE_LIMIT,
                         out->manifest_signature_sha256,
-                        &out->manifest_signature_size)) { goto done; }
+                        &out->manifest_signature_size)) { return "Package manifest signature metadata missing"; }
     snprintf(out->manifest_signature_url, sizeof(out->manifest_signature_url),
              MT_UPDATE_WEB "/download/%s/%s", tag, signature_name);
-    error = "Invalid package manifest signature URL";
-    if (strcmp(out->manifest_signature_url, string(signature, "browser_download_url"))) { goto done; }
-    error = NULL;
-done:
-    cJSON_Delete(root);
-    return error;
+    if (strcmp(out->manifest_signature_url, string(signature, "browser_download_url"))) { return "Invalid package manifest signature URL"; }
+    return NULL;
 }

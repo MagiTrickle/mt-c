@@ -5759,3 +5759,16 @@ from release publication access. Deployed legacy devices require a trusted
 out-of-band first install. Key rotation uses an
 old-key-signed transition package which installs the new key before subsequent
 releases switch signers.
+
+## Streaming GitHub release discovery (2026-12-27)
+
+Amends D-74 and D-77 for the expansion from one to three assets per target.
+Keep the same single request for up to 100 releases, memory-only channel
+selection, independent recheck and publication-time ordering. Both clients
+now frame complete objects across network chunks and apply the 4 MiB bound
+per object. Only the channel winners survive processing. Neither client may
+use a prefix of a malformed or interrupted list. The browser ignores updated
+asset timestamps for mt-c, matching the installer's publication clock.
+This changes no router API, manifest, package size limit or trust policy.
+Already installed 0.9.3 code retains its whole-list limit on the first hop.
+See [WebUI updates](../webui-updates.md) for migration and initial trust.

@@ -73,6 +73,18 @@ static cJSON *fixture(const char *tag, const char *suffix, const char *date, boo
     return release;
 }
 
+static const char *resolve_json(const char *json, size_t len, bool preview,
+                                const char *tag, uint64_t id, const char *suffix,
+                                const char *installed, uint32_t revision,
+                                bool retry, mt_update_asset_t *out) {
+    mt_update_feed_t *feed = mt_update_feed_new(preview);
+    assert(feed);
+    mt_update_feed_write(feed, json, len);
+    const char *error = mt_update_resolve(feed, tag, id, suffix, installed, revision, retry, out);
+    mt_update_feed_free(feed);
+    return error;
+}
+
 static const char *resolve(cJSON *root, bool preview, const char *tag, const char *suffix, mt_update_asset_t *out) {
     /* Both channels now consume the same release-list response. */
     cJSON *list = cJSON_IsArray(root) ? NULL : cJSON_CreateArray();
@@ -80,9 +92,87 @@ static const char *resolve(cJSON *root, bool preview, const char *tag, const cha
     char *json = cJSON_PrintUnformatted(list ? list : root);
     cJSON_Delete(list);
     assert(json);
-    const char *error = mt_update_resolve(json, strlen(json), preview, tag, 100, suffix, "0.8.2.2", 1, false, out);
+    const char *error = resolve_json(json, strlen(json), preview, tag, 100, suffix, "0.8.2.2", 1, false, out);
     free(json);
     return error;
+}
+
+static const char *finish(const mt_update_feed_t *feed, const char *suffix) {
+    mt_update_asset_t out;
+    return mt_update_resolve(feed, "0.8.3", 100, suffix, "0.8.2.2", 1, false, &out);
+}
+
+static void stream_checks(const char *suffix) {
+    cJSON *entry = fixture("0.8.3", suffix, "2026-10-09T00:00:00Z", false);
+    cJSON_AddStringToObject(entry, "body", "Обновление 😀 },{ ] [{ \" \\\\ \\\" }");
+    char *candidate = cJSON_PrintUnformatted(entry);
+    cJSON_Delete(entry);
+    assert(candidate);
+
+    /* A list over 4 MiB with the newest publication last. Never accept a
+     * candidate from a prefix, even when its complete object has arrived. */
+    mt_update_feed_t *feed = mt_update_feed_new(false);
+    CHECK(mt_update_feed_write(feed, " \n[", 3));
+    char *padding = malloc(48 * 1024 + 1);
+    assert(padding);
+    memset(padding, 'x', 48 * 1024);
+    padding[48 * 1024] = 0;
+    entry = fixture("2.0.0", suffix, "2026-10-01T00:00:00Z", false);
+    cJSON_AddStringToObject(entry, "body", padding);
+    free(padding);
+    char *older = cJSON_PrintUnformatted(entry);
+    cJSON_Delete(entry);
+    assert(older && 99 * strlen(older) > 4U * 1024U * 1024U);
+    for (unsigned i = 0; i < 99; i++) {
+        CHECK(mt_update_feed_write(feed, older, strlen(older)));
+        CHECK(mt_update_feed_write(feed, ",\r\n", 3));
+    }
+    free(older);
+    for (const char *ch = candidate; *ch; ch++) { assert(mt_update_feed_write(feed, ch, 1)); }
+    CHECK(finish(feed, suffix) != NULL);
+    CHECK(mt_update_feed_write(feed, "]\t", 2));
+    CHECK(finish(feed, suffix) == NULL);
+    CHECK(!mt_update_feed_write(feed, "[]", 2));
+    CHECK(finish(feed, suffix) != NULL);
+    mt_update_feed_free(feed);
+
+    const char *tails[] = {",]", ",null]", ",{bad}]", "{}]", ",{\"body\":\"\\u0000\"}]",
+                           ",{\"body\":\"unfinished}", "] extra", "]\n["};
+    for (size_t i = 0; i < sizeof(tails) / sizeof(tails[0]); i++) {
+        feed = mt_update_feed_new(false);
+        CHECK(mt_update_feed_write(feed, "[", 1));
+        CHECK(mt_update_feed_write(feed, candidate, strlen(candidate)));
+        mt_update_feed_write(feed, tails[i], strlen(tails[i]));
+        CHECK(finish(feed, suffix) != NULL);
+        mt_update_feed_free(feed);
+    }
+    feed = mt_update_feed_new(false);
+    CHECK(mt_update_feed_write(feed, "[", 1));
+    for (unsigned i = 0; i < 100; i++) { assert(mt_update_feed_write(feed, "{},", 3)); }
+    CHECK(!mt_update_feed_write(feed, candidate, strlen(candidate)));
+    CHECK(!mt_update_feed_write(feed, "]", 1));
+    CHECK(finish(feed, suffix) != NULL);
+    mt_update_feed_free(feed);
+
+    /* Count the braces too. An oversized item must fail even if it is a draft. */
+    const char prefix[] = "{\"draft\":true,\"body\":\"";
+    size_t length = MT_UPDATE_RELEASE_LIMIT - (sizeof(prefix) - 1) - 2;
+    padding = malloc(length + 1);
+    assert(padding);
+    memset(padding, 'z', length + 1);
+    for (size_t extra = 0; extra <= 1; extra++) {
+        feed = mt_update_feed_new(false);
+        CHECK(mt_update_feed_write(feed, "[", 1));
+        CHECK(mt_update_feed_write(feed, candidate, strlen(candidate)));
+        CHECK(mt_update_feed_write(feed, ",", 1));
+        CHECK(mt_update_feed_write(feed, prefix, sizeof(prefix) - 1));
+        CHECK(mt_update_feed_write(feed, padding, length + extra));
+        CHECK(mt_update_feed_write(feed, "\"}]", 3) == (extra == 0));
+        CHECK((finish(feed, suffix) == NULL) == (extra == 0));
+        mt_update_feed_free(feed);
+    }
+    free(padding);
+    free(candidate);
 }
 
 int main(void) {
@@ -199,9 +289,9 @@ int main(void) {
     CHECK(resolve(release, false, "0.8.3", "openwrt-24.10.4_aarch64_cortex-a53.ipk", &out) == NULL);
     CHECK(resolve(release, false, "0.8.3", "openwrt-25.12.5_aarch64_cortex-a53.apk", &out) != NULL);
     cJSON_Delete(release);
-    CHECK(mt_update_resolve("{", 1, false, "0.8.3", 100, suffix, "0.8.2.2", 1, false, &out) != NULL);
-    CHECK(mt_update_resolve("{}", 2, false, "0.8.3", 100, suffix, "0.8.4", 1, false, &out) != NULL);
-    CHECK(mt_update_resolve("{}", 2, false, "0.8.3", 100, suffix, "unattached", 1, false, &out) != NULL);
+    CHECK(resolve_json("{", 1, false, "0.8.3", 100, suffix, "0.8.2.2", 1, false, &out) != NULL);
+    CHECK(resolve_json("{}", 2, false, "0.8.3", 100, suffix, "0.8.4", 1, false, &out) != NULL);
+    CHECK(resolve_json("{}", 2, false, "0.8.3", 100, suffix, "unattached", 1, false, &out) != NULL);
     /* Later publication, not highest SemVer or GitHub's /latest designation. */
     list = cJSON_CreateArray();
     cJSON_AddItemToArray(list, fixture("2.0.0", suffix, "2026-10-01T00:00:00Z", false));
@@ -223,22 +313,23 @@ int main(void) {
     CHECK(resolve(list, true, "0.8.3", suffix, &out) == NULL);
     char *json = cJSON_PrintUnformatted(list);
     CHECK(json != NULL);
-    CHECK(mt_update_resolve(json, strlen(json), false, "0.8.3", 100, suffix,
+    CHECK(resolve_json(json, strlen(json), false, "0.8.3", 100, suffix,
                             "0.8.3_pre20261008140000", 1, false, &out) == NULL);
-    CHECK(mt_update_resolve(json, strlen(json), false, "0.8.3_pre20261009140000", 100, suffix,
+    CHECK(resolve_json(json, strlen(json), false, "0.8.3_pre20261009140000", 100, suffix,
                             "0.8.2.2", 1, false, &out) != NULL);
-    CHECK(mt_update_resolve(json, strlen(json), false, "0.8.3", 100, suffix,
+    CHECK(resolve_json(json, strlen(json), false, "0.8.3", 100, suffix,
                             "0.8.3", 1, false, &out) != NULL);
-    CHECK(mt_update_resolve(json, strlen(json), false, "0.8.3", 100, suffix,
+    CHECK(resolve_json(json, strlen(json), false, "0.8.3", 100, suffix,
                             "0.8.3", 1, true, &out) == NULL);
-    CHECK(mt_update_resolve(json, strlen(json), false, "0.8.3", 100, suffix,
+    CHECK(resolve_json(json, strlen(json), false, "0.8.3", 100, suffix,
                             "0.8.4", 1, true, &out) != NULL);
-    CHECK(mt_update_resolve(json, strlen(json), false, "0.8.3", 100, suffix,
+    CHECK(resolve_json(json, strlen(json), false, "0.8.3", 100, suffix,
                             "0.8.3", 2, true, &out) != NULL);
-    CHECK(mt_update_resolve(json, strlen(json), false, "0.8.3", 101, suffix,
+    CHECK(resolve_json(json, strlen(json), false, "0.8.3", 101, suffix,
                             "0.8.3", 1, true, &out) != NULL);
     free(json);
     cJSON_Delete(list);
+    stream_checks(suffix);
     printf("%u update release checks passed\n", checks);
     return 0;
 }
