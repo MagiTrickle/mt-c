@@ -130,19 +130,38 @@ reconfigure() {
   killall -$SIGNAL $PROC 2>/dev/null
 }
 
-# Require both hooks before a restart can stop a working daemon.
-if [ "${MT_KN_EGRESS_GUARD:-0}" = 1 ] && { [ "$ACTION" = start ] || [ "$ACTION" = restart ]; }; then
+has_raw_out() {
+  "${1}tables" -t raw_out -S POSTROUTING >/dev/null 2>&1
+}
+
+configure_egress_guard() {
+  case "${MT_KN_EGRESS_GUARD:-auto}" in
+    0) return 0 ;;
+    1|auto) ;;
+    *) echo "MT_KN_EGRESS_GUARD must be auto, 0 or 1" >&2; return 1 ;;
+  esac
+
   for family in ip ip6; do
-    names="/proc/net/${family}_tables_names"
-    if ! grep -qx raw_out "$names" 2>/dev/null; then
-      insmod "/lib/modules/$(uname -r)/${family}table_raw.ko" || :
-      if ! grep -qx raw_out "$names" 2>/dev/null; then
-        echo "Missing Keenetic raw_out table for $family" >&2
-        exit 1
+    has_raw_out "$family" && continue
+    insmod "/lib/modules/$(uname -r)/${family}table_raw.ko" 2>/dev/null || :
+    if ! has_raw_out "$family"; then
+      reason="${family}tables raw_out POSTROUTING unavailable"
+      if [ "${MT_KN_EGRESS_GUARD:-auto}" = 1 ]; then
+        echo "$reason" >&2
+        return 1
       fi
+      logger "$DESC egress guard disabled: $reason"
+      export MT_KN_EGRESS_GUARD=0
+      return 0
     fi
   done
-fi
+  export MT_KN_EGRESS_GUARD=1
+}
+
+# Probe both hooks before restart can stop a working daemon.
+case "$ACTION" in
+  start|restart) configure_egress_guard || exit 1 ;;
+esac
 
 for PROC in $PROCS; do
   case $ACTION in

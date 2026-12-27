@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run the Keenetic init script with isolated process-command fixtures.
 
-Only its PATH is redirected. The pidof/killall/daemon fixtures model process
-state and record service actions; they never inspect or signal host services.
+Its PATH redirects process, firewall and module commands to fixtures.
+They record service actions without inspecting or signalling host services.
 The sleep and uptime fixtures make the production polling loops run quickly.
 """
 
@@ -30,7 +30,17 @@ class EntwareInitTest(unittest.TestCase):
         self.addCleanup((self.directory / "finished").touch)
         self.bin = self.directory / "bin"
         self.bin.mkdir()
+        tables = '''#!/bin/sh
+[ "$*" = "-t raw_out -S POSTROUTING" ] || exit 2
+[ -f "$ENTWARE_INIT_TEST_ROOT/${0##*/}" ]
+'''
         scripts = {
+            "iptables": tables,
+            "ip6tables": tables,
+            "insmod": '''#!/bin/sh
+[ "${1##*/}" = ip6table_raw.ko ] && [ -f "$ENTWARE_INIT_TEST_ROOT/module" ] || exit 1
+touch "$ENTWARE_INIT_TEST_ROOT/ip6tables"
+''',
             "pidof": '''#!/bin/sh
 [ "$1" = magitrickled ] || exit 2
 [ -f "$ENTWARE_INIT_TEST_ROOT/running" ] || exit 1
@@ -44,6 +54,7 @@ rm -f "$ENTWARE_INIT_TEST_ROOT/running"
 ''',
             "magitrickled": '''#!/bin/sh
 printf 'start\\n' >> "$ENTWARE_INIT_TEST_ROOT/actions"
+echo "${MT_KN_EGRESS_GUARD:-0}" > "$ENTWARE_INIT_TEST_ROOT/guard"
 printf '%s\\n' "$@" > "$ENTWARE_INIT_TEST_ROOT/daemon-args"
 [ "${ENTWARE_INIT_DAEMON_FAIL:-0}" = 1 ] && exit 1
 touch "$ENTWARE_INIT_TEST_ROOT/running"
@@ -106,7 +117,10 @@ exec /bin/sleep 0.02
         self.script = self.directory / "S99magitrickle"
         self.script.write_text(script)
         (self.directory / "clock").write_text("301\n")
+        for file in ("actions", "iptables", "ip6tables"):
+            (self.directory / file).touch()
         self.env = dict(os.environ, ENTWARE_INIT_TEST_ROOT=str(self.directory))
+        self.env.pop("MT_KN_EGRESS_GUARD", None)
         self.env.pop("ENTWARE_INIT_STOP_FAIL", None)
         self.env.pop("ENTWARE_INIT_READY_AT", None)
         self.env.pop("ENTWARE_INIT_CLOCK_STEP", None)
@@ -154,6 +168,46 @@ exec /bin/sleep 0.02
 
     def restart(self, **kwargs):
         return self.service_action("restart", **kwargs)
+
+    def test_guard_enabled_by_default_with_both_hooks(self):
+        result, _ = self.service_action("start", running=False)
+        self.assertEqual(0, result.returncode, result.stdout)
+        self.assertEqual("1", (self.directory / "guard").read_text().strip())
+
+    def test_guard_loads_missing_module_on_restart(self):
+        (self.directory / "ip6tables").unlink()
+        (self.directory / "module").touch()
+        result, _ = self.restart(running=True)
+        self.assertEqual(0, result.returncode, result.stdout)
+        self.assertEqual("1", (self.directory / "guard").read_text().strip())
+
+    def test_missing_hook_disables_guard_for_both_families(self):
+        (self.directory / "iptables").unlink()
+        result, _ = self.restart(running=True)
+        self.assertEqual(0, result.returncode, result.stdout)
+        self.assertEqual("0", (self.directory / "guard").read_text().strip())
+
+    def test_required_guard_fails_before_stopping_running_daemon(self):
+        (self.directory / "ip6tables").unlink()
+        self.env["MT_KN_EGRESS_GUARD"] = "1"
+        result, actions = self.restart(running=True)
+        self.assertNotEqual(0, result.returncode, result.stdout)
+        self.assertIn("raw_out", result.stdout)
+        self.assertEqual([], actions)
+        self.assertTrue((self.directory / "running").exists())
+
+    def test_guard_opt_out(self):
+        self.env["MT_KN_EGRESS_GUARD"] = "0"
+        result, _ = self.restart(running=True)
+        self.assertEqual(0, result.returncode, result.stdout)
+        self.assertEqual("0", (self.directory / "guard").read_text().strip())
+
+    def test_invalid_guard_mode_leaves_running_daemon_alone(self):
+        self.env["MT_KN_EGRESS_GUARD"] = "invalid"
+        result, actions = self.restart(running=True)
+        self.assertNotEqual(0, result.returncode, result.stdout)
+        self.assertIn("MT_KN_EGRESS_GUARD", result.stdout)
+        self.assertEqual([], actions)
 
     def test_failed_stop_cannot_report_restart_success_or_attempt_start(self):
         result, actions = self.restart(running=True, stop_fails=True)

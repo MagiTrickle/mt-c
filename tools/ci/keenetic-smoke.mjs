@@ -155,6 +155,8 @@ async function routing(pid, mode) {
       return found[0];
     }
     once("-A PREROUTING -j MT_DNSOR");
+    once("-A POSTROUTING -j MT_EGRESS");
+    once(`-A MT_EGRESS -m set --match-set mt_${id}_${family} dst -g MT_${id}`);
     once(`-A FORWARD -j MT_${id}`);
     once(`-A POSTROUTING -j MT_${id}`);
     once(`-A ${mode ? "MT_POLICY_RULES" : "PREROUTING"} -j MT_${id}`);
@@ -162,6 +164,7 @@ async function routing(pid, mode) {
       once(`-A MT_${id} -m set --match-set mt_${id}_${family} dst -j ${target} `);
     }
     for (const proto of ["tcp", "udp"]) {
+      once(`-A POSTROUTING -p ${proto} -m multiport --ports 53 -j MT_DNSOR`);
       assert(rules.some(line => line.startsWith("-A MT_DNSOR ") &&
         line.includes(`-p ${proto} `) && line.includes("--dport 53 -j DNAT --to-destination :3553")));
     }

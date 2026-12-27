@@ -5661,12 +5661,17 @@ KN-1910 this leaves the deleted daemon and its firewall rules active.
 Stop a running daemon on removal only. Upgrades keep the single postinst
 restart and offline installs leave the host untouched.
 
-## Experimental Keenetic egress guard (2026-12-27)
+## Keenetic egress guard (2026-12-27)
 
-Local experiment, off by default. With `MT_KN_EGRESS_GUARD=1` the Entware
-Keenetic init script requires both firmware `raw_out` hooks. Check the winning
-group's mark and output interface after routing, preserve the connection
-mark on replies and reconcile missing owned lookup rules on netlink events.
+The Keenetic init script enables the guard when both iptables and ip6tables
+can read `raw_out` POSTROUTING. It tries loading missing raw modules first.
+If either hook is unavailable, startup logs a warning and continues without
+the guard. Set `MT_KN_EGRESS_GUARD=1` to require both hooks before starting
+or stopping a running daemon for restart, or `0` to opt out.
+
+Check the winning group's mark and output interface after routing, preserve
+the connection mark on replies and reconcile missing owned lookup rules on
+netlink events.
 Unchanged routes can retain their sets during configuration reload.
 
 In proxy mode suppress DNS replies from unexpected listeners. For full
@@ -5678,7 +5683,7 @@ This depends on the firmware retaining the hook and sets. Accelerated
 connections established before classification, topology changes and process
 restarts can still bypass the guard. This is not a general VPN kill switch.
 
-## Experimental group detach check (2026-12-27)
+## Guarded group detach check (2026-12-27)
 
 For a single group DELETE or route-changing PUT, serialize teardown with
 the netfilter committer. In guarded mode, first compare each kernel set's
