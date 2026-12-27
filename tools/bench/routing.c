@@ -479,6 +479,32 @@ static void subscription_edit(size_t iterations)
 }
 #endif
 
+/* Measure the worker's parse separately from reconciliation and network I/O. */
+static void parse_subscription(size_t iterations)
+{
+    const size_t n = 100000, cap = n * 32;
+    char *text = malloc(cap);
+    CHECK(text);
+    size_t off = 0;
+    for (size_t i = 0; i < n; i++) {
+        int len = snprintf(text + off, cap - off, "host%zu.example.org\r\n", i);
+        CHECK(len > 0 && (size_t)len < cap - off);
+        off += (size_t)len;
+    }
+    begin();
+    for (size_t i = 0; i < iterations; i++) {
+        mt_sub_rule_t **rules;
+        size_t count;
+        CHECK(mt_sub_parse_rules(text, &rules, &count) == MT_OK && count == n);
+        CHECK(!strcmp(rules[0]->rule, "host0.example.org"));
+        CHECK(!strcmp(rules[n - 1]->rule, "host99999.example.org"));
+        CHECK(!strcmp(rules[n - 1]->type, MT_RULE_NAMESPACE));
+        mt_sub_rules_free(rules, count);
+    }
+    end();
+    free(text);
+}
+
 static void refresh(size_t iterations, bool reverse)
 {
     const size_t n = 100000;
@@ -504,6 +530,46 @@ static void refresh(size_t iterations, bool reverse)
         CHECK(mt_id_equal(r->id, sub->rules[i]->id) && r->enable == sub->rules[i]->enable);
     }
     mt_sub_rules_free(fresh, n);
+    mt_subscription_free(sub);
+}
+
+/* A refresh keeps the previous route group alive for rollback. */
+static void route_refresh(size_t iterations, const char *mode)
+{
+    mt_subscription_t *sub = subscription_fixture(100000, NULL, false);
+    if (strcmp(mode, "routes")) {
+        for (size_t i = 1; i < sub->n_rules; i += 2) {
+            char text[64];
+            bool keyword = i % 10 == 1;
+            snprintf(text, sizeof(text), "%s,host%zu.example.org",
+                     keyword ? "DOMAIN-KEYWORD" : "DOMAIN-SUFFIX", i);
+            CHECK(mt_strset(&sub->rules[i]->rule, text) == MT_OK);
+            if (keyword) { CHECK(mt_strset(&sub->rules[i]->type, MT_RULE_WILDCARD) == MT_OK); }
+        }
+    }
+    mt_group_t *live = mt_sub_runtime_group(sub);
+    CHECK(live);
+    bool empty = !strcmp(mode, "routesempty");
+    mt_cache_t *cache = mt_cache_create(0);
+    CHECK(cache);
+    begin();
+    for (size_t k = 0; k < iterations; k++) {
+        if (empty) {
+            mt_ruleset_t rs = {.group = live};
+            new4_list_t v4 = {0};
+            new6_list_t v6 = {0};
+            mt_err_t err;
+            sync_build_new_lists(&rs, cache, 1000, &v4, &v6, &err);
+            CHECK(err == MT_OK && !v4.n && !v6.n);
+            continue;
+        }
+        mt_group_t *next = mt_sub_runtime_group(sub);
+        CHECK(next && same_group(live, next));
+        mt_group_free(next);
+    }
+    end();
+    mt_cache_destroy(cache);
+    mt_group_free(live);
     mt_subscription_free(sub);
 }
 
@@ -665,12 +731,16 @@ int main(int argc, char **argv)
     CHECK(iterations > 0 && iterations <= 10000000);
     if (!strncmp(mode, "watch", 5)) {
         watches(iterations, strtoul(mode + 5, NULL, 10));
+    } else if (!strcmp(mode, "routes") || !strcmp(mode, "routesmixed") || !strcmp(mode, "routesempty")) {
+        route_refresh(iterations, mode);
     } else if (!strcmp(mode, "wire")) {
         wire_pair(iterations);
     } else if (!strcmp(mode, "name") || !strcmp(mode, "escaped")) {
         present_name(iterations, !strcmp(mode, "escaped"));
     } else if (!strcmp(mode, "cache") || !strcmp(mode, "aliases")) {
         cache_cycle(iterations, !strcmp(mode, "aliases"));
+    } else if (!strcmp(mode, "subparse")) {
+        parse_subscription(iterations);
     } else if (!strcmp(mode, "refresh") || !strcmp(mode, "reordered")) {
         refresh(iterations, !strcmp(mode, "reordered"));
     } else if (!strcmp(mode, "hosts") || !strcmp(mode, "hostsedit") || !strcmp(mode, "hostsbuild")) {

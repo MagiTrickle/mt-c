@@ -11,7 +11,7 @@
 #include "magitrickle/httpd.h"
 #include "magitrickle/sub_fetch.h"
 
-#define TEST_PORT 18100
+static uint16_t test_port;
 
 static void h_list(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     (void)req;
@@ -71,7 +71,7 @@ static void *loop_thread(void *ud) {
 static void add_redirect(harness_t *h, const char *path, int status, const char *location_path) {
     redirect_ud_t *r = &h->redirects[h->n_redirects++];
     r->status = status;
-    snprintf(r->location, sizeof(r->location), "http://127.0.0.1:%d%s", TEST_PORT, location_path);
+    snprintf(r->location, sizeof(r->location), "http://127.0.0.1:%d%s", test_port, location_path);
     if (strstr(location_path, "://") || location_path[0] != '/') {
         snprintf(r->location, sizeof(r->location), "%s", location_path);
     }
@@ -91,6 +91,8 @@ static harness_t *harness_start(void) {
     mt_httpd_route(h->srv, "GET", "/big", h_big, NULL);
     mt_httpd_route(h->srv, "GET", "/limit", h_big, NULL);
 
+    if (mt_httpd_listen_tcp(h->srv, "127.0.0.1", 0) != MT_OK) { return NULL; }
+    test_port = mt_httpd_tcp_port(h->srv);
     add_redirect(h, "/redirect301", 301, "/list");
     add_redirect(h, "/redirect302", 302, "/list");
     add_redirect(h, "/redirect303", 303, "/list");
@@ -115,7 +117,6 @@ static harness_t *harness_start(void) {
     add_redirect(h, "/chain_over4", 302, "/chain_over5");
     add_redirect(h, "/chain_over5", 302, "/list");
 
-    if (mt_httpd_listen_tcp(h->srv, "127.0.0.1", TEST_PORT) != MT_OK) { return NULL; }
     pthread_create(&h->thread, NULL, loop_thread, h);
     return h;
 }
@@ -130,7 +131,7 @@ static void harness_stop(harness_t *h) {
 
 static char g_url[128];
 static const char *url_for(const char *path) {
-    snprintf(g_url, sizeof(g_url), "http://127.0.0.1:%d%s", TEST_PORT, path);
+    snprintf(g_url, sizeof(g_url), "http://127.0.0.1:%d%s", test_port, path);
     return g_url;
 }
 
@@ -290,7 +291,7 @@ TEST explicit_interface_survives_redirects_and_hostname_resolution(void) {
     harness_t *h = harness_start(); ASSERT(h);
     const char *paths[] = {"/list", "/relative", "/chain_ok0"};
     for (size_t i = 0; i < sizeof(paths) / sizeof(*paths); i++) {
-        char url[128]; snprintf(url, sizeof(url), "http://localhost:%d%s", TEST_PORT, paths[i]);
+        char url[128]; snprintf(url, sizeof(url), "http://localhost:%d%s", test_port, paths[i]);
         char *body = NULL; size_t len = 0;
         ASSERT_EQ(MT_OK, mt_sub_fetch_list(url, "lo", &body, &len));
         ASSERT_STR_EQ("example.com\nexample.org", body); free(body);

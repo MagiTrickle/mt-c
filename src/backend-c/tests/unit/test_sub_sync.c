@@ -18,7 +18,7 @@
 #include "magitrickle/loop.h"
 #include "magitrickle/sub_fetch.h"
 
-#define TEST_PORT 18110
+static uint16_t test_port;
 
 typedef struct list_ud {
     const char *body;
@@ -82,7 +82,8 @@ static harness_t *harness_start(void) {
     mt_httpd_route(h->srv, "GET", "/b", h_list, &g_list_b);
     mt_httpd_route(h->srv, "GET", "/404", h_notfound, NULL);
     mt_httpd_route(h->srv, "GET", "/toggle", h_toggle, NULL);
-    if (mt_httpd_listen_tcp(h->srv, "127.0.0.1", TEST_PORT) != MT_OK) { return NULL; }
+    if (mt_httpd_listen_tcp(h->srv, "127.0.0.1", 0) != MT_OK) { return NULL; }
+    test_port = mt_httpd_tcp_port(h->srv);
     pthread_create(&h->thread, NULL, loop_thread, h);
 
     mt_app_deps_t deps = {.cfg = &h->cfg, .cache = h->cache};
@@ -103,7 +104,7 @@ static void harness_stop(harness_t *h) {
 
 static char g_url[128];
 static const char *url_for(const char *path) {
-    snprintf(g_url, sizeof(g_url), "http://127.0.0.1:%d%s", TEST_PORT, path);
+    snprintf(g_url, sizeof(g_url), "http://127.0.0.1:%d%s", test_port, path);
     return g_url;
 }
 

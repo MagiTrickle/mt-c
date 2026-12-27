@@ -30,13 +30,14 @@ FLAGS = [
 ]
 CASES = {
     "watch1": 85_000, "watch10": 85_000, "watch100": 85_000,
+    "routes": 4, "routesmixed": 4, "routesempty": 30,
     "wire": 1_000_000, "name": 2_000_000, "escaped": 15_000,
     "a": 1_500_000, "miss": 1_500_000, "multi": 300_000,
     "multiglob": 4000, "multiregex": 700, "chain": 100_000, "rotate": 32_768, "fanin": 1200,
     "cache": 5, "aliases": 4, "snapshot": 15, "domains": 15, "json": 4,
     "groups": 400_000, "journal": 600_000, "groupedit": 4, "groupfull": 3, "subedit": 4,
     "regex": 1500, "wildcard": 5000, "manual": 5000, "keyword": 5000,
-    "refresh": 4, "reordered": 4, "hosts": 2, "hostsedit": 2, "hostsbuild": 5,
+    "subparse": 1, "refresh": 4, "reordered": 4, "hosts": 2, "hostsedit": 2, "hostsbuild": 5,
     "sync": 6, "exact": 10, "static": 25,
 }
 

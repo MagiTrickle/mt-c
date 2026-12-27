@@ -14,9 +14,8 @@ with tempfile.TemporaryDirectory(prefix='mt-frontend-variants-') as tmp:
     (front / 'src').mkdir(parents=True)
     (front / 'static/mt-c').mkdir(parents=True)
     logo = front / 'static/mt-c/favicon.svg'
-    (front / 'tools').mkdir()
-    shutil.copy(REPO / 'src/frontend/tools/set-version.sh', front / 'tools')
-    selector = front / 'tools/target.ts'
+    shutil.copy(REPO / 'src/frontend/Makefile', front)
+    selector = front / 'webui.config.ts'
     selector.write_text('')
     logo.write_text('<svg/>')
     for name in ('package.json', 'bun.lock', 'bunfig.toml', 'vite.config.ts', 'tsconfig.json'):
@@ -51,6 +50,9 @@ with Path(os.environ['BUILD_LOG']).open('a') as log: log.write(str(out) + '\\n')
         version = '1.2.4 (abc1234)|true' if dev else '1.2.3|false'
         assert (out / 'index.html').read_text() == f'{expected}|{version}'
         return out
+    subprocess.run(['make', '-n', 'build_frontend', 'PKG_VERSION=1.2.3'],
+                   cwd=root, env=env, check=True, capture_output=True)
+    assert not log.exists(), 'dry run must not invoke the compiler'
     kn = build('entware', 'aarch64-3.10_kn')
     generic = build('entware', 'aarch64-3.10')
     build('openwrt', 'x86_64')

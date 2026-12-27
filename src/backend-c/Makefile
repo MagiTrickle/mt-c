@@ -18,6 +18,7 @@
 
 CROSS_COMPILE ?=
 CC       := $(CROSS_COMPILE)gcc
+AR       := $(CROSS_COMPILE)ar
 BUILD    ?= $(if $(CROSS_COMPILE),cross-$(patsubst %-,%,$(CROSS_COMPILE)),host)
 BUILDDIR := build/$(BUILD)
 MT_VERSION ?= unattached
@@ -296,217 +297,94 @@ $(BUILDDIR)/tests/support/%.o: tests/unit/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -Itests/unit -c -o $@ $<
 
-$(BUILDDIR)/tests/%: tests/unit/%.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
+# A test may include a production .c file to exercise private helpers.
+# Archive lookup pulls in only the other translation units it references.
+TEST_LIB := $(BUILDDIR)/tests/libtest.a
 
-$(BUILDDIR)/tests/test_port_remap: tests/unit/test_port_remap.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
+$(TEST_LIB): $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
+	@mkdir -p $(dir $@)
+	$(RM) $@.tmp
+	$(AR) rcs $@.tmp $^
+	mv $@.tmp $@
+
+$(BUILDDIR)/tests/%: tests/unit/%.c $(TEST_LIB)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) \
-	    -Wl,--wrap=getifaddrs -Wl,--wrap=freeifaddrs \
-	    -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
+	    $(foreach fn,$(TEST_WRAP),-Wl,--wrap=$(fn)) \
+	    -o $@ $< $(TEST_LIB) $(LDLIBS) $(DEP_LIBS)
+
+$(BUILDDIR)/tests/test_port_remap: private TEST_WRAP := getifaddrs freeifaddrs
 
 # Exercise production dispatch/lifetime code without exposing test-only APIs.
-$(BUILDDIR)/tests/test_dns_pipeline: tests/unit/test_dns_pipeline.c $(MAIN_SRC) $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) \
-	    -Wl,--wrap=mt_matcher_match -Wl,--wrap=mt_matcher_find_query \
-	    -Wl,--wrap=mt_app_find_group_by_id -Wl,--wrap=mt_app_find_subscription_ruleset_by_id \
-	    -Wl,--wrap=mt_ruleset_add_ipv4 -Wl,--wrap=mt_ruleset_add_ipv6 \
-	    -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-$(BUILDDIR)/tests/test_routing_logs: tests/unit/test_routing_logs.c $(MAIN_SRC) $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) \
-	    -Wl,--wrap=mt_app_user_group_count -Wl,--wrap=mt_app_user_group_at \
-	    -Wl,--wrap=mt_app_subscription_ruleset_count -Wl,--wrap=mt_app_subscription_ruleset_at \
-	    -Wl,--wrap=mt_app_find_group_by_id -Wl,--wrap=mt_app_find_subscription_ruleset_by_id \
-	    -Wl,--wrap=mt_ruleset_group -Wl,--wrap=mt_ruleset_runtime_enabled \
-	    -Wl,--wrap=mt_ruleset_active_interface -Wl,--wrap=mt_ruleset_contains_address \
-	    -Wl,--wrap=mt_ruleset_add_ipv4 -Wl,--wrap=mt_ruleset_add_ipv6 \
-	    -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-$(BUILDDIR)/tests/test_dns_fastpath: tests/unit/test_dns_fastpath.c src/dns/proxy.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) \
-	    -Wl,--wrap=mt_dns_msg_pack -Wl,--wrap=mt_dns_msg_parse -Wl,--wrap=send -Wl,--wrap=malloc \
-	    -Wl,--wrap=mt_loop_add_timer -Wl,--wrap=mt_loop_add_reusable_timer \
-	    -o $@ $< $(filter-out $(BUILDDIR)/src/dns/proxy.o,$(LIB_OBJS)) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-$(BUILDDIR)/tests/test_hosts_dns: tests/unit/test_hosts_dns.c src/dns/proxy.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) \
-	    -o $@ $< $(filter-out $(BUILDDIR)/src/dns/proxy.o,$(LIB_OBJS)) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
+$(BUILDDIR)/tests/test_dns_pipeline: private TEST_WRAP := \
+    mt_matcher_match mt_matcher_find_query mt_app_find_group_by_id \
+    mt_app_find_subscription_ruleset_by_id mt_ruleset_add_ipv4 mt_ruleset_add_ipv6
+$(BUILDDIR)/tests/test_routing_logs: private TEST_WRAP := \
+    mt_app_user_group_count mt_app_user_group_at mt_app_subscription_ruleset_count \
+    mt_app_subscription_ruleset_at mt_app_find_group_by_id mt_app_find_subscription_ruleset_by_id \
+    mt_ruleset_group mt_ruleset_runtime_enabled mt_ruleset_active_interface \
+    mt_ruleset_contains_address mt_ruleset_add_ipv4 mt_ruleset_add_ipv6
+$(BUILDDIR)/tests/test_dns_fastpath: private TEST_WRAP := \
+    mt_dns_msg_pack mt_dns_msg_parse send malloc mt_loop_add_timer mt_loop_add_reusable_timer
 
 # Interpose only calls from linked objects. Defining the PCRE2 symbols
 # themselves would collide with a static build of the library.
-$(BUILDDIR)/tests/test_native_no_regex: tests/unit/test_native_no_regex.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) \
-	    -Wl,--wrap=pcre2_compile_8 -Wl,--wrap=pcre2_match_8 \
-	    -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
+$(BUILDDIR)/tests/test_native_no_regex: private TEST_WRAP := pcre2_compile_8 pcre2_match_8
 
 # Exercise real queue dispatch/lifecycle with a local datagram transport and
 # injected kernel ACK/errors; ordinary unit tests need no CAP_NET_ADMIN.
-$(BUILDDIR)/tests/test_dnsqueue: tests/unit/test_dnsqueue.c src/platform/dnsqueue.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) \
-	    -Wl,--wrap=mnl_socket_open -Wl,--wrap=mnl_socket_bind \
-	    -Wl,--wrap=mnl_socket_get_fd -Wl,--wrap=mnl_socket_get_portid \
-	    -Wl,--wrap=mnl_socket_sendto -Wl,--wrap=mnl_socket_close \
-	    -Wl,--wrap=recvmsg -Wl,--wrap=uname \
-	    -o $@ $< $(filter-out $(BUILDDIR)/src/platform/dnsqueue.o,$(LIB_OBJS)) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
+$(BUILDDIR)/tests/test_dnsqueue: private TEST_WRAP := \
+    mnl_socket_open mnl_socket_bind mnl_socket_get_fd mnl_socket_get_portid mnl_socket_sendto \
+    mnl_socket_close recvmsg uname
+$(BUILDDIR)/tests/test_dns_cache: private TEST_WRAP := strdup realloc calloc malloc
+$(BUILDDIR)/tests/test_dns_stream_bounds: private TEST_WRAP := mt_loop_add_timer
+$(BUILDDIR)/tests/test_dns_stream: private TEST_WRAP := timerfd_create epoll_ctl
+$(BUILDDIR)/tests/test_dns_query_alloc: private TEST_WRAP := malloc calloc memmove realloc
+$(BUILDDIR)/tests/test_dns_observe: private TEST_WRAP := malloc calloc realloc
+$(BUILDDIR)/tests/test_dns_observer_lifecycle: private TEST_WRAP := \
+    mt_dns_observer_create mt_dns_observer_destroy
 
-$(BUILDDIR)/tests/test_loop_timer_queue: tests/unit/test_loop_timer_queue.c src/platform/loop.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -o $@ $< $(filter-out $(BUILDDIR)/src/platform/loop.o,$(LIB_OBJS)) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
+# Exercise SIGPIPE when a restore child exits between poll(POLLOUT) and write.
+# The wrapper is linker-local to this test; the daemon uses the real write().
+$(BUILDDIR)/tests/test_iptables_sigpipe: private TEST_WRAP := write
 
-$(BUILDDIR)/tests/test_dns_cache: tests/unit/test_dns_cache.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -Wl,--wrap=strdup -Wl,--wrap=realloc -Wl,--wrap=calloc -Wl,--wrap=malloc -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
+# Only the Keenetic test redirects libcurl. Generic builds must leave
+# shared update and subscription requests alone.
+ifeq ($(ENTWARE_KN),1)
+$(BUILDDIR)/tests/test_dns_keenetic: private TEST_WRAP := curl_easy_init
+endif
 
-# Include the native source to exercise shutdown with a real deferred ubus
-# notification, without adding a production-only testing API.
-$(BUILDDIR)/tests/test_dns_openwrt: tests/unit/test_dns_openwrt.c src/platform/dns_openwrt.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -o $@ $< $(filter-out $(BUILDDIR)/src/platform/dns_openwrt.o,$(LIB_OBJS)) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
+# Exercise private credential lifecycle against real HTTP without exposing
+# test APIs or ever reading a machine's actual default token file.
+$(BUILDDIR)/tests/test_keenetic_rci: private TEST_WRAP := curl_easy_init curl_easy_perform fstat open
+$(BUILDDIR)/tests/test_keenetic_policy_api: private TEST_WRAP := \
+    getifaddrs freeifaddrs mt_app_force_commit_iptables
+$(BUILDDIR)/tests/test_keenetic_policy_addresses: private TEST_WRAP := getifaddrs freeifaddrs
 
-$(BUILDDIR)/tests/test_dns_stream_bounds: tests/unit/test_dns_stream_bounds.c src/api/system.c src/api/dns_stream.inc $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -Wl,--wrap=mt_loop_add_timer -o $@ $< $(filter-out $(BUILDDIR)/src/api/system.o,$(LIB_OBJS)) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
+# Inject entropy errors into the real parser without production test hooks.
+$(BUILDDIR)/tests/test_large_subscriptions: private TEST_WRAP := mt_random_bytes
+$(BUILDDIR)/tests/test_ipset_nl_commands: private TEST_WRAP := \
+    mnl_socket_open mnl_socket_bind mnl_socket_close mnl_socket_sendto mnl_socket_recvfrom
+$(BUILDDIR)/tests/test_profiles_reload: private TEST_WRAP := mt_ipset_nl_real_new
+$(BUILDDIR)/tests/test_profile_routes: private TEST_WRAP := mnl_socket_sendto
+$(BUILDDIR)/tests/test_rtnl_responses: private TEST_WRAP := mnl_socket_sendto mnl_socket_recvfrom
+$(BUILDDIR)/tests/test_route_recovery: private TEST_WRAP := \
+    mt_loop_add_timer mt_loop_del_timer mt_loop_add_fd mt_loop_del_fd mt_loop_stop \
+    mt_app_reconcile_routes mt_app_reconcile_profiles mt_app_force_commit_iptables mnl_socket_open \
+    mnl_socket_recvfrom
 
-# Operation-count and allocation-failure regressions, not timing gates.
-$(BUILDDIR)/tests/test_dns_stream: tests/unit/test_dns_stream.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -Wl,--wrap=timerfd_create -Wl,--wrap=epoll_ctl -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-$(BUILDDIR)/tests/test_dns_query_alloc: tests/unit/test_dns_query_alloc.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=memmove -Wl,--wrap=realloc -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-$(BUILDDIR)/tests/test_dns_observe: tests/unit/test_dns_observe.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-$(BUILDDIR)/tests/test_dns_observer: tests/unit/test_dns_observer.c src/platform/dns_observer.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -o $@ $< $(filter-out $(BUILDDIR)/src/platform/dns_observer.o,$(LIB_OBJS)) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-$(BUILDDIR)/tests/test_dns_observer_lifecycle: tests/unit/test_dns_observer_lifecycle.c $(MAIN_SRC) $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -Wl,--wrap=mt_dns_observer_create -Wl,--wrap=mt_dns_observer_destroy -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
+# Exercise production link staging with in-memory netfilter transports.
+$(BUILDDIR)/tests/test_settings: private TEST_WRAP := \
+    mt_rtnl_open mt_rtnl_close mt_rtnl_alloc_mark_table mt_rtnl_reserve_table mt_rtnl_release_table \
+    mt_rtnl_get_default_route mt_nl_watcher_create_with_routes mt_httpd_listen_unix \
+    mt_ipt_executable_real_new mt_ipset_nl_real_new mt_ruleset_snapshot_build getifaddrs \
+    freeifaddrs mt_dnsproxy_resolve_upstream rename sendmsg mt_dnsqueue_create mt_dnsqueue_start \
+    mt_dnsqueue_stop mt_dnsqueue_destroy mt_dnsqueue_set_query_log mt_dnsqueue_set_error_callback \
+    mt_dnsqueue_stats
 
 $(BUILDDIR)/dns-observer-peer: ../../tools/bench/dns-observer-host.c $(LIB_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIB_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-# Exercise SIGPIPE when a restore child exits between poll(POLLOUT) and write.
-# The wrapper is linker-local to this test; the daemon uses the real write().
-$(BUILDDIR)/tests/test_iptables_sigpipe: tests/unit/test_iptables_sigpipe.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -Wl,--wrap=write -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-# Exercise the total redirect deadline with a short test-only timeout.
-$(BUILDDIR)/tests/test_sub_fetch_timeout: tests/unit/test_sub_fetch_timeout.c src/subscriptions/fetch.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -o $@ $< $(filter-out $(BUILDDIR)/src/subscriptions/fetch.o,$(LIB_OBJS)) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-# Redirect only libcurl's connection target in Keenetic tests. Generic builds
-# compile an empty test and must not rewrite calls from shared fetch/update code.
-ifeq ($(ENTWARE_KN),1)
-RCI_TEST_LDFLAGS := -Wl,--wrap=curl_easy_init
-endif
-$(BUILDDIR)/tests/test_dns_keenetic: tests/unit/test_dns_keenetic.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) $(RCI_TEST_LDFLAGS) -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-# Exercise private credential lifecycle against real HTTP without exposing
-# test APIs or ever reading a machine's actual default token file.
-$(BUILDDIR)/tests/test_keenetic_rci: tests/unit/test_keenetic_rci.c src/interfaces/keenetic_rci.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -Wl,--wrap=curl_easy_init -Wl,--wrap=curl_easy_perform -Wl,--wrap=fstat -Wl,--wrap=open -o $@ $< $(filter-out $(BUILDDIR)/src/interfaces/keenetic_rci.o,$(LIB_OBJS)) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-# Inspect the snapshot transport without exporting test-only production helpers.
-$(BUILDDIR)/tests/test_keenetic_ifstate_rci: tests/unit/test_keenetic_ifstate_rci.c src/interfaces/keenetic_ifstate_rci.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -o $@ $< $(filter-out $(BUILDDIR)/src/interfaces/keenetic_ifstate_rci.o,$(LIB_OBJS)) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-# Local address snapshots/failures without a router or privileged namespaces.
-$(BUILDDIR)/tests/test_keenetic_policy_api: tests/unit/test_keenetic_policy_api.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -Wl,--wrap=getifaddrs -Wl,--wrap=freeifaddrs -Wl,--wrap=mt_app_force_commit_iptables -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-$(BUILDDIR)/tests/test_keenetic_policy_addresses: tests/unit/test_keenetic_policy_addresses.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -Wl,--wrap=getifaddrs -Wl,--wrap=freeifaddrs -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-# Inject entropy errors into the real parser without production test hooks.
-$(BUILDDIR)/tests/test_large_subscriptions: tests/unit/test_large_subscriptions.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -Wl,--wrap=mt_random_bytes -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-# Inspect reconciliation helpers without exposing them in the production API.
-$(BUILDDIR)/tests/test_ipset_nl_commands: tests/unit/test_ipset_nl_commands.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -Wl,--wrap=mnl_socket_open -Wl,--wrap=mnl_socket_bind -Wl,--wrap=mnl_socket_close -Wl,--wrap=mnl_socket_sendto -Wl,--wrap=mnl_socket_recvfrom -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-$(BUILDDIR)/tests/test_ipset_refresh_app: tests/unit/test_ipset_refresh_app.c src/netfilter/ruleset.c src/api/app.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -o $@ $< $(filter-out $(BUILDDIR)/src/netfilter/ruleset.o $(BUILDDIR)/src/api/app.o,$(LIB_OBJS)) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-$(BUILDDIR)/tests/test_ipset_refresh: tests/unit/test_ipset_refresh.c src/netfilter/ipset.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -o $@ $< $(filter-out $(BUILDDIR)/src/netfilter/ipset.o,$(LIB_OBJS)) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-$(BUILDDIR)/tests/test_ruleset_indexed: tests/unit/test_ruleset_indexed.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -o $@ $< $(filter-out $(BUILDDIR)/src/netfilter/ruleset.o,$(LIB_OBJS)) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-$(BUILDDIR)/tests/test_profiles_reload: tests/unit/test_profiles_reload.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -Wl,--wrap=mt_ipset_nl_real_new -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-# Wrappers are confined to these test executables, including sanitizer builds.
-$(BUILDDIR)/tests/test_profile_routes: tests/unit/test_profile_routes.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -Wl,--wrap=mnl_socket_sendto -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-$(BUILDDIR)/tests/test_rtnl_responses: tests/unit/test_rtnl_responses.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -Wl,--wrap=mnl_socket_sendto -Wl,--wrap=mnl_socket_recvfrom -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-$(BUILDDIR)/tests/test_route_recovery: tests/unit/test_route_recovery.c $(MAIN_SRC) $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) \
-	    -Wl,--wrap=mt_loop_add_timer -Wl,--wrap=mt_loop_del_timer \
-	    -Wl,--wrap=mt_loop_add_fd -Wl,--wrap=mt_loop_del_fd -Wl,--wrap=mt_loop_stop \
-	    -Wl,--wrap=mt_app_reconcile_routes -Wl,--wrap=mt_app_reconcile_profiles -Wl,--wrap=mt_app_force_commit_iptables -Wl,--wrap=mnl_socket_open -Wl,--wrap=mnl_socket_recvfrom \
-	    -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-# Exercise production link staging with in-memory netfilter transports.
-$(BUILDDIR)/tests/test_settings: tests/unit/test_settings.c $(MAIN_SRC) $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) \
-	    -Wl,--wrap=mt_rtnl_open -Wl,--wrap=mt_rtnl_close -Wl,--wrap=mt_rtnl_alloc_mark_table \
-	    -Wl,--wrap=mt_rtnl_reserve_table -Wl,--wrap=mt_rtnl_release_table -Wl,--wrap=mt_rtnl_get_default_route \
-	    -Wl,--wrap=mt_nl_watcher_create_with_routes -Wl,--wrap=mt_httpd_listen_unix \
-	    -Wl,--wrap=mt_ipt_executable_real_new -Wl,--wrap=mt_ipset_nl_real_new \
-	    -Wl,--wrap=mt_ruleset_snapshot_build \
-	    -Wl,--wrap=getifaddrs -Wl,--wrap=freeifaddrs \
-	    -Wl,--wrap=mt_dnsproxy_resolve_upstream -Wl,--wrap=rename -Wl,--wrap=sendmsg \
-	    -Wl,--wrap=mt_dnsqueue_create -Wl,--wrap=mt_dnsqueue_start -Wl,--wrap=mt_dnsqueue_stop \
-	    -Wl,--wrap=mt_dnsqueue_destroy -Wl,--wrap=mt_dnsqueue_set_query_log \
-	    -Wl,--wrap=mt_dnsqueue_set_error_callback -Wl,--wrap=mt_dnsqueue_stats \
-	    -o $@ $< $(LIB_OBJS) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-$(BUILDDIR)/tests/test_rule_priority: tests/unit/test_rule_priority.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -o $@ $< $(filter-out $(BUILDDIR)/src/netfilter/ipset_to_link.o,$(LIB_OBJS)) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
-
-# Include the real process boundary while avoiding duplicate exported symbols.
-$(BUILDDIR)/tests/test_update_process: tests/unit/test_update_process.c src/platform/update.c $(LIB_OBJS) $(TEST_SUPPORT_OBJS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests/vendor -Itests/unit $(LDFLAGS) -o $@ $< $(filter-out $(BUILDDIR)/src/platform/update.o,$(LIB_OBJS)) $(TEST_SUPPORT_OBJS) $(LDLIBS) $(DEP_LIBS)
 
 test: $(TEST_BINS)
 	@set -e; for t in $(TEST_BINS); do echo "== $$t"; $$t; done
@@ -625,5 +503,6 @@ $(BUILDDIR)/.update-build-info: update-build-info-force
 $(LIB_OBJS) $(MAIN_OBJ): $(BUILDDIR)/.update-build-info Makefile
 
 -include $(LIB_OBJS:.o=.d) $(MAIN_OBJ:.o=.d)
+-include $(TEST_SUPPORT_OBJS:.o=.d) $(addsuffix .d,$(TEST_BINS))
 
 -include $(FUZZ_LIB_OBJS:.o=.d) $(addsuffix .d,$(FUZZ_BINS))
