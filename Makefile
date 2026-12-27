@@ -138,9 +138,12 @@ BACKEND_BUILD_PROPERTIES := PLATFORM=\"$(PLATFORM)\" TARGET=\"$(TARGET)\" PKG_VE
 
 WEBUI_TARGET := $(if $(ENTWARE_KN),mt-c-keenetic,mt-c)
 FRONTEND_DEPENDENCIES := src/frontend/package.json $(wildcard src/frontend/bun.lock src/frontend/bunfig.toml)
-FRONTEND_SOURCES := src/frontend/src src/frontend/static/mt-c src/frontend/tools \
-	src/frontend/index.html src/frontend/vite.config.ts src/frontend/tsconfig.json
+FRONTEND_SOURCES := src/frontend/src src/frontend/static/mt-c src/frontend/Makefile \
+	src/frontend/index.html src/frontend/vite.config.ts src/frontend/webui.config.ts \
+	src/frontend/tsconfig.json
 FRONTEND_OUT_DIR ?= $(abspath $(BUILD_DIR)/frontend)
+# A direct $(MAKE) would run the entire build recipe even with make -n.
+WEBUI_SET_VERSION = $(MAKE) -C src/frontend set-version OUT_DIR="$(abspath $(FRONTEND_OUT_DIR))"
 WEBUI_COMMIT = $(shell test ! -e src/frontend/.git || git -C src/frontend rev-parse HEAD)
 WEBUI_IS_DEV := $(if $(PKG_VERSION_PRERELEASE),true,false)
 
@@ -247,7 +250,7 @@ build_frontend rebuild_frontend: download_frontend
 		exit 0; \
 	fi; \
 	(cd src/frontend && WEBUI_TARGET="$(WEBUI_TARGET)" bun run build --outDir "$(abspath $(FRONTEND_OUT_DIR))"); \
-	sh src/frontend/tools/set-version.sh "$(FRONTEND_OUT_DIR)"; \
+	$(WEBUI_SET_VERSION); \
 	printf '%s\n' "$$key" > "$$stamp"
 
 # Packaging
