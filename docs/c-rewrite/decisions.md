@@ -1082,6 +1082,15 @@ path before it's exposed via `mt_http_req_path()`. Verified directly:
 sends exactly that request against a real skin fixture directory and
 asserts a plain in-skin 404, not real `/etc/passwd` contents.
 
+**Follow-up security hardening: configured skin containment.** The configured
+`httpWeb.skin` value is independent of the cleaned request path, so the static
+handler now accepts it only as a nonempty installed directory name and opens
+every requested component relative to that directory with `openat()` and
+`O_NOFOLLOW`. This closes configured parent traversal and symlink escapes
+without requiring `openat2()`, which is unavailable on the supported 3.2/3.4
+kernels. Symlinked skins/assets and non-regular targets are intentionally no
+longer served; packaged WebUI assets are copied into a real `default` directory.
+
 **Static file serving (`staticfiles.c`)** ports `http.go`'s `r.Get("/*",
 ...)` handler closely, including its exact up-to-2-stat retry loop
 (directory → append `/index.html` → retry once, matching Go's
