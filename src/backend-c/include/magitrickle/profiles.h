@@ -8,7 +8,7 @@
 #define MT_PROFILE_TERMINAL "blackhole"
 
 const mt_profile_t *mt_profile_find(const mt_config_t *cfg, const char *id);
-/* Validates definitions, duplicates and all group/subscription references.
+/* Validates definitions, duplicates, profile references and direct routes.
  * Does not require interfaces to exist right now: absent links are backups
  * waiting to appear. `message` is an optional caller-owned error buffer. */
 mt_err_t mt_profiles_validate(const mt_config_t *cfg, char *message, size_t size);
