@@ -228,7 +228,8 @@ async function webui(pid, index) {
     await check(name).toHaveValue("Entware");
     await name.fill("Entware CI");
     await page.locator("#save-changes").click();
-    await check(page.locator("#save-changes")).toBeDisabled();
+    // A pending save also disables the button. Reload only once the edit is saved.
+    await check(page.locator('#save-changes[aria-busy="false"]')).toBeDisabled();
     await loadGroups();
     await check(name).toHaveValue("Entware CI");
     await tab("Settings");
