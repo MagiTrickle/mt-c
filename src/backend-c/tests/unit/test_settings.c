@@ -1640,8 +1640,9 @@ TEST initial_routing_failure_keeps_updates_reachable_and_allows_settings_retry(v
 
 TEST initial_routing_recovery_preserves_web_authentication(void)
 {
-    harness_t *h = harness_start_config(53, false, false, MT_DNS_MODE_PROXY, true, true); ASSERT(h);
-    uint16_t web = h->config.app.http_web.host.port;
+    /* The mock admin listener binds first and can take a port chosen by unused_port(). */
+    harness_t *h = harness_start_config(53, false, true, MT_DNS_MODE_PROXY, true, true); ASSERT(h);
+    uint16_t web = h->daemon.ports.http; ASSERT(web != 0);
     cJSON *response = NULL;
     ASSERT_EQ(401, request(web, "GET", "/api/v1/system/settings", NULL, &response));
     cJSON_Delete(response);

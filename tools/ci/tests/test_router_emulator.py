@@ -181,8 +181,9 @@ class RouterEmulatorTest(unittest.TestCase):
         browser_script = self.directory / "webui" / "tests" / "router-update.ts"
         info = {"installed_version": release["version"], "installed_revision": 1,
                 "asset_suffix": release["suffix"], "can_install": True}
-        for fail_clock in (False, True):
-            with self.subTest(fail_clock=fail_clock), ExitStack() as stack:
+        for fail_clock, chrome in ((True, ""), (False, ""), (False, "/opt/test browser/chrome")):
+            with self.subTest(fail_clock=fail_clock, chrome=chrome), ExitStack() as stack:
+                stack.enter_context(patch.dict(os.environ, CHROME_PATH=chrome))
                 order = []
                 serial = MagicMock()
                 fixture = MagicMock(events=[], control_port=12345)
@@ -225,6 +226,11 @@ class RouterEmulatorTest(unittest.TestCase):
                         invoke()
                     self.assertEqual(order, ["new certificates", "verified guest clock",
                                              "TLS preflight", "browser upgrade"])
+                    command = browser.call_args.args[0]
+                    if chrome:
+                        self.assertEqual(command[-2:], ["--browser-path", chrome])
+                    else:
+                        self.assertNotIn("--browser-path", command)
                     fixture.restore_guest.assert_called_once_with(serial)
 
     def test_ipk_installs_with_opkg_before_testing_backend(self):

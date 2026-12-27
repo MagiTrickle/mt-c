@@ -1,0 +1,36 @@
+name: Start KeeneticOS
+description: Load the emulator only in package jobs that boot a Keenetic router.
+inputs:
+  model:
+    description: Keenetic model number
+    required: true
+  boot-url:
+    description: Bootloader URL
+    required: true
+  fip-url:
+    description: Firmware image package URL for ARM
+    required: false
+  entware:
+    description: Entware installer URL
+    required: true
+outputs:
+  ssh-key:
+    description: Path to the generated SSH key
+    value: ${{ steps.router.outputs.ssh-key }}
+  ssh-port:
+    description: Forwarded Entware SSH port
+    value: ${{ steps.router.outputs.ssh-port }}
+runs:
+  using: composite
+  steps:
+    - id: router
+      uses: spatiumstas/action-router-emulator@aa0328f40450126a7a89bade77ee166dee2b9bd9 # v1
+      with:
+        preset: keenetic-kn-${{ inputs.model }}
+        boot-url: ${{ inputs.boot-url }}
+        fip-url: ${{ inputs.fip-url }}
+        firmware-url: https://osvault.keenetic.net/KN-${{ inputs.model }}/5.02/KN-${{ inputs.model }}_stable_5.2.2_5.02.C.2.0-1.bin
+        entware: ${{ inputs.entware }}
+        wan-mode: user
+        lan-mode: user
+        lan-forwards: '8080:80,8022:222,8081:8080,8053:53,8053:53/udp'
