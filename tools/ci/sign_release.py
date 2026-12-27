@@ -27,8 +27,9 @@ def package_identity(name):
         target = suffix.removeprefix("entware_")
         architecture = target.removesuffix("_kn")
     else:
-        openwrt = re.fullmatch(rf"openwrt-({VERSION})_([a-z0-9][a-z0-9_.-]*)", suffix)
-        if not openwrt:
+        # The build matrix also publishes APKs for rolling OpenWrt snapshots.
+        openwrt = re.fullmatch(rf"openwrt-({VERSION}|snapshot)_([a-z0-9][a-z0-9_.-]*)", suffix)
+        if not openwrt or (openwrt[1] == "snapshot" and package_format != "apk"):
             raise ValueError("package name has an unsupported firmware/target suffix")
         platform = "openwrt"
         firmware = "openwrt-" + openwrt[1]
