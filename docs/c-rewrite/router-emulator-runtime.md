@@ -91,14 +91,18 @@ Initial APK installation uses a temporary key directory with firmware feed keys
 for dependencies and the fixture public key. The updater itself uses only its
 project key directory. The global APK key list stays unchanged.
 
-The harness seeds a group with a domain rule and a UCI conffile marker, then
-requests the bootstrap through the baseline's update API. The fixture advertises
-a package, manifest and signature. A legacy baseline fetches only the package.
+The harness seeds a group with a domain rule and a UCI conffile marker.
+Playwright clicks Update in the baseline WebUI to install the bootstrap.
+A compact 100-entry history keeps this first response within the old limit.
+The candidate advertises a package, manifest and signature for each target.
+A legacy baseline fetches only the package.
 If the installed baseline already has the project key, the harness provisions
 its test key before this step and requires both companions to be fetched.
 The harness checks the running executable and saved configuration after the
 bootstrap and provisions the disposable guest's project key again. Playwright
-then clicks Update in that WebUI to install the signed candidate. Browser routing
+then clicks Update in that WebUI to install the signed candidate. For this hop
+all 100 releases advertise every target and both companions. Both browser and
+daemon must select the last publication from a list over 4 MiB. Browser routing
 substitutes only the GitHub release listing. All router APIs, package downloads,
 manager commands, init hooks and process replacements are real.
 

@@ -209,20 +209,28 @@ class RouterEmulatorTest(unittest.TestCase):
                     if fail_clock:
                         raise smoke.SmokeFailure("guest UTC clock failed verification")
 
-                def launch_browser(*_args, **_kwargs):
+                def launch_browser(command, **_kwargs):
+                    if chrome:
+                        self.assertEqual(command[-2:], ["--browser-path", chrome])
+                    else:
+                        self.assertNotIn("--browser-path", command)
+                    if "--bootstrap" in command:
+                        order.append("browser bootstrap")
+                        return
                     order.append("browser upgrade")
                     raise RuntimeError("browser boundary reached")
 
+                fixture.version.return_value = "999.999.998"
                 fixture.serve.side_effect = serve
                 fixture.configure_guest.side_effect = lambda _serial: order.append("TLS preflight")
                 stack.enter_context(patch.object(smoke, "GitHubFixture", return_value=fixture))
-                stack.enter_context(patch.object(smoke, "router_api", return_value=info))
+                stack.enter_context(patch.object(smoke, "router_api", side_effect=[
+                    info, {"stage": "succeeded", "target_version": "999.999.998"}]))
                 stack.enter_context(patch.object(smoke, "set_guest_clock", side_effect=synchronize))
                 for name in ("preserve_upgrade_config", "record_upgrade_baseline", "record_daemon_evidence",
                              "check_upgraded_service", "check_update_package_cleanup"):
                     stack.enter_context(patch.object(smoke, name))
-                stack.enter_context(patch.object(smoke, "request_fixture_update",
-                    side_effect=lambda *_: order.append("bootstrap")))
+                direct = stack.enter_context(patch.object(smoke, "request_fixture_update"))
                 fixture.provision_release_key.side_effect = lambda _: order.append("test trust root")
                 browser = stack.enter_context(patch.object(smoke.subprocess, "run",
                     side_effect=launch_browser))
@@ -240,13 +248,10 @@ class RouterEmulatorTest(unittest.TestCase):
                     expected = ["new certificates", "verified guest clock", "TLS preflight"]
                     if signed:
                         expected.append("test trust root")
-                    self.assertEqual(order, expected + ["bootstrap", "test trust root", "browser upgrade"])
+                    self.assertEqual(order, expected + ["browser bootstrap", "test trust root", "browser upgrade"])
                     self.assertEqual(fixture.scenario, "signed-success")
-                    command = browser.call_args.args[0]
-                    if chrome:
-                        self.assertEqual(command[-2:], ["--browser-path", chrome])
-                    else:
-                        self.assertNotIn("--browser-path", command)
+                    self.assertEqual(browser.call_count, 2)
+                    direct.assert_not_called()
                     fixture.restore_guest.assert_called_once_with(serial)
 
     def test_ipk_installs_with_opkg_before_testing_backend(self):

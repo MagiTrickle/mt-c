@@ -160,7 +160,7 @@ class HTTPSFixtureTests(unittest.TestCase):
                 old_path = "/repos/dan0102dan/mt-c/releases?per_page=100"
                 control = f"http://127.0.0.1:{fixture.control_port}"
                 with urllib.request.urlopen(control + current_path) as response:
-                    self.assertEqual(json.load(response), fixture.metadata("success"))
+                    self.assertEqual(json.load(response), fixture.release_listing(updates.REPOSITORY))
                 scenarios = fixture.scenarios()
                 for scenario in scenarios:
                     if scenario != "success":
@@ -168,10 +168,20 @@ class HTTPSFixtureTests(unittest.TestCase):
                         with urllib.request.urlopen(request) as response:
                             self.assertEqual(json.load(response), {"scenario": scenario})
                     metadata_path = old_path if scenario == "success" else current_path
-                    data = json.loads(get(metadata_path, "api.github.com", trusted))
+                    raw = get(metadata_path, "api.github.com", trusted)
+                    data = json.loads(raw)
                     with urllib.request.urlopen(control + metadata_path) as response:
                         self.assertEqual(json.load(response), data)
-                    asset = data[0]["assets"][0]
+                    if scenario in ("success", "signed-success"):
+                        self.assertEqual(len(data), 100)
+                        self.assertEqual(len({release["id"] for release in data}), 100)
+                        self.assertIs(max(data, key=lambda entry: entry["published_at"]), data[-1])
+                        self.assertEqual(len(raw) > 4 * 1024 * 1024, scenario == "signed-success")
+                        count = len(data[-1]["assets"])
+                        self.assertGreater(count, 3)
+                        for entry in data[:-1]:
+                            self.assertEqual(len(entry["assets"]), count // 3 if scenario == "success" else count)
+                    asset = data[-1]["assets"][0]
                     repo = "dan0102dan/mt-c" if scenario == "success" else "MagiTrickle/mt-c"
                     self.assertTrue(asset["browser_download_url"].startswith(f"https://github.com/{repo}/releases/download/"))
                     if scenario in ("success", "signed-success", "failure", "hook-failure"):
@@ -186,7 +196,7 @@ class HTTPSFixtureTests(unittest.TestCase):
                         self.assertEqual(payload, expected)
                     if scenario == "success":
                         # Older daemons select only the package from a signed release.
-                        self.assertEqual(len(data[0]["assets"]), 3)
+                        self.assertEqual(data[-1]["assets"][:3], fixture.metadata("success", repo)[0]["assets"])
                     elif scenario == "missing-signature":
                         self.assertEqual([item["name"] for item in data[0]["assets"]],
                                          [asset["name"], asset["name"] + ".manifest"])
@@ -197,7 +207,7 @@ class HTTPSFixtureTests(unittest.TestCase):
                         self.assertNotIn("digest", data[0]["assets"][1])
                     elif scenario not in ("missing-signature", "duplicate-signature",
                                            "missing-manifest-metadata"):
-                        manifest, signature = data[0]["assets"][1:3]
+                        manifest, signature = data[-1]["assets"][1:3]
                         self.assertEqual(manifest["name"], asset["name"] + ".manifest")
                         self.assertEqual(signature["name"], manifest["name"] + ".sig")
                         manifest_payload = get(urllib.parse.urlsplit(manifest["browser_download_url"]).path,

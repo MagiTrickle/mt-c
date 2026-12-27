@@ -231,16 +231,22 @@ startup recovery, authentication, unchanged configuration and restoration.
 
 The two OpenWrt router-emulator CI targets use a real previous GitHub release
 with an exact firmware/architecture/format match. After verifying the published
-package digest, the harness installs it with the guest package manager. The
-installed daemon's update API selects the SDK-built bootstrap `999.999.998` from
-a release containing a package, manifest and signature. Legacy daemons only
-fetch the package. This compatibility check cannot establish trust in the first
+package digest, the harness installs it with the guest package manager.
+Playwright clicks Update in the installed WebUI. The SDK-built bootstrap
+`999.999.998` is the last of 100 release entries. This first list uses compact
+unsigned historical descriptors so that 0.9.3 can process it. The selected
+release has packages, manifests and signatures. Legacy daemons only fetch the
+package. This compatibility check cannot establish trust in the first
 upgrade. A signature-aware baseline must also fetch both companions.
 The harness provisions the disposable guest with a test public key and drives
 the installed WebUI in Chromium to update to a second SDK build, `999.999.999`,
-signed with the matching ephemeral key. Tampered, missing, duplicate and wrong-key
-signatures, relabelled identities, wrong targets and missing manifest metadata must
-fail before package download, attempt persistence or manager launch. All builds use the
+signed with the matching ephemeral key. This time every one of the 100 releases
+has the complete package matrix and both companions per package. Browser and
+daemon must each read a list larger than 4 MiB and select the final entry.
+Only the selected target's files are real downloads. Tampered, missing,
+duplicate and wrong-key signatures, relabelled identities, wrong targets and
+missing manifest metadata must fail before package download, attempt
+persistence or manager launch. All builds use the
 fixed YAML format version `MT_CONFIG_VERSION` (`0.8.8`), independent of release
 identity; the YAML loader is unchanged (D-99). Normal CI artifacts keep their
 original application version. A disposable HTTPS fixture advertises this candidate;

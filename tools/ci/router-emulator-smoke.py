@@ -499,6 +499,20 @@ def run_webui_upgrade(serial, package, baseline_release, log_dir, browser_script
                             hook_failure_package, before_hook_failure=record_before_hook,
                             before_scenario_change=before_scenario_change, signing_key=signing_key,
                             bootstrap_package=bootstrap_package)
+
+    def run_browser(bootstrap):
+        name = "webui-bootstrap" if bootstrap else "webui-update"
+        command = ["bun", str(browser_script), "--router-url", f"http://127.0.0.1:{API_HOST_PORT}",
+                   "--fixture-url", f"http://127.0.0.1:{fixture.control_port}",
+                   "--output-dir", str(log_dir / name)]
+        if bootstrap:
+            command.append("--bootstrap")
+        if browser_path := os.environ.get("CHROME_PATH"):
+            command.extend(["--browser-path", browser_path])
+        with (log_dir / f"{name}-driver.log").open("w") as log:
+            subprocess.run(command, cwd=browser_script.parents[2], stdout=log,
+                           stderr=subprocess.STDOUT, timeout=900, check=True)
+
     # Test CA and host mapping exist only in the disposable guest. The browser
     # overrides only GitHub discovery; every router API and package operation is real.
     with fixture.serve():
@@ -512,9 +526,11 @@ def run_webui_upgrade(serial, package, baseline_release, log_dir, browser_script
             signed_baseline = serial.run("test -f /usr/share/magitrickle/keys/magitrickle.pem", check=False) == 0
             if signed_baseline:
                 fixture.provision_release_key(serial)
-            # Move the published daemon to an isolated bootstrap via its own
-            # updater. Drive the signed transition with the pinned browser.
-            request_fixture_update(fixture, "success", "succeeded")
+            # Click Update in the actually installed WebUI for both hops.
+            run_browser(bootstrap=True)
+            result = router_api("system/update/status")
+            if result.get("stage") != "succeeded" or result.get("target_version") != fixture.version("success"):
+                raise SmokeFailure(f"bootstrap update did not complete: {result!r}")
             check_update_package_cleanup(serial, "success", log_dir)
             check_upgraded_service(serial)
             preserve_upgrade_config(log_dir, preserved)
@@ -522,14 +538,7 @@ def run_webui_upgrade(serial, package, baseline_release, log_dir, browser_script
             fixture.provision_release_key(serial)
             record_upgrade_baseline(serial)
             fixture.scenario = "signed-success"
-            command = ["bun", str(browser_script), "--router-url", f"http://127.0.0.1:{API_HOST_PORT}",
-                       "--fixture-url", f"http://127.0.0.1:{fixture.control_port}",
-                       "--output-dir", str(log_dir / "webui-update")]
-            if browser_path := os.environ.get("CHROME_PATH"):
-                command.extend(["--browser-path", browser_path])
-            with (log_dir / "webui-update-driver.log").open("w") as log:
-                subprocess.run(command, cwd=browser_script.parents[2], stdout=log,
-                               stderr=subprocess.STDOUT, timeout=900, check=True)
+            run_browser(bootstrap=False)
             check_update_package_cleanup(serial, "hook-failure", log_dir)
             for scenario in ("tampered-signature", "missing-signature", "duplicate-signature",
                              "wrong-key-signature", "relabelled-package", "wrong-target",

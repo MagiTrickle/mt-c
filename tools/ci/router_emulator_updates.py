@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import ssl
 import subprocess
 import sys
@@ -296,9 +297,53 @@ class GitHubFixture:
                  "tag_name": version, "draft": False, "prerelease": False,
                  "published_at": "2099-01-01T00:00:00Z", "assets": assets}]
 
-    def record(self, transport, method, path, status):
+    def release_listing(self, repository):
+        """Exercise selection at position 100 with the whole package matrix.
+
+        Only the selected package and its companions are downloadable. Model
+        the legacy hop with compact, unsigned historical package descriptors.
+        On the next hop all 100 releases include both companions per package.
+        """
+        release = self.metadata(repository=repository)[0]
+        if self.scenario not in ("success", "signed-success"):
+            return [release]
+        matrix = runpy.run_path(str(Path(__file__).with_name("build-matrix.py")))["build_matrix"]()
+        suffixes = []
+        for row in matrix:
+            system = row["platform"]
+            if system == "openwrt":
+                system += "-" + row["openwrt_version"]
+            suffixes.append(f"{system}_{row['name']}.{row['package_ext']}")
+        if self.suffix not in suffixes:
+            raise UpdateTestError(f"emulated target is outside the package matrix: {self.suffix}")
+
+        def assets(tag, signed, candidate=False):
+            result = []
+            for suffix in suffixes:
+                if candidate and suffix == self.suffix:
+                    continue
+                package = f"mt-c_{tag}-1_{suffix}"
+                for tail in (("", ".manifest", ".manifest.sig") if signed else ("",)):
+                    name = package + tail
+                    result.append({"name": name, "state": "uploaded", "size": 123,
+                                   "digest": "sha256:" + hashlib.sha256(name.encode()).hexdigest(),
+                                   "browser_download_url":
+                                       f"https://github.com/{repository}/releases/download/{tag}/{name}"})
+            return result
+
+        history = []
+        for index in range(99):
+            tag = f"998.0.{index}"
+            history.append({"id": 998000 + index, "tag_name": tag, "draft": False,
+                            "prerelease": index % 2 == 0, "published_at": "2098-12-31T23:59:59Z",
+                            "assets": assets(tag, self.scenario == "signed-success")})
+        release["assets"].extend(assets(release["tag_name"], True, candidate=True))
+        return [*history, release]
+
+    def record(self, transport, method, path, status, size=None):
         with self.lock:
-            self.events.append(dict(transport=transport, method=method, path=path, status=status))
+            self.events.append(dict(transport=transport, method=method, path=path, status=status,
+                                    scenario=self.scenario, bytes=size))
             (self.directory / "requests.json").write_text(json.dumps(self.events, indent=2) + "\n")
 
     def require_backend_downloads(self, signed_baseline=False):
@@ -329,8 +374,11 @@ class GitHubFixture:
                     raise UpdateTestError(f"{scenario} should have failed during release selection")
             elif not fetched.issuperset(paths[1:]):
                 raise UpdateTestError(f"{scenario} did not reach companion verification")
-        if RELEASE_PATH not in fetched:
-            raise UpdateTestError("production updater did not verify GitHub release metadata")
+        for transport in ("http", "https"):
+            if not any(event["transport"] == transport and event["scenario"] == "signed-success"
+                       and event["path"] == RELEASE_PATH and event["status"] == 200
+                       and event["bytes"] > 4 * 1024 * 1024 for event in self.events):
+                raise UpdateTestError(f"missing signed release list over 4 MiB via {transport}")
 
     def make_certificates(self):
         def openssl(*args):
@@ -359,7 +407,7 @@ class GitHubFixture:
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
-                fixture.record(transport, self.command, self.path, status)
+                fixture.record(transport, self.command, self.path, status, len(payload))
 
             def do_GET(self):
                 if transport == "http" and self.path == "/ca.pem":
@@ -371,7 +419,7 @@ class GitHubFixture:
                 if transport == "http" or self.headers.get("Host") == "api.github.com":
                     for repo in fixture.repositories(fixture.scenario):
                         if self.path == f"/repos/{repo}/releases?per_page=100":
-                            self.send_payload(json.dumps(fixture.metadata(repository=repo)).encode())
+                            self.send_payload(json.dumps(fixture.release_listing(repo), separators=(",", ":")).encode())
                             return
                 if transport == "https" and self.headers.get("Host") == "github.com":
                     for scenario in fixture.scenarios():
