@@ -51,6 +51,15 @@ static bool valid_interface(const char *name)
     return true;
 }
 
+static bool valid_direct_interface(const char *name)
+{
+    /* An empty value is the legacy unselected route. Blackhole is the only
+     * pseudo-interface; every value that can become an iptables -o argument
+     * must otherwise be one literal Linux interface token. */
+    return !name || !*name || strcmp(name, MT_PROFILE_TERMINAL) == 0 ||
+           valid_interface(name);
+}
+
 static bool valid_name(const char *name)
 {
     if (!name || !*name || strlen(name) > 256) { return false; }
@@ -118,7 +127,9 @@ mt_err_t mt_route_primary(const mt_config_t *cfg, const char *profile,
 {
     if (!primary) { return MT_ERR_INVAL; }
     *primary = iface ? iface : "";
-    if (!profile || !*profile) { return MT_OK; }
+    if (!profile || !*profile) {
+        return valid_direct_interface(*primary) ? MT_OK : MT_ERR_INVAL;
+    }
     const mt_profile_t *p = mt_profile_find(cfg, profile);
     if (!p) { return MT_ERR_NOENT; }
     if (!p->n_interfaces || !p->interfaces[0] || !*p->interfaces[0]) { return MT_ERR_INVAL; }

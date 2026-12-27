@@ -5660,3 +5660,19 @@ The SDK's default prerm exits silently without /opt/lib/functions.sh. On
 KN-1910 this leaves the deleted daemon and its firewall rules active.
 Stop a running daemon on removal only. Upgrades keep the single postinst
 restart and offline installs leave the host untouched.
+
+## Direct routing interface validation (2026-12-27)
+
+Direct group and subscription routing interfaces now pass the profile module's
+literal Linux interface allowlist before API, YAML, startup or configuration
+apply can activate them. The existing empty compatibility value and explicit
+`blackhole` route remain valid; profile references still replace their stale
+compatibility shadow with the validated primary interface. Whitespace, control
+characters, wildcard `+`, quotes, separators and overlong names are rejected.
+
+This intentionally rejects malformed direct values that older code copied into
+an argv fragment in the textual `iptables-restore` program. The restore engine
+also rejects carriage returns and newlines in every newly staged rule fragment,
+so a missed model check cannot add a second privileged directive. Regression
+coverage includes direct and YAML model inputs, group/subscription HTTP paths,
+and the restore line boundary.
