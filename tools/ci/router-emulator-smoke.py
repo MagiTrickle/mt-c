@@ -13,6 +13,7 @@ import hashlib
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -458,6 +459,8 @@ def run_webui_upgrade(serial, package, baseline_release, log_dir, browser_script
             command = ["bun", str(browser_script), "--router-url", f"http://127.0.0.1:{API_HOST_PORT}",
                        "--fixture-url", f"http://127.0.0.1:{fixture.control_port}",
                        "--output-dir", str(log_dir / "webui-update")]
+            if browser_path := os.environ.get("CHROME_PATH"):
+                command.extend(["--browser-path", browser_path])
             with (log_dir / "webui-update-driver.log").open("w") as log:
                 subprocess.run(command, cwd=browser_script.parents[2], stdout=log,
                                stderr=subprocess.STDOUT, timeout=900, check=True)

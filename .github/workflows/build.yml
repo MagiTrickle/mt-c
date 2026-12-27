@@ -35,12 +35,17 @@ jobs:
   build:
     name: Build packages (${{ matrix.label }})
     needs: prepare
-    runs-on: ubuntu-24.04
+    # The prebuilt Router Emulator requires glibc 2.43.
+    runs-on: >-
+      ${{ (github.event_name == 'push' || github.event_name == 'pull_request')
+          && (matrix.kn_model != '' || matrix.cudy_model != '')
+          && 'ubuntu-26.04' || 'ubuntu-24.04' }}
     permissions:
       contents: write
       packages: read
     env:
-      RUN_EMULATOR: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && matrix.name == 'aarch64_cortex-a53' && (startsWith(matrix.openwrt_version, '24.10.') || startsWith(matrix.openwrt_version, '25.12.')) }}
+      RUN_KEENETIC: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && matrix.kn_model != '' }}
+      RUN_OPENWRT: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && matrix.cudy_model != '' }}
     strategy:
       fail-fast: false
       # Feed repositories rate-limit/fail when every OpenWrt architecture
@@ -56,7 +61,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           persist-credentials: false
-          submodules: ${{ env.RUN_EMULATOR }}
+          submodules: ${{ env.RUN_OPENWRT == 'true' || env.RUN_KEENETIC == 'true' }}
 
       - name: Load declared build target
         id: toolchain
@@ -109,7 +114,7 @@ jobs:
           artifacts_dir="${RUNNER_TEMP}/mt-c-artifacts-${{ matrix.name }}"
           mkdir -p "$feed_dir/mt-c" "$artifacts_dir"
           cp tools/ci/entware-package/Makefile "$feed_dir/mt-c/Makefile"
-          cp files/entware/_ipk/control/postinst "$feed_dir/mt-c/postinst"
+          cp files/entware/_ipk/control/{postinst,prerm} "$feed_dir/mt-c/"
           {
             printf 'MAGITRICKLE_VERSION:=%s\n' "$PKG_VERSION"
             printf 'MAGITRICKLE_RELEASE:=%s\n' "$PKG_REVISION"
@@ -604,6 +609,47 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+      - name: Start KeeneticOS with Entware on KN-${{ matrix.kn_model }}
+        id: router
+        if: env.RUN_KEENETIC == 'true'
+        timeout-minutes: 15
+        # A local action defers the emulator download until this step actually runs.
+        uses: ./.github/actions/start-keenetic
+        with:
+          model: ${{ matrix.kn_model }}
+          boot-url: ${{ matrix.kn_boot }}
+          fip-url: ${{ matrix.kn_fip }}
+          entware: ${{ matrix.kn_entware }}
+
+      - name: Set up browser for router tests
+        if: env.RUN_OPENWRT == 'true' || env.RUN_KEENETIC == 'true'
+        uses: ./src/frontend
+
+      - name: Locate the runner browser
+        if: env.RUN_OPENWRT == 'true' || env.RUN_KEENETIC == 'true'
+        run: |
+          chrome_path="$(command -v google-chrome || command -v chromium)"
+          test -x "$chrome_path"
+          echo "CHROME_PATH=$chrome_path" >> "$GITHUB_ENV"
+
+      - name: Test Keenetic upgrade, NDM recovery, RCI and WebUI
+        if: env.RUN_KEENETIC == 'true'
+        timeout-minutes: 15
+        env:
+          PACKAGE: ${{ steps.package_outputs.outputs.package_1_path }}
+          KN_MODEL: KN-${{ matrix.kn_model }}
+          KN_TARGET: ${{ matrix.name }}
+          SSH_KEY: ${{ steps.router.outputs.ssh-key }}
+          SSH_PORT: ${{ steps.router.outputs.ssh-port }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . .build/entware-package.env
+          python3 tools/ci/router_emulator_updates.py --destination .build/keenetic \
+            --suffix "entware_${KN_TARGET}.ipk" --before-version "$PKG_VERSION" --before-revision "$PKG_REVISION"
+          unset GITHUB_TOKEN
+          node tools/ci/keenetic-smoke.mjs .build/keenetic/baseline.ipk "$PACKAGE"
+
       # Boot the declared OpenWrt 24.10/opkg and 25.12/apk versions using the exact
       # cross-built SDK artifacts above, not host-repacked copies.
       # PR and maintained-branch push smoke gate, fetching the latest stable
@@ -611,7 +657,7 @@ jobs:
       # Resolve latest once per package smoke job. Both archives and their
       # SHA256 digests must come from the SAME stable GitHub release.
       - name: Prepare published baseline and current WebUI update candidate
-        if: env.RUN_EMULATOR == 'true' && steps.package_outputs.outputs.package_1_path != ''
+        if: env.RUN_OPENWRT == 'true' && steps.package_outputs.outputs.package_1_path != ''
         env:
           SDK_DIR: ${{ steps.openwrt_sdk.outputs.sdk_dir }}
           PACKAGE_EXT: ${{ matrix.package_ext }}
@@ -643,13 +689,9 @@ jobs:
           test "${#candidates[@]}" -eq 1
           cp "${candidates[0]}" "$test_root/webui-candidate.$PACKAGE_EXT"
 
-      - name: Set up browser for real WebUI upgrade
-        if: env.RUN_EMULATOR == 'true' && steps.package_outputs.outputs.package_1_path != ''
-        uses: ./src/frontend
-
       - name: Resolve and download latest stable Router Emulator
         id: emulator_release
-        if: env.RUN_EMULATOR == 'true' && steps.package_outputs.outputs.package_1_path != ''
+        if: env.RUN_OPENWRT == 'true' && steps.package_outputs.outputs.package_1_path != ''
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
@@ -658,19 +700,17 @@ jobs:
           python3 tools/ci/router_emulator_release.py \
             --destination "$test_root" --github-output "$GITHUB_OUTPUT"
       - name: Install and test IPK/APK in router emulator
-        if: env.RUN_EMULATOR == 'true' && steps.package_outputs.outputs.package_1_path != ''
+        if: env.RUN_OPENWRT == 'true' && steps.package_outputs.outputs.package_1_path != ''
         env:
           SDK_DIR: ${{ steps.openwrt_sdk.outputs.sdk_dir }}
           OPENWRT_VERSION: ${{ matrix.openwrt_version }}
           EMULATOR_VERSION: ${{ steps.emulator_release.outputs.version }}
-          # Use the verified TR3000 fixture for 24.10 and WR3000P for 25.12.
-          PRESET: ${{ startsWith(matrix.openwrt_version, '24.10.') && 'cudy-tr3000-v1' || 'cudy-wr3000p-v1' }}
-          PROFILE: ${{ startsWith(matrix.openwrt_version, '24.10.') && 'cudy_tr3000-v1' || 'cudy_wr3000p-v1' }}
+          PRESET: cudy-${{ matrix.cudy_model }}
+          PROFILE: cudy_${{ matrix.cudy_model }}
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mtd-utils unzip openssl
-          (cd src/frontend && bun x --bun --no-install playwright install --with-deps chromium)
 
           test_root="$GITHUB_WORKSPACE/.build/router-emulator-smoke"
           mkdir -p "$test_root"
@@ -718,7 +758,7 @@ jobs:
             --openwrt-version "$OPENWRT_VERSION"
 
       - name: Upload router-emulator smoke evidence
-        if: always() && !cancelled() && env.RUN_EMULATOR == 'true'
+        if: always() && !cancelled() && env.RUN_OPENWRT == 'true'
         uses: actions/upload-artifact@v6
         with:
           name: router-emulator-smoke-${{ matrix.openwrt_version }}-aarch64_cortex-a53
