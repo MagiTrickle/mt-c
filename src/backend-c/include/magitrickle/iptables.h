@@ -146,6 +146,7 @@ struct mt_ipt_chain {
 };
 
 mt_ipt_chain_t *mt_ipt_chain_patch_new(void);
+mt_ipt_chain_t *mt_ipt_chain_reverse_new(void);
 mt_ipt_chain_t *mt_ipt_chain_override_new(void);
 mt_ipt_chain_t *mt_ipt_chain_delete_new(void);
 
@@ -179,6 +180,8 @@ void mt_ipt_set_cancel(mt_ipt_t *ipt, mt_cancel_t *cancel);
  * staged-but-uncommitted rules for the old registration. */
 mt_err_t mt_ipt_register_chain_delete(mt_ipt_t *ipt, const char *table, const char *chain);
 mt_err_t mt_ipt_register_chain_patch(mt_ipt_t *ipt, const char *table, const char *chain);
+/* First-match dispatch must mirror the last-match order, including ties. */
+mt_err_t mt_ipt_register_chain_reverse(mt_ipt_t *ipt, const char *table, const char *chain);
 mt_err_t mt_ipt_register_chain_override(mt_ipt_t *ipt, const char *table, const char *chain);
 
 /* MT_ERR_STATE (mirrors Go's ErrChainNotInitialized) when table/chain was

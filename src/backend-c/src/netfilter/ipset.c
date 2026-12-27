@@ -141,6 +141,25 @@ mt_err_t mt_ipset_enable(mt_ipset_t *r) {
     return MT_OK;
 }
 
+#ifdef MT_ENTWARE_KN
+mt_err_t mt_ipset_check_refs(mt_ipset_t *r, size_t expected4, size_t expected6) {
+    if (!r->nl->ops->describe) { return MT_ERR_STATE; }
+    for (size_t i = 0; i < 2; i++) {
+        const char *name = i ? r->name6 : r->name4;
+        size_t expected = i ? expected6 : expected4;
+        mt_ipset_params_t p = {0};
+        mt_err_t err = r->nl->ops->describe(r->nl, name, &p);
+        if (err != MT_OK) { return err; }
+        if (!p.refs_known || p.references != expected) {
+            MT_WARN("cannot detach %s: references=%u known=%d expected=%zu",
+                    name, p.references, p.refs_known, expected);
+            return MT_ERR_AGAIN;
+        }
+    }
+    return MT_OK;
+}
+#endif
+
 mt_err_t mt_ipset_disable(mt_ipset_t *r) {
     if (!r->enabled) { return MT_OK; }
     r->enabled = false;

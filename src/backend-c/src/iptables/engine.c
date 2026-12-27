@@ -148,6 +148,9 @@ mt_err_t mt_ipt_register_chain_delete(mt_ipt_t *ipt, const char *table, const ch
 mt_err_t mt_ipt_register_chain_patch(mt_ipt_t *ipt, const char *table, const char *chain) {
     return register_chain(ipt, table, chain, mt_ipt_chain_patch_new, false);
 }
+mt_err_t mt_ipt_register_chain_reverse(mt_ipt_t *ipt, const char *table, const char *chain) {
+    return register_chain(ipt, table, chain, mt_ipt_chain_reverse_new, false);
+}
 mt_err_t mt_ipt_register_chain_override(mt_ipt_t *ipt, const char *table, const char *chain) {
     return register_chain(ipt, table, chain, mt_ipt_chain_override_new, true);
 }

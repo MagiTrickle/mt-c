@@ -87,6 +87,10 @@ void mt_dnsproxy_destroy(mt_dnsproxy_t *p);
  * accessed on the same event-loop thread. */
 void mt_dnsproxy_set_query_log(mt_dnsproxy_t *p, mt_dns_query_log_t *log);
 
+/* Called synchronously from the response hook if a required route write
+ * failed. Only this reply is replaced with SERVFAIL. */
+void mt_dnsproxy_reject_answer(mt_dnsproxy_t *p);
+
 /* Bind + register listeners on the loop. */
 mt_err_t mt_dnsproxy_start(mt_dnsproxy_t *p);
 uint16_t mt_dnsproxy_listen_port(const mt_dnsproxy_t *p);

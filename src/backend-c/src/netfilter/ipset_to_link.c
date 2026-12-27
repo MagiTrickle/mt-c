@@ -105,8 +105,79 @@ void mt_ipset_to_link_set_policy(mt_ipset_to_link_t *self, const mt_kn_policy_sc
 }
 #endif
 
-/* Stages the group's chains and rules without writing them: a full table
- * rebuild stages every group first and writes the result in one commit.  */
+#ifdef MT_ENTWARE_KN
+/* Refuse a known busy set before detaching the live path. This check cannot
+ * exclude a new external reference between the header dump and DESTROY. */
+mt_err_t mt_ipset_to_link_check_detach(mt_ipset_to_link_t *l)
+{
+    if (!l || !l->policy || !l->policy->egress[0]) { return MT_OK; }
+    size_t refs = 4; /* MARK, CONNMARK, MASQUERADE and the egress selector */
+    size_t count = l->n_interfaces ? l->n_interfaces : 1;
+    for (size_t i = 0; i < count; i++) {
+        const char *name = l->n_interfaces ? l->interfaces[i] : l->iface_name;
+        if (strcmp(name, MT_IPSET_TO_LINK_BLACKHOLE) != 0) { refs += 2; } /* filter and reply */
+    }
+    return mt_ipset_check_refs(l->ipset, l->ipt4 ? refs : 0, l->ipt6 ? refs : 0);
+}
+
+static mt_err_t stage_guard(mt_ipset_to_link_t *l, mt_ipt_t *ipt, const char *set, bool remove)
+{
+    const mt_kn_policy_scope_t *p = l->policy;
+    if (!p || !p->egress[0]) { return MT_OK; }
+    char reply[32], mark[16];
+    int len = snprintf(reply, sizeof(reply), "%s_R", l->chain_name);
+    if (len < 0 || len > 28) { return MT_ERR_INVAL; }
+    snprintf(mark, sizeof(mark), "0x%x", l->mark);
+    const char *out[] = {"-m", "set", "--match-set", set, "dst", "-g", l->chain_name};
+    const char *back[] = {"-m", "conntrack", "--ctdir", "REPLY", "-j", reply};
+    mt_err_t err;
+    if (remove) {
+        err = mt_ipt_delete(ipt, "raw_out", p->egress, out, 7);
+        if (err != MT_OK) { return err; }
+        err = mt_ipt_register_chain_delete(ipt, "raw_out", l->chain_name);
+        if (err != MT_OK) { return err; }
+        err = mt_ipt_delete(ipt, "mangle", "FORWARD", back, 6);
+        if (err != MT_OK) { return err; }
+        return mt_ipt_register_chain_delete(ipt, "mangle", reply);
+    }
+
+    err = mt_ipt_register_chain_override(ipt, "raw_out", l->chain_name);
+    if (err != MT_OK) { return err; }
+    err = mt_ipt_register_chain_override(ipt, "mangle", reply);
+    if (err != MT_OK) { return err; }
+    err = mt_kn_policy_guard(p, ipt, "mangle", reply);
+    if (err != MT_OK) { return err; }
+    size_t count = l->n_interfaces ? l->n_interfaces : 1;
+    for (size_t i = 0; i < count; i++) {
+        const char *name = l->n_interfaces ? l->interfaces[i] : l->iface_name;
+        if (!strcmp(name, MT_IPSET_TO_LINK_BLACKHOLE)) { continue; }
+        const char *ok[] = {"-o", name, "-m", "mark", "--mark", mark, "-j", "RETURN"};
+        err = mt_ipt_append(ipt, "raw_out", l->chain_name, ok, 8);
+        if (err != MT_OK) { return err; }
+        /* NDM can replace the connection mark with a device policy on replies.
+         * Restore only connmark, never reroute the return packet itself. */
+        const char *save[] = {"-i", name, "-m", "set", "--match-set", set, "src",
+                              "-j", "CONNMARK", "--set-mark", mark};
+        err = mt_ipt_append(ipt, "mangle", reply, save, 11);
+        if (err != MT_OK) { return err; }
+    }
+    if (p->config.enabled) {
+        const char *wrong[] = {"-m", "mark", "--mark", mark, "-j", "DROP"};
+        err = mt_ipt_append(ipt, "raw_out", l->chain_name, wrong, 6);
+        if (err != MT_OK) { return err; }
+        err = mt_kn_policy_guard(p, ipt, "raw_out", l->chain_name);
+        if (err != MT_OK) { return err; }
+    }
+    const char *deny[] = {"-g", p->deny};
+    err = mt_ipt_append(ipt, "raw_out", l->chain_name, deny, 2);
+    if (err != MT_OK) { return err; }
+    err = mt_ipt_append_ordered(ipt, "mangle", "FORWARD", l->priority, back, 6);
+    if (err != MT_OK) { return err; }
+    return mt_ipt_append_ordered(ipt, "raw_out", p->egress, l->priority, out, 7);
+}
+#endif
+
+/* Stage every group before committing the table in one transaction. */
 static mt_err_t build_iptables_rules(mt_ipset_to_link_t *l, mt_ipt_t *ipt, const char *ipset_name) {
     if (!ipt) { return MT_OK; }
 
@@ -114,6 +185,8 @@ static mt_err_t build_iptables_rules(mt_ipset_to_link_t *l, mt_ipt_t *ipt, const
     if (err != MT_OK) { return err; }
 
 #ifdef MT_ENTWARE_KN
+    err = stage_guard(l, ipt, ipset_name, false);
+    if (err != MT_OK) { return err; }
     err = mt_kn_policy_route_guard(l->policy, ipt, "filter", l->chain_name, l->mark);
     if (err != MT_OK) { return err; }
 #endif
@@ -190,6 +263,10 @@ mt_err_t mt_ipset_to_link_prepare_iptables(mt_ipset_to_link_t *l) {
 static mt_err_t delete_iptables_rules(mt_ipset_to_link_t *l, mt_ipt_t *ipt) {
     if (!ipt) { return MT_OK; }
     mt_err_t first_err = MT_OK;
+#ifdef MT_ENTWARE_KN
+    const char *set = ipt == l->ipt4 ? mt_ipset_name4(l->ipset) : mt_ipset_name6(l->ipset);
+    first_err = stage_guard(l, ipt, set, true);
+#endif
 
     mt_err_t err = mt_ipt_register_chain_delete(ipt, "filter", l->chain_name);
     if (err != MT_OK && first_err == MT_OK) { first_err = err; }
