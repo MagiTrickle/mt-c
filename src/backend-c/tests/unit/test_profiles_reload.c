@@ -191,6 +191,37 @@ TEST reload_failure_matrix_restores_exact_old_runtime_flags(void) {
     PASS();
 }
 
+TEST invalid_direct_routes_cannot_be_saved_or_applied(void) {
+    mt_config_t cfg = {0}; ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, mt_config_load_buffer(&cfg, original, strlen(original)));
+    mt_app_deps_t deps = {.cfg = &cfg};
+    mt_app_t *app = mt_app_create(&deps); ASSERT(app);
+    mt_ruleset_t *group = mt_app_user_group_at(app, 0);
+    mt_ruleset_t *sub = mt_app_subscription_ruleset_at(app, 0);
+    for (int i = 0; i < 2; i++) {
+        mt_config_t next = {0}; ASSERT_EQ(MT_OK, mt_config_init_defaults(&next));
+        ASSERT_EQ(MT_OK, mt_config_load_buffer(&next, original, strlen(original)));
+        /* A programmatic candidate can reach both operations without parsing YAML. */
+        if (i == 0) {
+            ASSERT_EQ(MT_OK, mt_strset(&next.groups[0]->profile, ""));
+            ASSERT_EQ(MT_OK, mt_strset(&next.groups[0]->iface, "eth+"));
+        } else {
+            ASSERT_EQ(MT_OK, mt_strset(&next.subscriptions[0]->profile, ""));
+            ASSERT_EQ(MT_OK, mt_strset(&next.subscriptions[0]->iface, "bad name"));
+        }
+        char *out = NULL; size_t len = 0;
+        ASSERT_EQ(MT_ERR_INVAL, mt_config_save_buffer(&next, "0.8", &out, &len));
+        ASSERT(out == NULL);
+        ASSERT_EQ(MT_ERR_INVAL, mt_app_apply_config(app, &next, NULL, NULL));
+        ASSERT(mt_app_user_group_at(app, 0) == group);
+        ASSERT(mt_app_subscription_ruleset_at(app, 0) == sub);
+        ASSERT_STR_EQ("tun0", cfg.groups[0]->iface);
+        ASSERT_STR_EQ("tun0", cfg.subscriptions[0]->iface);
+    }
+    mt_app_destroy(app); mt_config_clear(&cfg);
+    PASS();
+}
+
 TEST prepared_apply_keeps_original_objects_until_persistence_succeeds(void) {
     mt_config_t cfg = {0}; ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
     ASSERT_EQ(MT_OK, mt_config_load_buffer(&cfg, original, strlen(original)));
@@ -226,6 +257,7 @@ TEST prepared_apply_keeps_original_objects_until_persistence_succeeds(void) {
 GREATEST_MAIN_DEFS();
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
+    RUN_TEST(invalid_direct_routes_cannot_be_saved_or_applied);
     RUN_TEST(prepared_apply_keeps_original_objects_until_persistence_succeeds);
     RUN_TEST(failed_apply_restores_definitions_and_all_consumers);
     RUN_TEST(reload_overlay_normalizes_preserved_groups_and_clears_absent_subscriptions);

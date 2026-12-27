@@ -231,6 +231,35 @@ TEST used_profile_cannot_disappear_and_direct_selection_clears_reference(void) {
     ASSERT_EQ(200, do_request("PUT", "/api/v1/profiles", "{\"profiles\":[]}", NULL));
     harness_stop(h); PASS();
 }
+TEST direct_route_interfaces_reject_restore_directives(void) {
+    harness_t *h = harness_start(false); ASSERT(h != NULL);
+    const char *group =
+        "{\"id\":\"aabbccdd\",\"interface\":\"lo\\nwan\"}";
+    const char *groups =
+        "{\"groups\":[{\"id\":\"aabbccdd\",\"interface\":\"lo\\rwan\"}]}";
+    const char *subscriptions =
+        "{\"subscriptions\":[{\"id\":\"11223344\",\"name\":\"S\","
+        "\"url\":\"https://example.test\",\"interface\":\"eth0\\nwan\"}]}";
+    const char *subscription =
+        "{\"id\":\"11223344\",\"name\":\"S\",\"url\":\"https://example.test\","
+        "\"interface\":\"eth+\"}";
+    cJSON *out = NULL;
+    ASSERT_EQ(400, do_request("POST", "/api/v1/groups", group, &out));
+    ASSERT_STR_EQ("invalid routing interface", cJSON_GetObjectItemCaseSensitive(out, "error")->valuestring);
+    cJSON_Delete(out);
+    ASSERT_EQ(400, do_request("POST", "/api/v1/subscriptions", subscription, NULL));
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups", groups, NULL));
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/subscriptions", subscriptions, NULL));
+    ASSERT_EQ(0u, mt_app_user_group_count(h->app));
+    ASSERT_EQ(0u, mt_app_subscription_count(h->app));
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups",
+        "{\"id\":\"aabbccdd\",\"interface\":\"eth0.42\",\"enable\":false}", NULL));
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/aabbccdd", group, NULL));
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups", groups, NULL));
+    ASSERT_EQ(1u, mt_app_user_group_count(h->app));
+    ASSERT_STR_EQ("eth0.42", mt_ruleset_group(mt_app_user_group_at(h->app, 0))->iface);
+    harness_stop(h); PASS();
+}
 TEST invalid_profile_requests_do_not_replace_applied_collection(void) {
     harness_t *h = harness_start(false); ASSERT(h != NULL);
     ASSERT_EQ(200, do_request("PUT", "/api/v1/profiles", definition, NULL));
@@ -287,6 +316,7 @@ int main(int argc, char **argv) {
     RUN_TEST(missing_profile_id_is_generated_and_persisted);
     RUN_TEST(profiles_api_and_compatibility_shadows);
     RUN_TEST(used_profile_cannot_disappear_and_direct_selection_clears_reference);
+    RUN_TEST(direct_route_interfaces_reject_restore_directives);
     RUN_TEST(invalid_profile_requests_do_not_replace_applied_collection);
     RUN_TEST(persistence_failure_is_explicit_and_retryable);
     GREATEST_MAIN_END();

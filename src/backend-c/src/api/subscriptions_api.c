@@ -175,7 +175,10 @@ static mt_err_t subscription_from_req(mt_app_t *app, const cJSON *req, const mt_
     if (profile && !cJSON_IsNull(profile) && !cJSON_IsString(profile)) { err = MT_ERR_INVAL; }
     if (err == MT_OK) { err = mt_strset(&sub->profile, request_string(req, "profile")); }
     if (err == MT_OK) { err = mt_app_normalize_route(app, sub->profile, &sub->iface); }
-    if (err != MT_OK) { *err_msg = "invalid or missing routing profile"; }
+    if (err != MT_OK) {
+        *err_msg = sub->profile && !*sub->profile
+            ? "invalid routing interface" : "invalid or missing routing profile";
+    }
     if (err == MT_OK) { err = mt_strset(&sub->url, request_string(req, "url")); }
     if (err == MT_OK) { err = mt_strset(&sub->fetch_iface, fetch_iface); }
     if (err != MT_OK) {

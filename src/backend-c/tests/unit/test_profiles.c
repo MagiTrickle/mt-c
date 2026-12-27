@@ -56,6 +56,30 @@ TEST old_config_remains_valid_and_does_not_gain_fields(void) {
     free(out); mt_config_clear(&c); PASS();
 }
 
+TEST direct_routes_accept_only_literal_interface_tokens(void) {
+    mt_config_t c = {0};
+    const char *valid[] = {
+        "", "blackhole", "eth0", "eth0.42", "veth-test", "wan:1", "tun_0",
+        "abcdefghijklmno"
+    };
+    for (size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
+        char *iface = strdup(valid[i]); ASSERT(iface != NULL);
+        ASSERT_EQ(MT_OK, mt_route_normalize(&c, NULL, &iface));
+        ASSERT_STR_EQ(valid[i], iface); free(iface);
+    }
+    const char *invalid[] = {
+        "lan\nwan",
+        "lan\rwan", "eth0\t", "eth0 ", "eth+", "eth\"0",
+        "eth;0", "eth/0", ".", "..", "abcdefghijklmnop"
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        char *iface = strdup(invalid[i]); ASSERT(iface != NULL);
+        ASSERT_EQ(MT_ERR_INVAL, mt_route_normalize(&c, NULL, &iface));
+        ASSERT_STR_EQ(invalid[i], iface); free(iface);
+    }
+    PASS();
+}
+
 TEST validation_rejects_bad_profiles_and_references(void) {
     const char *invalid[] = {
         "profiles: [{id: a, name: A, interfaces: []}]",
@@ -69,6 +93,10 @@ TEST validation_rejects_bad_profiles_and_references(void) {
         "profiles: [{id: a, name: A, interfaces: [tun0]}, {id: a, name: B, interfaces: [tun1]}]",
         "groups: [{id: 11223344, profile: missing, interface: tun0}]",
         "subscriptions: [{id: 11223344, profile: missing, interface: tun0}]",
+        "groups: [{id: 11223344, interface: 'bad name'}]",
+        "groups: [{id: 11223344, interface: \"lo\\nwan\"}]",
+        "subscriptions: [{id: 11223344, interface: eth+}]",
+        "subscriptions: [{id: 11223344, interface: \"lo\\rwan\"}]",
     };
     for (size_t i = 0; i < sizeof(invalid)/sizeof(invalid[0]); i++) {
         mt_config_t c = {0}; char buf[1024];
@@ -124,6 +152,7 @@ int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(roundtrip_and_primary_shadow);
     RUN_TEST(old_config_remains_valid_and_does_not_gain_fields);
+    RUN_TEST(direct_routes_accept_only_literal_interface_tokens);
     RUN_TEST(validation_rejects_bad_profiles_and_references);
     RUN_TEST(absent_profiles_overlay_and_explicit_clear);
     RUN_TEST(many_profiles_and_candidates_have_no_fixed_count_limit);

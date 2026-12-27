@@ -155,7 +155,10 @@ static mt_err_t group_from_req(mt_app_t *app, const cJSON *req, const mt_group_t
     if (profile && !cJSON_IsNull(profile) && !cJSON_IsString(profile)) { err = MT_ERR_INVAL; }
     if (err == MT_OK) { err = mt_strset(&group->profile, request_string(req, "profile")); }
     if (err == MT_OK) { err = mt_app_normalize_route(app, group->profile, &group->iface); }
-    if (err != MT_OK) { *err_msg = "invalid or missing routing profile"; }
+    if (err != MT_OK) {
+        *err_msg = group->profile && !*group->profile
+            ? "invalid routing interface" : "invalid or missing routing profile";
+    }
     if (err == MT_OK) { err = mt_group_normalize_color(group); }
     if (err != MT_OK) {
         mt_group_free(group);
