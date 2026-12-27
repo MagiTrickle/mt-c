@@ -107,6 +107,7 @@ struct daemon {
     char ndm_names[64][16];
     size_t n_ndm_names;
     bool ndm_all, kernel_reconcile;
+    bool egress_guard;
 #endif
     mt_loop_t *loop;
     mt_dnsproxy_t *proxy;
@@ -443,6 +444,12 @@ static void on_match(const mt_match_action_t *action, void *ud)
 {
     struct daemon *d = ud;
     mt_ruleset_t *rs = find_ruleset(d, action->group_id);
+#ifdef MT_ENTWARE_KN
+    if (d->egress_guard && (!rs || !mt_ruleset_runtime_enabled(rs))) {
+        mt_dnsproxy_reject_answer(d->proxy);
+        return;
+    }
+#endif
     if (rs == NULL) {
         return;
     }
@@ -467,6 +474,9 @@ static void on_match(const mt_match_action_t *action, void *ud)
         if (err == MT_OK) { break; }
     }
 
+#ifdef MT_ENTWARE_KN
+    if (err != MT_OK && d->egress_guard) { mt_dnsproxy_reject_answer(d->proxy); }
+#endif
     /* A successful set write is not the final routing winner. Avoid formatting
      * or copying its diagnostic metadata unless DEBUG is enabled. */
     if (err == MT_OK && mt_log_level() > MT_LOG_DEBUG) { return; }
@@ -691,6 +701,12 @@ static void on_route_reconcile_timer(mt_loop_t *loop, void *ud)
             if (err == MT_OK) { err = item; }
         }
     }
+    if (err == MT_OK && mt_nl_rules_dirty(d->watcher)) {
+        mt_err_t e4 = d->ipt4 ? mt_rtnl_restore_rules(d->rtnl, AF_INET) : MT_OK;
+        mt_err_t e6 = d->ipt6 ? mt_rtnl_restore_rules(d->rtnl, AF_INET6) : MT_OK;
+        err = e4 != MT_OK ? e4 : e6;
+        if (err == MT_OK) { mt_nl_rules_synced(d->watcher); }
+    }
 #else
     err = mt_app_reconcile_routes(d->app, NULL);
 #endif
@@ -704,6 +720,12 @@ static void on_route_reconcile_timer(mt_loop_t *loop, void *ud)
     }
     unsigned delay = d->route_retry_ms ? d->route_retry_ms : 100u;
     if (delay > 30000u) { delay = 30000u; }
+#ifdef MT_ENTWARE_KN
+    /* Repeated firmware rewrites may keep nf_mu busy for several seconds.
+     * Avoid sleeping through a recovered uplink after the committer finishes. */
+    if (d->egress_guard && err == MT_ERR_AGAIN && delay > 500u &&
+        !mt_app_routing_ready(d->app)) { delay = 500u; }
+#endif
     /* A busy netfilter rebuild is an expected contention event, not a
      * failed route. Keep retrying but promote it to WARN only if it has
      * lasted long enough to warrant attention. Other failures stay WARN. */
@@ -758,7 +780,7 @@ static void on_ndm_state_changed(void *ud, const char *name)
  * Do NOT trigger this on route changes: MT writes those during a rebuild. */
 static void refresh_policy_addresses(struct daemon *d)
 {
-    if (!d->app || !d->cfg || !d->cfg->app.keenetic_policy.enabled) { return; }
+    if (!d->app || !d->cfg || (!d->egress_guard && !d->cfg->app.keenetic_policy.enabled)) { return; }
     mt_err_t err = mt_app_force_commit_iptables(d->app);
     if (err != MT_OK) { MT_ERROR("failed to refresh policy local addresses: %s", mt_err_str(err)); }
 }
@@ -1011,6 +1033,10 @@ static mt_err_t daemon_start(struct daemon *d, mt_config_t *cfg, const char *con
         MT_ERROR("failed to create DNS pipeline");
         return err != MT_OK ? err : MT_ERR_SYS;
     }
+#ifdef MT_ENTWARE_KN
+    d->egress_guard = mt_kn_egress_requested();
+    mt_dns_pipeline_set_service_hints(d->pipeline, d->egress_guard);
+#endif
     mt_ruleset_snapshot_t *snapshot = mt_ruleset_snapshot_build(cfg);
     if (!snapshot) { return MT_ERR_NOMEM; }
     mt_dns_pipeline_set_snapshot(d->pipeline, snapshot);

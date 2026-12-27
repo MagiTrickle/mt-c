@@ -32,7 +32,7 @@ typedef struct mt_match_action {
                       * final value after failure up to this budget. */
     const char *record_domain; /* domain the DNS answer was about */
     const char *matched_name;  /* alias that satisfied a rule, for logs */
-    const char *record_kind;   /* "A" | "AAAA" | "CNAME" */
+    const char *record_kind;   /* A, AAAA, CNAME, HTTPS or SVCB */
 } mt_match_action_t;
 
 /* Synchronous on the loop thread. The action borrows its strings and
@@ -47,6 +47,9 @@ mt_dns_pipeline_t *mt_dns_pipeline_create(mt_cache_t *cache,
                                           mt_match_sink_cb sink,
                                           void *sink_ud);
 void mt_dns_pipeline_destroy(mt_dns_pipeline_t *p);
+#ifdef MT_ENTWARE_KN
+void mt_dns_pipeline_set_service_hints(mt_dns_pipeline_t *p, bool enabled);
+#endif
 
 /* Takes ownership of snap; frees the previously active one. Call from the
  * loop thread (decisions.md D-17). */

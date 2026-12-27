@@ -130,6 +130,20 @@ reconfigure() {
   killall -$SIGNAL $PROC 2>/dev/null
 }
 
+# Require both hooks before a restart can stop a working daemon.
+if [ "${MT_KN_EGRESS_GUARD:-0}" = 1 ] && { [ "$ACTION" = start ] || [ "$ACTION" = restart ]; }; then
+  for family in ip ip6; do
+    names="/proc/net/${family}_tables_names"
+    if ! grep -qx raw_out "$names" 2>/dev/null; then
+      insmod "/lib/modules/$(uname -r)/${family}table_raw.ko" || :
+      if ! grep -qx raw_out "$names" 2>/dev/null; then
+        echo "Missing Keenetic raw_out table for $family" >&2
+        exit 1
+      fi
+    fi
+  done
+fi
+
 for PROC in $PROCS; do
   case $ACTION in
     start)

@@ -547,6 +547,83 @@ static mt_err_t dump_family(mt_rtnl_t *r, uint16_t msg_type, int family,
     return MT_OK;
 }
 
+#ifdef MT_ENTWARE_KN
+typedef struct {
+    const mt_rtnl_t *owner;
+    int family;
+    bool *present;
+    bool invalid;
+} rule_inventory_t;
+
+typedef struct {
+    uint32_t table, mark;
+    bool restricted;
+} lookup_attrs_t;
+
+static int lookup_attr(const struct nlattr *attr, void *ud)
+{
+    lookup_attrs_t *a = ud;
+    uint16_t type = mnl_attr_get_type(attr);
+    if (type == FRA_IIFNAME || type == FRA_OIFNAME) { a->restricted = true; }
+    if (type != FRA_TABLE && type != FRA_FWMARK && type != FRA_FWMASK) { return MNL_CB_OK; }
+    if (mnl_attr_validate(attr, MNL_TYPE_U32) < 0) { return MNL_CB_ERROR; }
+    uint32_t value = mnl_attr_get_u32(attr);
+    if (type == FRA_FWMASK && value != UINT32_MAX) { a->restricted = true; }
+    if (type == FRA_TABLE) { a->table = value; }
+    if (type == FRA_FWMARK) { a->mark = value; }
+    return MNL_CB_OK;
+}
+
+static void check_lookup(const struct nlmsghdr *h, void *ud)
+{
+    rule_inventory_t *state = ud;
+    if (h->nlmsg_type != RTM_NEWRULE) { return; }
+    if (mnl_nlmsg_get_payload_len(h) < sizeof(struct fib_rule_hdr)) {
+        state->invalid = true;
+        return;
+    }
+    const struct fib_rule_hdr *hdr = mnl_nlmsg_get_payload(h);
+    if (hdr->family != state->family || hdr->action != FR_ACT_TO_TBL || hdr->src_len ||
+        hdr->dst_len || hdr->tos || (hdr->flags & FIB_RULE_INVERT)) { return; }
+    lookup_attrs_t a = {.table = hdr->table};
+    if (mnl_attr_parse(h, sizeof(*hdr), lookup_attr, &a) < 0) {
+        state->invalid = true;
+        return;
+    }
+    if (a.restricted || !a.mark || a.mark != a.table) { return; }
+    for (size_t i = 0; i < state->owner->n_owned_tables; i++) {
+        if (state->owner->owned_tables[i] == a.table) { state->present[i] = true; break; }
+    }
+}
+
+/* One dump per family after a deletion or netlink loss. A normal route
+ * change never deletes and reinstalls live lookup rules. */
+mt_err_t mt_rtnl_restore_rules(mt_rtnl_t *r, int family)
+{
+    if (!r || (family != AF_INET && family != AF_INET6)) { return MT_ERR_INVAL; }
+    if (!r->n_owned_tables) { return MT_OK; }
+    bool *present = calloc(r->n_owned_tables, sizeof(*present));
+    if (!present) { return MT_ERR_NOMEM; }
+    rule_inventory_t state = {r, family, present, false};
+    mt_err_t first = dump_family(r, RTM_GETRULE, family, check_lookup, &state);
+    if (state.invalid) { first = MT_ERR_PROTO; }
+    if (first == MT_OK) {
+        for (size_t i = 0; i < r->n_owned_tables; i++) {
+            if (present[i]) { continue; }
+            uint32_t table = r->owned_tables[i];
+            mt_rtnl_default_route_t block;
+            mt_err_t err = mt_rtnl_get_default_route(r, family, table, 20, &block);
+            if (err == MT_OK && block.found && block.type == RTN_BLACKHOLE) {
+                err = mt_rtnl_rule_add(r, family, table, table);
+            }
+            if (first == MT_OK) { first = err; }
+        }
+    }
+    free(present);
+    return first;
+}
+#endif
+
 typedef struct current_route_ctx {
     int family;
     uint32_t table, priority;

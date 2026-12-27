@@ -41,6 +41,8 @@
 #define MT_DNS_TYPE_AAAA 28
 #define MT_DNS_TYPE_SRV 33
 #define MT_DNS_TYPE_OPT 41
+#define MT_DNS_TYPE_SVCB 64
+#define MT_DNS_TYPE_HTTPS 65
 
 #define MT_DNS_FLAG_QR 0x8000
 #define MT_DNS_FLAG_TC 0x0200

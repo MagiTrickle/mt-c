@@ -32,6 +32,9 @@ void mt_rtnl_close(mt_rtnl_t *r);
  * rule to delete doesn't exist (matches Go's unix.ENOENT swallow). */
 mt_err_t mt_rtnl_rule_add(mt_rtnl_t *r, int family, uint32_t mark, uint32_t table);
 mt_err_t mt_rtnl_rule_del(mt_rtnl_t *r, int family, uint32_t mark, uint32_t table);
+#ifdef MT_ENTWARE_KN
+mt_err_t mt_rtnl_restore_rules(mt_rtnl_t *r, int family);
+#endif
 
 /* Default route (dst 0/0) in `table`, type blackhole, given priority.
  * MT_OK if "already exists" (add) / "no such process" (del) -- matches

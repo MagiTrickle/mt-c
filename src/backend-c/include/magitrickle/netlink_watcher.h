@@ -24,4 +24,8 @@ mt_err_t mt_nl_watcher_create_with_routes(mt_loop_t *loop, mt_nl_link_cb link_cb
                                           void *route_ud, mt_nl_change_cb resync_cb,
                                           void *resync_ud, mt_nl_watcher_t **out);
 void mt_nl_watcher_destroy(mt_nl_watcher_t *w);
+#ifdef MT_ENTWARE_KN
+bool mt_nl_rules_dirty(const mt_nl_watcher_t *w);
+void mt_nl_rules_synced(mt_nl_watcher_t *w);
+#endif
 #endif
