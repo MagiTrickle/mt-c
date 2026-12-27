@@ -353,13 +353,13 @@ def router_api(path, data=None):
         return json.load(response)
 
 
-def wait_for_update(stage, timeout=240):
+def wait_for_update(stage, job_id, timeout=240):
     deadline = time.monotonic() + timeout
     last = None
     while time.monotonic() < deadline:
         try:
             last = router_api("system/update/status")
-            if last.get("stage") in ("succeeded", "failed", "interrupted"):
+            if last.get("job_id") == job_id and last.get("stage") in ("succeeded", "failed", "interrupted"):
                 if last["stage"] != stage:
                     raise SmokeFailure(f"update ended in {last!r}, expected {stage}")
                 return last
@@ -377,7 +377,7 @@ def request_fixture_update(fixture, scenario, expected_stage):
     })
     if not re.fullmatch(r"[0-9a-f]{32}", accepted.get("job_id", "")) or accepted.get("stage") != "queued":
         raise SmokeFailure(f"update request was not queued: {accepted!r}")
-    return wait_for_update(expected_stage)
+    return wait_for_update(expected_stage, accepted["job_id"])
 
 
 def reject_before_manager(serial, fixture, scenario, expected_version):
@@ -488,26 +488,12 @@ def run_webui_upgrade(serial, package, baseline_release, log_dir, browser_script
         preserve_upgrade_config(log_dir, preserved)
         before_hook.update(record_daemon_evidence(serial, "current-before-hook-failure", log_dir))
 
-    signed_transition = {"complete": False}
-
     def before_scenario_change(previous, _next):
         check_update_package_cleanup(serial, previous, log_dir)
-        if previous != "success" or signed_transition["complete"]:
-            return
-        # The published baseline predates manifest verification, so its first
-        # compatibility update intentionally fetches no companions. Once that
-        # package is running, provision only the disposable guest's pinned key
-        # and require a real signed-to-signed package-manager update.
-        check_upgraded_service(serial)
-        preserve_upgrade_config(log_dir, preserved)
-        record_daemon_evidence(serial, "signature-aware-bootstrap", log_dir)
-        fixture.provision_release_key(serial)
-        record_upgrade_baseline(serial)
-        request_fixture_update(fixture, "signed-success", "succeeded")
-        check_upgraded_service(serial)
-        preserve_upgrade_config(log_dir, preserved)
-        record_daemon_evidence(serial, "signed-success", log_dir)
-        signed_transition["complete"] = True
+        if previous == "signed-success":
+            check_upgraded_service(serial)
+            preserve_upgrade_config(log_dir, preserved)
+            record_daemon_evidence(serial, "signed-success", log_dir)
 
     fixture = GitHubFixture(package, release["suffix"], log_dir.parent / "update-fixture",
                             hook_failure_package, before_hook_failure=record_before_hook,
@@ -521,6 +507,21 @@ def run_webui_upgrade(serial, package, baseline_release, log_dir, browser_script
         set_guest_clock(serial)
         try:
             fixture.configure_guest(serial)
+            # A published release after the migration already verifies the
+            # bootstrap. Change only this disposable guest's project key.
+            signed_baseline = serial.run("test -f /usr/share/magitrickle/keys/magitrickle.pem", check=False) == 0
+            if signed_baseline:
+                fixture.provision_release_key(serial)
+            # Move the published daemon to an isolated bootstrap via its own
+            # updater. Drive the signed transition with the pinned browser.
+            request_fixture_update(fixture, "success", "succeeded")
+            check_update_package_cleanup(serial, "success", log_dir)
+            check_upgraded_service(serial)
+            preserve_upgrade_config(log_dir, preserved)
+            record_daemon_evidence(serial, "signature-aware-bootstrap", log_dir)
+            fixture.provision_release_key(serial)
+            record_upgrade_baseline(serial)
+            fixture.scenario = "signed-success"
             command = ["bun", str(browser_script), "--router-url", f"http://127.0.0.1:{API_HOST_PORT}",
                        "--fixture-url", f"http://127.0.0.1:{fixture.control_port}",
                        "--output-dir", str(log_dir / "webui-update")]
@@ -535,7 +536,7 @@ def run_webui_upgrade(serial, package, baseline_release, log_dir, browser_script
                              "missing-manifest-metadata"):
                 reject_before_manager(serial, fixture, scenario, SIGNED_VERSION)
                 check_update_package_cleanup(serial, scenario, log_dir)
-            fixture.require_backend_downloads()
+            fixture.require_backend_downloads(signed_baseline)
         finally:
             fixture.restore_guest(serial)
             (log_dir / "update-fixture-requests.json").write_text(json.dumps(fixture.events, indent=2) + "\n")
@@ -553,9 +554,7 @@ def run_webui_upgrade(serial, package, baseline_release, log_dir, browser_script
     info = router_api("system/update")
     if info.get("installed_version") != SIGNED_VERSION or info.get("installed_revision") != 1:
         raise SmokeFailure("failed update replaced the working signed candidate version")
-    if not signed_transition["complete"]:
-        raise SmokeFailure("browser did not transition from legacy bootstrap to a signed update")
-    print("PASS: legacy bootstrap -> signed SDK update; manifest rejections, invalid archive and stopped-daemon recovery are visible", flush=True)
+    print("PASS: published baseline -> bootstrap -> signed SDK update; manifest rejections, invalid archive and stopped-daemon recovery are visible", flush=True)
 
 
 def run_test(emulator, package, preset, log_dir, openwrt_version, baseline_package=None,
@@ -602,8 +601,11 @@ def run_test(emulator, package, preset, log_dir, openwrt_version, baseline_packa
             run_package_command(serial, f"{manager} update", timeout=180)
             if apk_key:
                 lines = shlex.join(apk_key.decode("ascii").splitlines())
-                serial.run("install -d -m 0700 /tmp/mtci-apk-keys && "
-                           f"printf '%s\\n' {lines} > /tmp/mtci-apk-keys/magitrickle.pem && "
+                # The firmware image lacks install(1). Keep the guest's feed
+                # keys for dependencies during the first package installation.
+                serial.run("mkdir -p /tmp/mtci-apk-keys && chmod 0700 /tmp/mtci-apk-keys && "
+                           "cp /etc/apk/keys/*.pem /tmp/mtci-apk-keys/")
+                serial.run(f"printf '%s\\n' {lines} > /tmp/mtci-apk-keys/magitrickle.pem && "
                            "chmod 0600 /tmp/mtci-apk-keys/magitrickle.pem && "
                            "test ! -e /etc/apk/keys/magitrickle.pem")
             if baseline_package is not None:

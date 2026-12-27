@@ -703,7 +703,7 @@ jobs:
             --suffix "openwrt-${OPENWRT_VERSION}_${{ matrix.name }}.${PACKAGE_EXT}" \
             --before-version "$PKG_VERSION" --before-revision "$PKG_REVISION"
 
-          # Release discovery accepts numeric versions, and the old WebUI
+          # Release discovery accepts numeric versions, and the browser test
           # verifies the running version exactly after restart. Compile the
           # current source with two test-only versions using the already prepared
           # SDK; never relabel/rewrite the production CI artifact or its ELF.
@@ -714,15 +714,15 @@ jobs:
           python3 tools/ci/build-emulator-package.py \
             --sdk "$SDK_DIR" --source "$GITHUB_WORKSPACE" \
             --frontend "$GITHUB_WORKSPACE/src/frontend/dist" \
-            --output "$test_root/candidate-bootstrap" --version 999.999.999 --revision 1
+            --output "$test_root/candidate-bootstrap" --version 999.999.998 --revision 1
           python3 tools/ci/build-emulator-package.py \
             --sdk "$SDK_DIR" --source "$GITHUB_WORKSPACE" \
             --frontend "$GITHUB_WORKSPACE/src/frontend/dist" \
             --release-public-key "$test_root/update-signing.pem" \
-            --output "$test_root/candidate-signed" --version 999.999.1000 --revision 1
+            --output "$test_root/candidate-signed" --version 999.999.999 --revision 1
           shopt -s nullglob
-          bootstrap=("$test_root/candidate-bootstrap"/mt-c_999.999.999-*."$PACKAGE_EXT")
-          signed=("$test_root/candidate-signed"/mt-c_999.999.1000-*."$PACKAGE_EXT")
+          bootstrap=("$test_root/candidate-bootstrap"/mt-c_999.999.998-*."$PACKAGE_EXT")
+          signed=("$test_root/candidate-signed"/mt-c_999.999.999-*."$PACKAGE_EXT")
           test "${#bootstrap[@]}" -eq 1
           test "${#signed[@]}" -eq 1
           cp "${bootstrap[0]}" "$test_root/webui-bootstrap.$PACKAGE_EXT"

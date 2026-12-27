@@ -174,6 +174,12 @@ class RouterEmulatorTest(unittest.TestCase):
         self.assertNotIn("opkg install /tmp/mt-c-ci.ipk", self.commands)
         self.assertFalse(any("wget -T 30 -O /tmp/mtci-dhcp.sh" in command for command in self.commands))
 
+    def test_update_wait_ignores_a_previous_jobs_failure(self):
+        previous = {"job_id": "a" * 32, "stage": "failed", "error": "earlier failure"}
+        current = {"job_id": "b" * 32, "stage": "failed", "error": "signature rejected"}
+        with patch.object(smoke, "router_api", side_effect=[previous, current]), patch.object(smoke.time, "sleep"):
+            self.assertEqual(smoke.wait_for_update("failed", current["job_id"]), current)
+
     def test_upgrade_syncs_clock_after_certificates_before_tls_preflight(self):
         release = {"version": "0.8.7.6", "revision": 1, "suffix": "aarch64_cortex-a53.ipk"}
         baseline = self.directory / "baseline-release.json"
@@ -183,11 +189,13 @@ class RouterEmulatorTest(unittest.TestCase):
         browser_script = self.directory / "webui" / "tests" / "router-update.ts"
         info = {"installed_version": release["version"], "installed_revision": 1,
                 "asset_suffix": release["suffix"], "can_install": True}
-        for fail_clock, chrome in ((True, ""), (False, ""), (False, "/opt/test browser/chrome")):
-            with self.subTest(fail_clock=fail_clock, chrome=chrome), ExitStack() as stack:
+        for fail_clock, chrome, signed in ((True, "", False), (False, "", False),
+                                           (False, "/opt/test browser/chrome", True)):
+            with self.subTest(fail_clock=fail_clock, chrome=chrome, signed=signed), ExitStack() as stack:
                 stack.enter_context(patch.dict(os.environ, CHROME_PATH=chrome))
                 order = []
                 serial = MagicMock()
+                serial.run.return_value = 0 if signed else 1
                 fixture = MagicMock(events=[], control_port=12345)
 
                 @contextmanager
@@ -213,6 +221,9 @@ class RouterEmulatorTest(unittest.TestCase):
                 for name in ("preserve_upgrade_config", "record_upgrade_baseline", "record_daemon_evidence",
                              "check_upgraded_service", "check_update_package_cleanup"):
                     stack.enter_context(patch.object(smoke, name))
+                stack.enter_context(patch.object(smoke, "request_fixture_update",
+                    side_effect=lambda *_: order.append("bootstrap")))
+                fixture.provision_release_key.side_effect = lambda _: order.append("test trust root")
                 browser = stack.enter_context(patch.object(smoke.subprocess, "run",
                     side_effect=launch_browser))
                 invoke = lambda: smoke.run_webui_upgrade(serial, self.package, baseline, log_dir,
@@ -226,8 +237,11 @@ class RouterEmulatorTest(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(RuntimeError, "browser boundary reached"):
                         invoke()
-                    self.assertEqual(order, ["new certificates", "verified guest clock",
-                                             "TLS preflight", "browser upgrade"])
+                    expected = ["new certificates", "verified guest clock", "TLS preflight"]
+                    if signed:
+                        expected.append("test trust root")
+                    self.assertEqual(order, expected + ["bootstrap", "test trust root", "browser upgrade"])
+                    self.assertEqual(fixture.scenario, "signed-success")
                     command = browser.call_args.args[0]
                     if chrome:
                         self.assertEqual(command[-2:], ["--browser-path", chrome])

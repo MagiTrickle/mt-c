@@ -71,25 +71,36 @@ asset match. Prereleases are included; drafts are excluded. GitHub's published
 size and SHA256 must match the unchanged downloaded package. A missing compatible
 release fails the gate instead of using a fabricated baseline or another firmware.
 
-The already prepared SDK then compiles the current source once with the explicit
-test identity `999.999.999-1`. The high numeric version is needed by the previous installed
-WebUI's release discovery and post-restart identity check. The primary production
-artifact is untouched and remains downloadable. The extra build reuses staged
-dependencies with `NO_DEPS=1`, runs only in these two jobs, and is never published.
+The prepared SDK compiles two additional packages from the current source.
+The bootstrap has version `999.999.998-1`. The signed candidate has version
+`999.999.999-1` and includes the disposable test public key. These numeric
+versions satisfy the release selector and the browser's post-restart identity
+check. Both builds reuse staged dependencies with `NO_DEPS=1` and stay local
+to these two jobs. The production artifact retains its normal version and key.
 The persisted YAML format version is the same fixed `MT_CONFIG_VERSION` (`0.8.8`)
 used by every production build (D-99). No separate SDK/CI configuration-version
-override is needed. Only the application identity differs. Compiler/runtime
-flags and the production loader's `0.x` validation remain unchanged; the test
+override is needed. Compiler/runtime flags and the production loader's `0.x` validation remain unchanged; the test
 never rewrites the guest's saved YAML and checks its canonical version marker
 after the failing-hook recovery restart.
 
 On fresh flash the harness first proves that `iptables-save`/`iptables-restore`
 are absent, installs the real previous package through the guest package manager,
 and checks all four IPv4/IPv6 save/restore commands before installing test tools.
-It seeds a real group with a domain rule and a UCI conffile marker. Bun/Playwright
-then clicks the installed old WebUI's Update button. Browser routing substitutes
-only the GitHub release listing; all router APIs, package downloads, manager
-commands, init hooks and process replacement are real.
+The harness verifies the published digest before signing temporary APK copies.
+Initial APK installation uses a temporary key directory with firmware feed keys
+for dependencies and the fixture public key. The updater itself uses only its
+project key directory. The global APK key list stays unchanged.
+
+The harness seeds a group with a domain rule and a UCI conffile marker, then
+requests the bootstrap through the baseline's update API. The fixture advertises
+a package, manifest and signature. A legacy baseline fetches only the package.
+If the installed baseline already has the project key, the harness provisions
+its test key before this step and requires both companions to be fetched.
+The harness checks the running executable and saved configuration after the
+bootstrap and provisions the disposable guest's project key again. Playwright
+then clicks Update in that WebUI to install the signed candidate. Browser routing
+substitutes only the GitHub release listing. All router APIs, package downloads,
+manager commands, init hooks and process replacements are real.
 
 A host HTTPS fixture uses a disposable CA trusted only inside this guest, with
 `api.github.com`/`github.com` host mappings and an isolated guest nft output rule.
@@ -125,7 +136,13 @@ and is not used by this WebUI gate. The relevant apk behavior is visible in the
 [upstream database installer](https://github.com/alpinelinux/apk-tools/blob/v3.0.0/src/database.c)
 (`apk_db_run_pending_script`, `apk_db_install_pkg`).
 
-After every completed attempt (success, invalid archive, retry and failed hook),
+The API also submits seven invalid releases. Missing or duplicate signatures
+and incomplete manifest metadata must fail at release selection. Tampering, an
+incorrect signing key, a relabelled version and a wrong target must fail after
+the companions are fetched. All seven cases must leave the installed version,
+running PID and saved attempt unchanged, without requesting the package.
+
+After every completed attempt, including each rejected release,
 the host reads the real guest `/tmp/mt-c-update-*` entries and requires none to
 remain, including empty directories or dangling symlinks. It never deletes them
 to satisfy the assertion. A bounded wait allows the detached installer's EXIT

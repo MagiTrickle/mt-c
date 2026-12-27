@@ -366,7 +366,11 @@ int main(void) {
     char suffix[192];
     char release_root[] = "/tmp/mt-release-verifier-XXXXXX";
     assert(mkdtemp(release_root));
-    char manifest[PATH_MAX], signature[PATH_MAX], marker[PATH_MAX], verifier_text[4096];
+    char manifest[sizeof(release_root) + sizeof("/package.manifest")];
+    char signature[sizeof(release_root) + sizeof("/package.manifest.sig")];
+    char marker[sizeof(release_root) + sizeof("/verifier-ran")];
+    char verifier_text[sizeof(RELEASE_PUBLIC_KEY) + sizeof(manifest) +
+                       sizeof(signature) + sizeof(marker) + 256];
     snprintf(test_release_keys_dir, sizeof(test_release_keys_dir), "%s", release_root);
     snprintf(test_release_verify_tool, sizeof(test_release_verify_tool), "%s/openssl", release_root);
     snprintf(test_release_public_key, sizeof(test_release_public_key), "%s/magitrickle.pem", release_root);

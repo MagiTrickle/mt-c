@@ -110,7 +110,9 @@ class TestCIOrchestration(unittest.TestCase):
         self.assertIn('"$test_root/hook-failure-package.json" --hook-failure', build)
         self.assertIn('"$SDK_DIR/staging_dir/host/bin/fakeroot" python3 tools/ci/build-upgrade-fixture.py', build)
         self.assertNotIn('            fakeroot python3 tools/ci/build-upgrade-fixture.py', build)
-        self.assertIn("--version 999.999.999 --revision 1", build)
+        for kind, version in (("bootstrap", "999.999.998"), ("signed", "999.999.999")):
+            self.assertIn(f'--output "$test_root/candidate-{kind}" --version {version} --revision 1', prepare)
+            self.assertIn(f'"$test_root/candidate-{kind}"/mt-c_{version}-*."$PACKAGE_EXT"', prepare)
         self.assertIn("PRESET: cudy-${{ matrix.cudy_model }}", build)
         self.assertIn("PROFILE: cudy_${{ matrix.cudy_model }}", build)
         self.assertNotIn("matrix.openwrt_version ==", build)
@@ -499,38 +501,46 @@ class TestReleaseUploadCommand(unittest.TestCase):
     def run_upload(self, package, **env):
         return subprocess.run(
             ["bash", "-e", "-c", self.script], cwd=self.directory,
-            env={**self.env, "PACKAGE": str(package), **env},
+            env={**self.env, "PACKAGE": str(package), "MANIFEST": f"{package}.manifest",
+                 "SIGNATURE": f"{package}.manifest.sig", **env},
             capture_output=True, text=True, timeout=10,
         )
+
+    def make_signed_fixture(self, package):
+        package.write_bytes(b"checked package")
+        Path(f"{package}.manifest").write_bytes(b"manifest")
+        Path(f"{package}.manifest.sig").write_bytes(b"signature")
 
     def upload_calls(self):
         if not self.calls.exists():
             return []
         return [json.loads(line) for line in self.calls.read_text().splitlines()]
 
-    def test_uploads_only_its_own_ipk_or_apk_and_allows_replacement(self):
+    def test_uploads_only_its_own_package_and_companions_and_allows_replacement(self):
         # A second package in the same directory must never be uploaded by
         # this matrix job. Spaces remain within their original arguments.
         (self.directory / "unrelated.ipk").write_bytes(b"another architecture")
         for extension in ("ipk", "apk"):
             with self.subTest(extension=extension):
                 package = self.directory / f"mt-c package.{extension}"
-                package.write_bytes(b"checked package")
+                self.make_signed_fixture(package)
                 tag = f"release tag {extension}"
                 for _ in range(2):
                     result = self.run_upload(package, RELEASE_TAG=tag)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 expected = [
                     "release", "upload", tag, str(package),
+                    f"{package}.manifest", f"{package}.manifest.sig",
                     "--repo", "owner/repository", "--clobber",
                 ]
                 self.assertEqual(self.upload_calls()[-2:], [expected, expected])
 
     def test_missing_tag_or_missing_or_empty_package_never_calls_github(self):
         package = self.directory / "valid.ipk"
-        package.write_bytes(b"checked package")
+        self.make_signed_fixture(package)
         empty = self.directory / "empty.apk"
-        empty.touch()
+        self.make_signed_fixture(empty)
+        empty.write_bytes(b"")
         for filename, tag in (
             (package, ""),
             (self.directory / "missing.ipk", "0.8.7.6"),
@@ -542,9 +552,20 @@ class TestReleaseUploadCommand(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(self.upload_calls(), [])
 
+    def test_missing_or_empty_companion_prevents_upload(self):
+        package = self.directory / "checked.ipk"
+        for suffix in (".manifest", ".manifest.sig"):
+            self.make_signed_fixture(package)
+            companion = Path(f"{package}{suffix}")
+            companion.write_bytes(b"")
+            self.assertNotEqual(self.run_upload(package).returncode, 0)
+            companion.unlink()
+            self.assertNotEqual(self.run_upload(package).returncode, 0)
+        self.assertEqual(self.upload_calls(), [])
+
     def test_upload_failure_fails_the_package_job(self):
         package = self.directory / "checked.apk"
-        package.write_bytes(b"checked package")
+        self.make_signed_fixture(package)
         result = self.run_upload(package, UPLOAD_EXIT_CODE="27")
         self.assertEqual(result.returncode, 27, result.stdout + result.stderr)
         self.assertEqual(len(self.upload_calls()), 1)

@@ -112,6 +112,19 @@ class BaselineTests(unittest.TestCase):
 
 
 class HTTPSFixtureTests(unittest.TestCase):
+    def test_relabelled_manifest_reaches_identity_check(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package = root / "candidate.ipk"
+            package.write_bytes(b"unchanged SDK payload")
+            fixture = updates.GitHubFixture(package, SUFFIX, root / "fixture")
+            scenario = "relabelled-package"
+            expected = updates.release_manifest(fixture.asset_name(scenario), "stable", package.read_bytes())
+            other = fixture.manifest(scenario)
+            self.assertNotEqual(other, expected)
+            self.assertEqual(len(other), len(expected))
+            self.assertNotIn(fixture.version(scenario).encode(), other)
+
     def test_production_hostnames_tls_digests_and_real_invalid_archive(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -172,7 +185,8 @@ class HTTPSFixtureTests(unittest.TestCase):
                                     package.read_bytes())
                         self.assertEqual(payload, expected)
                     if scenario == "success":
-                        self.assertEqual(len(data[0]["assets"]), 1)
+                        # Older daemons select only the package from a signed release.
+                        self.assertEqual(len(data[0]["assets"]), 3)
                     elif scenario == "missing-signature":
                         self.assertEqual([item["name"] for item in data[0]["assets"]],
                                          [asset["name"], asset["name"] + ".manifest"])
@@ -206,6 +220,20 @@ class HTTPSFixtureTests(unittest.TestCase):
                 self.assertEqual(checkpoint.call_args_list,
                                  [call(scenarios[i - 1], scenarios[i]) for i in range(1, len(scenarios))])
                 fixture.require_backend_downloads()
+                for scenario in ("missing-signature", "duplicate-signature", "missing-manifest-metadata",
+                                 "tampered-signature", "wrong-key-signature", "relabelled-package", "wrong-target"):
+                    path = urllib.parse.urlsplit(fixture.metadata(scenario)[0]["assets"][0]["browser_download_url"]).path
+                    fixture.record("https", "GET", path, 404)
+                    with self.subTest(scenario=scenario), self.assertRaisesRegex(updates.UpdateTestError, "requested the package"):
+                        fixture.require_backend_downloads()
+                    fixture.events.pop()
+                with self.assertRaisesRegex(updates.UpdateTestError, "did not download success"):
+                    fixture.require_backend_downloads(signed_baseline=True)
+                for item in fixture.metadata("success")[0]["assets"][1:]:
+                    get(urllib.parse.urlsplit(item["browser_download_url"]).path, "github.com", trusted)
+                fixture.require_backend_downloads(signed_baseline=True)
+                with self.assertRaisesRegex(updates.UpdateTestError, "legacy bootstrap"):
+                    fixture.require_backend_downloads()
                 checkpoint.side_effect = RuntimeError("guest download remains")
                 request = urllib.request.Request(f"http://127.0.0.1:{fixture.control_port}/scenario/failure", data=b"")
                 with self.assertRaises(urllib.error.HTTPError) as failed:

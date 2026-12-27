@@ -211,14 +211,16 @@ use real HTTP/DNS sockets with narrow privileged-operation fakes to verify
 startup recovery, authentication, unchanged configuration and restoration.
 
 The two OpenWrt router-emulator CI targets use a real previous GitHub release
-with an exact firmware/architecture/format match. They install it with the guest
-package manager, then use its actual WebUI to update to current source built by
-the same SDK with a test-only numeric bootstrap version `999.999.999`. The old
-daemon is not expected to fetch companions it does not understand. The upgraded
-daemon then receives an ephemeral test key through the disposable guest harness
-and performs a real signed update to a separately compiled/package-identified
-`999.999.1000` build. Tampered, missing, duplicate and wrong-key signatures,
-relabelled older identities, wrong targets and missing manifest metadata must
+with an exact firmware/architecture/format match. After verifying the published
+package digest, the harness installs it with the guest package manager. The
+installed daemon's update API selects the SDK-built bootstrap `999.999.998` from
+a release containing a package, manifest and signature. Legacy daemons only
+fetch the package. This compatibility check cannot establish trust in the first
+upgrade. A signature-aware baseline must also fetch both companions.
+The harness provisions the disposable guest with a test public key and drives
+the installed WebUI in Chromium to update to a second SDK build, `999.999.999`,
+signed with the matching ephemeral key. Tampered, missing, duplicate and wrong-key
+signatures, relabelled identities, wrong targets and missing manifest metadata must
 fail before package download, attempt persistence or manager launch. All builds use the
 fixed YAML format version `MT_CONFIG_VERSION` (`0.8.8`), independent of release
 identity; the YAML loader is unchanged (D-99). Normal CI artifacts keep their

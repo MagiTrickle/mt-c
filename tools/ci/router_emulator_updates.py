@@ -35,17 +35,17 @@ RELEASE_API = "https://api.github.com" + RELEASE_PATH
 DOWNLOAD_ROOT = f"https://github.com/{REPOSITORY}/releases/download/"
 # The SDK build keeps the real configuration-writer version separately;
 # these deliberately high values identify only disposable update packages.
-TEST_VERSION = "999.999.999"
-SIGNED_VERSION = "999.999.1000"
-TAMPERED_VERSION = "999.999.1001"
-MISSING_SIGNATURE_VERSION = "999.999.1002"
-DUPLICATE_SIGNATURE_VERSION = "999.999.1003"
-WRONG_KEY_VERSION = "999.999.1004"
-RELABELLED_VERSION = "999.999.1005"
-WRONG_TARGET_VERSION = "999.999.1006"
-MISSING_METADATA_VERSION = "999.999.1007"
-FAILURE_VERSION = "999.999.1008"
-HOOK_FAILURE_VERSION = "999.999.1009"
+TEST_VERSION = "999.999.998"
+SIGNED_VERSION = "999.999.999"
+TAMPERED_VERSION = "999.999.1002"
+MISSING_SIGNATURE_VERSION = "999.999.1003"
+DUPLICATE_SIGNATURE_VERSION = "999.999.1004"
+WRONG_KEY_VERSION = "999.999.1005"
+RELABELLED_VERSION = "999.999.1006"
+WRONG_TARGET_VERSION = "999.999.1007"
+MISSING_METADATA_VERSION = "999.999.1008"
+FAILURE_VERSION = "999.999.1000"
+HOOK_FAILURE_VERSION = "999.999.1001"
 BROKEN_PACKAGE = b"mt-c emulator fixture: intentionally invalid package archive\n"
 
 
@@ -234,7 +234,9 @@ class GitHubFixture:
     def canonical_manifest(self, scenario):
         manifest = release_manifest(self.asset_name(scenario), "stable", self.payload(scenario))
         if scenario == "relabelled-package":
-            manifest = manifest.replace(self.version(scenario).encode(), SIGNED_VERSION.encode())
+            # Use another four-digit patch version. A shorter label fails the
+            # metadata size check before the daemon can verify the signature.
+            manifest = manifest.replace(self.version(scenario).encode(), HOOK_FAILURE_VERSION.encode())
         elif scenario == "wrong-target":
             old = self.suffix.removesuffix(Path(self.suffix).suffix).split("_", 1)[-1].encode()
             replacement = old[:-1] + (b"4" if old[-1:] != b"4" else b"3")
@@ -273,23 +275,23 @@ class GitHubFixture:
         assets = [{"name": name, "state": "uploaded", "size": len(payload),
                    "digest": "sha256:" + hashlib.sha256(payload).hexdigest(),
                    "browser_download_url": url}]
-        if scenario != "success":
-            manifest, signature = self.manifest(scenario), self.signature(scenario)
-            manifest_asset = {"name": name + ".manifest", "state": "uploaded",
-                              "size": len(manifest),
-                              "digest": "sha256:" + hashlib.sha256(manifest).hexdigest(),
-                              "browser_download_url": url + ".manifest"}
-            if scenario == "missing-manifest-metadata":
-                manifest_asset.pop("digest")
-            assets.append(manifest_asset)
-            if scenario != "missing-signature":
-                signature_asset = {"name": name + ".manifest.sig", "state": "uploaded",
-                                   "size": len(signature),
-                                   "digest": "sha256:" + hashlib.sha256(signature).hexdigest(),
-                                   "browser_download_url": url + ".manifest.sig"}
-                assets.append(signature_asset)
-                if scenario == "duplicate-signature":
-                    assets.append(dict(signature_asset))
+        # Even a legacy updater sees full signed releases on GitHub.
+        manifest, signature = self.manifest(scenario), self.signature(scenario)
+        manifest_asset = {"name": name + ".manifest", "state": "uploaded",
+                          "size": len(manifest),
+                          "digest": "sha256:" + hashlib.sha256(manifest).hexdigest(),
+                          "browser_download_url": url + ".manifest"}
+        if scenario == "missing-manifest-metadata":
+            manifest_asset.pop("digest")
+        assets.append(manifest_asset)
+        if scenario != "missing-signature":
+            signature_asset = {"name": name + ".manifest.sig", "state": "uploaded",
+                               "size": len(signature),
+                               "digest": "sha256:" + hashlib.sha256(signature).hexdigest(),
+                               "browser_download_url": url + ".manifest.sig"}
+            assets.append(signature_asset)
+            if scenario == "duplicate-signature":
+                assets.append(dict(signature_asset))
         return [{"id": 999000 + self.scenarios().index(scenario),
                  "tag_name": version, "draft": False, "prerelease": False,
                  "published_at": "2099-01-01T00:00:00Z", "assets": assets}]
@@ -299,31 +301,34 @@ class GitHubFixture:
             self.events.append(dict(transport=transport, method=method, path=path, status=status))
             (self.directory / "requests.json").write_text(json.dumps(self.events, indent=2) + "\n")
 
-    def require_backend_downloads(self):
+    def require_backend_downloads(self, signed_baseline=False):
+        requested = {event["path"] for event in self.events if event["transport"] == "https"}
         fetched = {event["path"] for event in self.events
                    if event["transport"] == "https" and event["status"] == 200}
         for scenario in ("success", "signed-success", "failure", "hook-failure"):
             assets = self.metadata(scenario)[0]["assets"]
-            required = assets[:1] if scenario == "success" else assets
-            for asset in required:
-                expected = {urllib.parse.urlsplit(
-                    self.metadata(scenario, repo)[0]["assets"][assets.index(asset)]["browser_download_url"]).path
+            for index, asset in enumerate(assets):
+                paths = {urllib.parse.urlsplit(
+                    self.metadata(scenario, repo)[0]["assets"][index]["browser_download_url"]).path
                     for repo in self.repositories(scenario)}
-                if not expected.intersection(fetched):
+                if scenario == "success" and not signed_baseline and index:
+                    if paths.intersection(requested):
+                        raise UpdateTestError("legacy bootstrap unexpectedly requested signing companions")
+                elif not paths.intersection(fetched):
                     raise UpdateTestError(
                         f"production updater did not download {scenario} asset {asset['name']} over HTTPS")
         for scenario in ("tampered-signature", "wrong-key-signature",
-                         "relabelled-package", "wrong-target"):
+                         "relabelled-package", "wrong-target", "missing-signature",
+                         "duplicate-signature", "missing-manifest-metadata"):
             assets = self.metadata(scenario)[0]["assets"]
-            package_path = urllib.parse.urlsplit(assets[0]["browser_download_url"]).path
-            companion_paths = {urllib.parse.urlsplit(asset["browser_download_url"]).path
-                               for asset in assets[1:]}
-            if package_path in fetched or not companion_paths.issubset(fetched):
-                raise UpdateTestError(f"{scenario} did not fail after companion verification and before package download")
-        bootstrap_companions = {urllib.parse.urlsplit(asset["browser_download_url"]).path
-                                for asset in self.metadata("success")[0]["assets"][1:]}
-        if bootstrap_companions.intersection(fetched):
-            raise UpdateTestError("legacy bootstrap unexpectedly fetched signature-aware companions")
+            paths = [urllib.parse.urlsplit(asset["browser_download_url"]).path for asset in assets]
+            if paths[0] in requested:
+                raise UpdateTestError(f"{scenario} requested the package before authenticating it")
+            if scenario in ("missing-signature", "duplicate-signature", "missing-manifest-metadata"):
+                if requested.intersection(paths[1:]):
+                    raise UpdateTestError(f"{scenario} should have failed during release selection")
+            elif not fetched.issuperset(paths[1:]):
+                raise UpdateTestError(f"{scenario} did not reach companion verification")
         if RELEASE_PATH not in fetched:
             raise UpdateTestError("production updater did not verify GitHub release metadata")
 
@@ -449,10 +454,12 @@ class GitHubFixture:
         expected = hashlib.sha256(self.public_key.read_bytes()).hexdigest()
         serial.run(f"wget -T 30 -O /tmp/mtci-release-signing.pem "
                    f"http://10.0.2.2:{self.control_port}/release-signing.pem && "
-                   f"printf '%s  %s\n' '{expected}' /tmp/mtci-release-signing.pem | sha256sum -c - && "
-                   "install -d -m 0755 /usr/share/magitrickle/keys && "
-                   "install -m 0644 /tmp/mtci-release-signing.pem "
+                   f"printf '%s  %s\\n' '{expected}' /tmp/mtci-release-signing.pem | sha256sum -c -")
+        serial.run("mkdir -p /usr/share/magitrickle/keys && "
+                   "chmod 0755 /usr/share/magitrickle/keys && "
+                   "cp /tmp/mtci-release-signing.pem "
                    "/usr/share/magitrickle/keys/magitrickle.pem && "
+                   "chmod 0644 /usr/share/magitrickle/keys/magitrickle.pem && "
                    "rm -f /tmp/mtci-release-signing.pem && "
                    "test ! -e /etc/apk/keys/magitrickle.pem")
 
