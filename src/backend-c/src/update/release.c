@@ -105,8 +105,8 @@ struct mt_update_feed {
     mt_bytebuf_t object;
     cJSON *latest;
     size_t total;
-    unsigned count, depth;
-    bool preview, quoted, escaped;
+    unsigned count, depth, page_end;
+    bool preview, quoted, escaped, found_channel;
     enum { FEED_START, FEED_FIRST, FEED_NEXT, FEED_OBJECT, FEED_AFTER, FEED_END, FEED_FAILED } state;
 };
 
@@ -114,6 +114,7 @@ mt_update_feed_t *mt_update_feed_new(bool preview) {
     mt_update_feed_t *feed = calloc(1, sizeof(*feed));
     if (feed) {
         feed->preview = preview;
+        feed->page_end = MT_UPDATE_RELEASE_COUNT;
         mt_bytebuf_init_bounded(&feed->object, MT_UPDATE_RELEASE_LIMIT);
     }
     return feed;
@@ -126,25 +127,54 @@ void mt_update_feed_free(mt_update_feed_t *feed) {
     free(feed);
 }
 
+static bool needs_page(const mt_update_feed_t *feed) {
+    return !feed->found_channel && feed->count == feed->page_end &&
+           feed->count < MT_UPDATE_RELEASE_COUNT;
+}
+
+unsigned mt_update_feed_next_page(mt_update_feed_t *feed, unsigned *page) {
+    if (!feed || !page) { return 0; }
+    if (feed->state == FEED_END && needs_page(feed)) {
+        feed->state = FEED_START;
+    } else if (feed->state != FEED_START || feed->page_end != MT_UPDATE_RELEASE_COUNT || feed->total) {
+        return 0;
+    }
+    /* Match WebUI: start with two, then grow aligned pages without
+     * re-reading earlier entries. Offsets: 0, 2, 4, 8, 16, 32, 64, 96. */
+    unsigned limit = feed->count ? feed->count : 2U;
+    if (limit > 32U) { limit = 32U; }
+    if (limit > MT_UPDATE_RELEASE_COUNT - feed->count) {
+        limit = MT_UPDATE_RELEASE_COUNT - feed->count;
+    }
+    *page = 1U + feed->count / limit;
+    feed->page_end = feed->count + limit;
+    return limit;
+}
+
 static bool consider_release(mt_update_feed_t *feed) {
     cJSON *item = mt_json_parse_document((const char *)feed->object.data, feed->object.len);
     feed->object.len = 0;
     if (!item) { return false; }
-    if (published(item) &&
-        (feed->preview || cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(item, "prerelease"))) &&
-        (!feed->latest || strcmp(string(item, "published_at"), string(feed->latest, "published_at")) > 0)) {
-        cJSON_Delete(feed->latest);
-        feed->latest = item;
-    } else {
-        cJSON_Delete(item);
+    if (published(item)) {
+        bool pre = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(item, "prerelease"));
+        /* Searching for dev stops at a page containing a prerelease, but a
+         * more recently published stable release remains eligible on dev. */
+        if (pre == feed->preview) { feed->found_channel = true; }
+        if ((!pre || feed->preview) &&
+            (!feed->latest || strcmp(string(item, "published_at"), string(feed->latest, "published_at")) > 0)) {
+            cJSON_Delete(feed->latest);
+            feed->latest = item;
+            return true;
+        }
     }
+    cJSON_Delete(item);
     return true;
 }
 
 bool mt_update_feed_write(mt_update_feed_t *feed, const char *data, size_t len) {
     /* Also bound whitespace outside the release objects. */
-    const size_t max_bytes = MT_UPDATE_RELEASE_COUNT * MT_UPDATE_RELEASE_LIMIT + 1024U;
     if (!feed || feed->state == FEED_FAILED) { return false; }
+    const size_t max_bytes = feed->page_end * MT_UPDATE_RELEASE_LIMIT + 1024U;
     if (!data || len > max_bytes - feed->total) { goto invalid; }
     feed->total += len;
     size_t start = 0;
@@ -156,7 +186,7 @@ bool mt_update_feed_write(mt_update_feed_t *feed, const char *data, size_t len) 
             else if ((feed->state == FEED_FIRST || feed->state == FEED_AFTER) && ch == ']') { feed->state = FEED_END; }
             else if (feed->state == FEED_AFTER && ch == ',') { feed->state = FEED_NEXT; }
             else if ((feed->state == FEED_FIRST || feed->state == FEED_NEXT) && ch == '{') {
-                if (++feed->count > MT_UPDATE_RELEASE_COUNT) { goto invalid; }
+                if (++feed->count > feed->page_end) { goto invalid; }
                 feed->state = FEED_OBJECT;
                 start = i;
             } else { goto invalid; }
@@ -279,7 +309,7 @@ const char *mt_update_resolve(const mt_update_feed_t *feed,
     if (!mt_update_version_parse(tag, 1, &target) || target.development) { return "Invalid release tag"; }
     int comparison = mt_update_version_compare(&target, &current);
     if (comparison < 0 || (comparison == 0 && !retry)) { return "No newer version"; }
-    if (!feed || feed->state != FEED_END) { return "Invalid release metadata"; }
+    if (!feed || feed->state != FEED_END || needs_page(feed)) { return "Invalid release metadata"; }
     const cJSON *release = feed->latest;
     const cJSON *id = cJSON_GetObjectItemCaseSensitive(release, "id");
     if (!release || strcmp(string(release, "tag_name"), tag) || !cJSON_IsNumber(id) ||

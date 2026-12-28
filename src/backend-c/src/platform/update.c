@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <cjson/cJSON.h>
 #include <curl/curl.h>
@@ -640,26 +641,40 @@ static CURL *http_client(transfer_t *t, const char *url) {
 }
 
 static const char *fetch_metadata(const update_job_t *job, mt_update_asset_t *asset) {
-    /* Re-fetch the same list as the browser. Never trust its choice until
-     * we have validated the entire response, including the last release. */
+    /* Recheck the requested channel independently. Reuse the connection and
+     * the original 180-second metadata deadline across all required pages. */
     const char *error = "Cannot contact GitHub; try again later";
     transfer_t t = {.fd = -1, .feed = mt_update_feed_new(job->preview)};
     if (!t.feed) { return error; }
-    CURL *curl = http_client(&t, MT_UPDATE_API "?per_page=100");
+    CURL *curl = http_client(&t, MT_UPDATE_API);
     struct curl_slist *headers = curl_slist_append(NULL, "Accept: application/vnd.github+json");
-    if (curl && headers && curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers) == CURLE_OK &&
-        curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "") == CURLE_OK) {
+    struct timespec start, now;
+    if (!curl || !headers || curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "") != CURLE_OK ||
+        clock_gettime(CLOCK_MONOTONIC, &start)) { goto done; }
+    unsigned page, limit;
+    while ((limit = mt_update_feed_next_page(t.feed, &page)) != 0) {
+        char url[sizeof(MT_UPDATE_API) + 48];
+        if (page == 1) {
+            snprintf(url, sizeof(url), MT_UPDATE_API "?per_page=%u", limit);
+        } else {
+            snprintf(url, sizeof(url), MT_UPDATE_API "?per_page=%u&page=%u", limit, page);
+        }
+        if (clock_gettime(CLOCK_MONOTONIC, &now)) { goto done; }
+        long remaining = 180L - (long)(now.tv_sec - start.tv_sec);
+        if (remaining <= 0 || curl_easy_setopt(curl, CURLOPT_TIMEOUT, remaining) != CURLE_OK ||
+            curl_easy_setopt(curl, CURLOPT_URL, url) != CURLE_OK) { goto done; }
         CURLcode code = curl_easy_perform(curl);
         long status = 0;
-        if (curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) == CURLE_OK && status == 200) {
-            if (code == CURLE_OK) {
-                error = mt_update_resolve(t.feed, job->tag, job->release_id, job->suffix,
-                    MT_VERSION, MT_PACKAGE_REVISION, job->retry, asset);
-            } else if (code == CURLE_WRITE_ERROR) {
-                error = "Invalid release metadata";
-            }
+        if (curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK || status != 200) {
+            goto done;
         }
+        if (code == CURLE_WRITE_ERROR) { error = "Invalid release metadata"; }
+        if (code != CURLE_OK) { goto done; }
     }
+    error = mt_update_resolve(t.feed, job->tag, job->release_id, job->suffix,
+                              MT_VERSION, MT_PACKAGE_REVISION, job->retry, asset);
+done:
     if (curl) { curl_easy_cleanup(curl); }
     curl_slist_free_all(headers);
     mt_update_feed_free(t.feed);

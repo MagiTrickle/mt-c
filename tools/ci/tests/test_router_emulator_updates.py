@@ -167,16 +167,29 @@ class HTTPSFixtureTests(unittest.TestCase):
                         request = urllib.request.Request(f"http://127.0.0.1:{fixture.control_port}/scenario/{scenario}", data=b"")
                         with urllib.request.urlopen(request) as response:
                             self.assertEqual(json.load(response), {"scenario": scenario})
-                    metadata_path = old_path if scenario == "success" else current_path
-                    raw = get(metadata_path, "api.github.com", trusted)
-                    data = json.loads(raw)
-                    with urllib.request.urlopen(control + metadata_path) as response:
-                        self.assertEqual(json.load(response), data)
+                    paths = ["/repos/MagiTrickle/mt-c/releases?per_page=2"]
+                    if scenario == "success":
+                        paths = [old_path]
+                    elif scenario == "signed-success":
+                        paths = list(updates.RELEASE_PAGES)
+                    data = []
+                    largest = 0
+                    for path in paths:
+                        raw = get(path, "api.github.com", trusted)
+                        largest = max(largest, len(raw))
+                        page = json.loads(raw)
+                        with urllib.request.urlopen(control + path) as response:
+                            self.assertEqual(json.load(response), page)
+                        if scenario == "signed-success":
+                            self.assertEqual(len(page), int(path.split("per_page=")[1].split("&")[0]))
+                        data.extend(page)
                     if scenario in ("success", "signed-success"):
                         self.assertEqual(len(data), 100)
                         self.assertEqual(len({release["id"] for release in data}), 100)
                         self.assertIs(max(data, key=lambda entry: entry["published_at"]), data[-1])
-                        self.assertEqual(len(raw) > 4 * 1024 * 1024, scenario == "signed-success")
+                        self.assertEqual(largest > 4 * 1024 * 1024, scenario == "signed-success")
+                        self.assertTrue(all(entry["prerelease"] for entry in data[:-1]))
+                        self.assertFalse(data[-1]["prerelease"])
                         count = len(data[-1]["assets"])
                         self.assertGreater(count, 3)
                         for entry in data[:-1]:

@@ -102,6 +102,74 @@ static const char *finish(const mt_update_feed_t *feed, const char *suffix) {
     return mt_update_resolve(feed, "0.8.3", 100, suffix, "0.8.2.2", 1, false, &out);
 }
 
+static void page_checks(const char *suffix) {
+    unsigned page;
+    cJSON *stable = fixture("0.8.3", suffix, "2026-10-09T00:00:00Z", false);
+    cJSON *beta = fixture("0.8.4", suffix, "2026-10-08T00:00:00Z", true);
+    char *release = cJSON_PrintUnformatted(stable);
+    char *pre = cJSON_PrintUnformatted(beta);
+    cJSON_Delete(stable);
+    cJSON_Delete(beta);
+    assert(release && pre);
+
+    /* Stable does not need to search older pages for dev. */
+    mt_update_feed_t *feed = mt_update_feed_new(false);
+    CHECK(mt_update_feed_next_page(feed, &page) == 2 && page == 1);
+    CHECK(mt_update_feed_write(feed, "[", 1));
+    CHECK(mt_update_feed_write(feed, release, strlen(release)));
+    CHECK(mt_update_feed_write(feed, ",{}]", 4));
+    CHECK(mt_update_feed_next_page(feed, &page) == 0);
+    CHECK(finish(feed, suffix) == NULL);
+    mt_update_feed_free(feed);
+
+    /* Dev waits for an explicit prerelease or exhaustion. Only a complete
+     * continuation may authorize the newer stable release on page one. */
+    for (unsigned scenario = 0; scenario < 4; scenario++) {
+        feed = mt_update_feed_new(true);
+        CHECK(mt_update_feed_next_page(feed, &page) == 2 && page == 1);
+        CHECK(mt_update_feed_write(feed, "[", 1));
+        CHECK(mt_update_feed_write(feed, release, strlen(release)));
+        CHECK(mt_update_feed_write(feed, ",{}]", 4));
+        CHECK(finish(feed, suffix) != NULL);
+        CHECK(mt_update_feed_next_page(feed, &page) == 2 && page == 2);
+        CHECK(mt_update_feed_write(feed, "[", 1));
+        if (scenario) { CHECK(mt_update_feed_write(feed, pre, strlen(pre))); }
+        if (scenario == 0) { CHECK(mt_update_feed_write(feed, "]", 1)); }
+        if (scenario == 1) { CHECK(mt_update_feed_write(feed, ",{}]", 4)); }
+        if (scenario == 3) { CHECK(!mt_update_feed_write(feed, ",{},{}]", 7)); }
+        CHECK(mt_update_feed_next_page(feed, &page) == 0);
+        CHECK((finish(feed, suffix) == NULL) == (scenario < 2));
+        mt_update_feed_free(feed);
+    }
+
+    /* No gaps or overlaps when the only stable release is number 100. */
+    feed = mt_update_feed_new(false);
+    unsigned seen = 0;
+    const unsigned sizes[] = {2, 2, 4, 8, 16, 32, 32, 4};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        unsigned size = mt_update_feed_next_page(feed, &page);
+        CHECK(size == sizes[i] && (page - 1) * size == seen);
+        CHECK(mt_update_feed_write(feed, "[", 1));
+        for (unsigned j = 0; j < size; j++) {
+            if (j) { CHECK(mt_update_feed_write(feed, ",", 1)); }
+            const char *item = ++seen == 100 ? release : pre;
+            CHECK(mt_update_feed_write(feed, item, strlen(item)));
+        }
+        CHECK(mt_update_feed_write(feed, "]", 1));
+    }
+    CHECK(mt_update_feed_next_page(feed, &page) == 0 && seen == 100);
+    CHECK(finish(feed, suffix) == NULL);
+    mt_update_feed_free(feed);
+
+    feed = mt_update_feed_new(false);
+    CHECK(mt_update_feed_next_page(feed, &page) == 2);
+    CHECK(mt_update_feed_next_page(feed, &page) == 0); /* Empty HTTP body. */
+    CHECK(finish(feed, suffix) != NULL);
+    mt_update_feed_free(feed);
+    free(release);
+    free(pre);
+}
+
 static void stream_checks(const char *suffix) {
     cJSON *entry = fixture("0.8.3", suffix, "2026-10-09T00:00:00Z", false);
     cJSON_AddStringToObject(entry, "body", "Обновление 😀 },{ ] [{ \" \\\\ \\\" }");
@@ -330,6 +398,7 @@ int main(void) {
     free(json);
     cJSON_Delete(list);
     stream_checks(suffix);
+    page_checks(suffix);
     printf("%u update release checks passed\n", checks);
     return 0;
 }

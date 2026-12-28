@@ -33,6 +33,12 @@ from sign_release import release_manifest
 REPOSITORY = "MagiTrickle/mt-c"
 RELEASE_PATH = f"/repos/{REPOSITORY}/releases?per_page=100"
 RELEASE_API = "https://api.github.com" + RELEASE_PATH
+# Expected GitHub API windows when the first stable release is number 100.
+RELEASE_PAGES = {
+    f"/repos/{REPOSITORY}/releases?per_page={limit}" + (f"&page={page}" if page > 1 else ""):
+        ((page - 1) * limit, page * limit)
+    for limit, page in ((2, 1), (2, 2), (4, 2), (8, 2), (16, 2), (32, 2), (32, 3), (4, 25))
+}
 DOWNLOAD_ROOT = f"https://github.com/{REPOSITORY}/releases/download/"
 # The SDK build keeps the real configuration-writer version separately;
 # these deliberately high values identify only disposable update packages.
@@ -297,7 +303,7 @@ class GitHubFixture:
                  "tag_name": version, "draft": False, "prerelease": False,
                  "published_at": "2099-01-01T00:00:00Z", "assets": assets}]
 
-    def release_listing(self, repository):
+    def release_listing(self, repository, start=0, stop=100):
         """Exercise selection at position 100 with the whole package matrix.
 
         Only the selected package and its companions are downloadable. Model
@@ -306,7 +312,7 @@ class GitHubFixture:
         """
         release = self.metadata(repository=repository)[0]
         if self.scenario not in ("success", "signed-success"):
-            return [release]
+            return [release][start:stop]
         matrix = runpy.run_path(str(Path(__file__).with_name("build-matrix.py")))["build_matrix"]()
         suffixes = []
         for row in matrix:
@@ -332,13 +338,18 @@ class GitHubFixture:
             return result
 
         history = []
-        for index in range(99):
+        signed = self.scenario == "signed-success"
+        # Exercise the per-object parser even when a single page exceeds 4 MiB.
+        notes = "x" * (60 * 1024) if signed else ""
+        for index in range(start, min(stop, 99)):
             tag = f"998.0.{index}"
             history.append({"id": 998000 + index, "tag_name": tag, "draft": False,
-                            "prerelease": index % 2 == 0, "published_at": "2098-12-31T23:59:59Z",
-                            "assets": assets(tag, self.scenario == "signed-success")})
-        release["assets"].extend(assets(release["tag_name"], True, candidate=True))
-        return [*history, release]
+                            "prerelease": True, "published_at": "2098-12-31T23:59:59Z",
+                            "body": notes, "assets": assets(tag, signed)})
+        if start <= 99 < stop:
+            release["assets"].extend(assets(release["tag_name"], True, candidate=True))
+            history.append(release)
+        return history
 
     def record(self, transport, method, path, status, size=None):
         with self.lock:
@@ -375,10 +386,17 @@ class GitHubFixture:
             elif not fetched.issuperset(paths[1:]):
                 raise UpdateTestError(f"{scenario} did not reach companion verification")
         for transport in ("http", "https"):
-            if not any(event["transport"] == transport and event["scenario"] == "signed-success"
-                       and event["path"] == RELEASE_PATH and event["status"] == 200
-                       and event["bytes"] > 4 * 1024 * 1024 for event in self.events):
-                raise UpdateTestError(f"missing signed release list over 4 MiB via {transport}")
+            listings = [event for event in self.events if event["transport"] == transport
+                        and event["path"].startswith("/repos/")]
+            pages = [event for event in listings if event["scenario"] == "signed-success"]
+            if ([event["path"] for event in pages] != list(RELEASE_PAGES) or
+                    any(event["status"] != 200 for event in pages)):
+                raise UpdateTestError(f"incorrect signed release pagination via {transport}")
+            if not any(event["bytes"] > 4 * 1024 * 1024 for event in pages):
+                raise UpdateTestError(f"missing signed release page over 4 MiB via {transport}")
+            ordinary = [event for event in listings if event["scenario"] == "failure"]
+            if not ordinary or any(event["path"] != next(iter(RELEASE_PAGES)) for event in ordinary):
+                raise UpdateTestError(f"unnecessary release pagination via {transport}")
 
     def make_certificates(self):
         def openssl(*args):
@@ -418,9 +436,14 @@ class GitHubFixture:
                     return
                 if transport == "http" or self.headers.get("Host") == "api.github.com":
                     for repo in fixture.repositories(fixture.scenario):
-                        if self.path == f"/repos/{repo}/releases?per_page=100":
-                            self.send_payload(json.dumps(fixture.release_listing(repo), separators=(",", ":")).encode())
-                            return
+                        if fixture.scenario == "success" and self.path == f"/repos/{repo}/releases?per_page=100":
+                            listing = fixture.release_listing(repo)  # Installed 0.9.3 client.
+                        elif repo == REPOSITORY and self.path in RELEASE_PAGES:
+                            listing = fixture.release_listing(repo, *RELEASE_PAGES[self.path])
+                        else:
+                            continue
+                        self.send_payload(json.dumps(listing, separators=(",", ":")).encode())
+                        return
                 if transport == "https" and self.headers.get("Host") == "github.com":
                     for scenario in fixture.scenarios():
                         for repo in fixture.repositories(scenario):

@@ -2,29 +2,36 @@
 
 ## Flow
 
-WebUI fetches `MagiTrickle/mt-c/releases?per_page=100` once on each page load.
-One GitHub response contains both stable and prerelease entries: stable selects
-the most recently published non-draft stable release, and dev selects the latest
-non-draft release including prereleases. These choices are retained **only in
-memory for the current page**. Opening the version popup and switching stable/dev
-do not issue another GitHub request. Reloading the page fetches the list again;
-an explicit Retry after an error can also fetch again. No release list is stored
-in localStorage, and no TTL or ETag is used. Simultaneous checks share an in-flight
-request, with GitHub rate-limit backoff; empty/error responses never display
-"Up to date". Router tokens are never sent to GitHub. Actions-only artifacts
-are not updates.
+WebUI starts each page load with `MagiTrickle/mt-c/releases?per_page=2`.
+Stable stops at the first page containing a published stable release. Dev
+looks for a published prerelease. Only a missing channel triggers another
+request, ending at a short or empty page or 100 records. Both clients ask
+for 2, 2, 4, 8, 16, 32, 32 and 4 records at most, using the corresponding
+GitHub page numbers to avoid rereading the start of a fixed list. These
+requests transfer metadata. Only an installation downloads package files.
 
-Each client reads the array incrementally. The 4 MiB byte limit applies to
-**one release object**, including its assets. The first 100 objects can together
-exceed that limit. The browser keeps the two channel candidates and the daemon
-keeps one. A tie keeps the first entry. An asset's upload time never overrides
-the release publication time on mt-c. A truncated response, malformed array,
-101st entry or oversized object invalidates the entire check, even when an
-earlier object matched. Both clients still make one request each. The daemon
-asks for compression when supported and applies bounds to decompressed data.
+Within the pages needed for each channel, publication time decides. Stable
+excludes prereleases. Dev includes both, so a newer stable release still
+wins over an older beta. A tie keeps the first entry. Asset timestamps are
+ignored. This relies on the order GitHub returns for discovery. A publication
+farther down the list cannot displace a candidate after the search stops.
+
+The tab retains channel choices and the next offset in memory. Opening the
+popup or switching to an already resolved channel reuses the result. Switching
+to an unresolved channel continues from the next page. Reloading or explicitly
+retrying starts fresh. Concurrent checks share a request. GitHub rate limits
+trigger backoff and failed checks never report "Up to date". The browser
+allows 60 seconds for a search and sends no router tokens to GitHub.
+Actions-only artifacts are not updates.
+
+Each client reads each array incrementally. The 4 MiB limit applies to
+**one release object**, including its assets. A page can be larger. A
+truncated or malformed page, excess entry or oversized object invalidates
+that search even if an earlier record matched. The daemon requests compression
+when supported and checks decompressed data within one 180-second deadline.
 
 On Update, **the existing daemon** prepares the package on a background thread.
-It independently re-fetches that same release list and verifies release ID/tag,
+It independently searches from the first two entries and verifies release ID/tag,
 newer version/revision, exact build/firmware target, official download URL, size
 and SHA-256 over HTTPS. It also requires exactly one `<package>.manifest` and
 one `<package>.manifest.sig`. The deterministic manifest binds the project,
@@ -113,7 +120,7 @@ Do not replace the firmware's `/bin/sh` as a workaround.
 
 ### Legacy bootstrap and key rotation
 
-Version 0.9.3 requests the same 100 entries but still limits the **entire**
+Version 0.9.3 still requests up to 100 entries at once and limits the **entire**
 response. Its browser counts JavaScript string units and its daemon checks
 4 MiB of bytes independently. Before the first rollout, check the size of the
 public response with the full set of packages, manifests and signatures.
@@ -242,7 +249,9 @@ The harness provisions the disposable guest with a test public key and drives
 the installed WebUI in Chromium to update to a second SDK build, `999.999.999`,
 signed with the matching ephemeral key. This time every one of the 100 releases
 has the complete package matrix and both companions per package. Browser and
-daemon must each read a list larger than 4 MiB and select the final entry.
+daemon must each follow the same eight pages to the only stable entry at
+position 100. At least one page must exceed 4 MiB. The next scenario has
+an immediate stable match and must use only the two-entry endpoint.
 Only the selected target's files are real downloads. Tampered, missing,
 duplicate and wrong-key signatures, relabelled identities, wrong targets and
 missing manifest metadata must fail before package download, attempt

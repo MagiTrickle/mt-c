@@ -54,6 +54,10 @@ bool mt_update_download_host_allowed(const char *url);
  * The feed owns its buffers and selected release until mt_update_feed_free. */
 typedef struct mt_update_feed mt_update_feed_t;
 mt_update_feed_t *mt_update_feed_new(bool preview);
+/* Start a paginated search, then call after each successful HTTP response.
+ * Returns the per_page value and writes the 1-based page, or returns zero
+ * when no further page can be read. Resolve still requires a complete feed. */
+unsigned mt_update_feed_next_page(mt_update_feed_t *feed, unsigned *page);
 bool mt_update_feed_write(mt_update_feed_t *feed, const char *data, size_t len);
 void mt_update_feed_free(mt_update_feed_t *feed);
 

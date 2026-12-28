@@ -102,7 +102,9 @@ The harness checks the running executable and saved configuration after the
 bootstrap and provisions the disposable guest's project key again. Playwright
 then clicks Update in that WebUI to install the signed candidate. For this hop
 all 100 releases advertise every target and both companions. Both browser and
-daemon must select the last publication from a list over 4 MiB. Browser routing
+daemon must start with two records and select the only stable entry at
+position 100 across eight pages, including a page larger than 4 MiB. The
+following immediate match must use only the first endpoint. Browser routing
 substitutes only the GitHub release listing. All router APIs, package downloads,
 manager commands, init hooks and process replacements are real.
 

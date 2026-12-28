@@ -5772,3 +5772,16 @@ asset timestamps for mt-c, matching the installer's publication clock.
 This changes no router API, manifest, package size limit or trust policy.
 Already installed 0.9.3 code retains its whole-list limit on the first hop.
 See [WebUI updates](../webui-updates.md) for migration and initial trust.
+
+## On-demand release discovery (2026-12-28)
+
+Amends D-74, D-77 and the streaming decision above. For mt-c, start with
+two entries in GitHub API order. Continue only until the requested channel
+appears, the list ends or the 100-entry bound is reached. Stable looks for
+a stable release and dev looks for a prerelease. Dev still accepts newer
+stable releases. Compare publication times within the pages inspected
+for that channel. This deliberately trades global sorting for a smaller
+normal check. Keep channel results in tab memory and share continuations.
+The daemon independently applies the same page schedule before installation.
+Keep per-object bounds, complete-page validation and package authentication.
+The 0.9.3 bootstrap still has its original single-response limit.

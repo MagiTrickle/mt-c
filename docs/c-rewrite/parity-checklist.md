@@ -283,9 +283,9 @@ regressed from the source contract.
 
 - Keep browser/server GitHub selection and package checks. D-78 removes the
   updater-specific root JWT requirement; normal WebUI auth remains unchanged.
-- Process up to 100 releases in one complete response, bound each record at
-  4 MiB and apply the same publication-time selection in WebUI and the daemon.
-  Reject incomplete lists before using any candidate.
+- Start with two release records. Continue only for a missing channel, up to
+  100 records. Bound each record at 4 MiB and apply the same publication-time
+  selection in WebUI and the daemon. Reject incomplete pages before selection.
 - Require an exact signed per-asset manifest binding release/device identity and
   complete package bytes to the packaged MagiTrickle public key; APK handoff also
   uses a command-scoped project key directory without an untrusted bypass.
