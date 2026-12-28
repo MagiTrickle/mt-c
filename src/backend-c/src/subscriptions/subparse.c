@@ -531,7 +531,12 @@ static bool unambiguous_plain_head(const char *text)
 
 static const char *mixed_plain_type(const char *text)
 {
-    if (looks_typed(text, strlen(text))) { return NULL; }
+    /* Dotted names cannot be reserved record names or bare IPv6.
+     * Recognize IPv4 first, since it is also a valid namespace. */
+    if (strchr(text, '.')) {
+        if (is_valid_subnet(text)) { return MT_RULE_SUBNET; }
+        if (is_valid_domain(text)) { return MT_RULE_NAMESPACE; }
+    } else if (looks_typed(text, strlen(text))) { return NULL; }
     /* PCRE2 also accepts metadata such as "rules:" and arbitrary prose.
      * Require a plain rule shape or explicit regex syntax in mixed sources.
      * Regex without such syntax, or with commas, can use DOMAIN-REGEX. */

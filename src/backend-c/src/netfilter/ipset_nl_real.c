@@ -30,6 +30,7 @@ typedef struct nl_real {
     mt_ipset_nl_t base;
     struct mnl_socket *nl;
     uint32_t seq;
+    bool single_only;
 } nl_real_t;
 
 static struct nlmsghdr *put_header(uint8_t *buf, uint16_t cmd, uint16_t flags, uint32_t seq) {
@@ -294,18 +295,8 @@ static mt_err_t real_destroy(mt_ipset_nl_t *self, const char *name) {
     return mt_err_from_errno(code);
 }
 
-static mt_err_t real_add(mt_ipset_nl_t *self, const char *name, const uint8_t *ip, uint8_t iplen,
-                         uint8_t cidr, bool has_timeout, uint32_t timeout, bool replace) {
-    nl_real_t *r = (nl_real_t *)self;
-    uint8_t buf[MT_IPSET_REQBUF];
-    memset(buf, 0, sizeof(buf));
-
-    uint16_t flags = ipset_flags(IPSET_CMD_ADD);
-    if (!replace) { flags |= NLM_F_EXCL; }
-
-    struct nlmsghdr *nlh = put_header(buf, IPSET_CMD_ADD, flags, ++r->seq);
-    mnl_attr_put_strz(nlh, IPSET_ATTR_SETNAME, name);
-
+static void put_add_data(struct nlmsghdr *nlh, const uint8_t *ip, uint8_t iplen, uint8_t cidr,
+                         bool has_timeout, uint32_t timeout) {
     struct nlattr *data = mnl_attr_nest_start(nlh, IPSET_ATTR_DATA);
     if (has_timeout) {
         mnl_attr_put_u32(nlh, IPSET_ATTR_TIMEOUT | NLA_F_NET_BYTEORDER, htonl(timeout));
@@ -318,12 +309,67 @@ static mt_err_t real_add(mt_ipset_nl_t *self, const char *name, const uint8_t *i
     if (cidr != 0) { mnl_attr_put_u8(nlh, IPSET_ATTR_CIDR, cidr); }
     mnl_attr_put_u32(nlh, IPSET_ATTR_LINENO | NLA_F_NET_BYTEORDER, htonl(0));
     mnl_attr_nest_end(nlh, data);
+}
+
+static mt_err_t real_add(mt_ipset_nl_t *self, const char *name, const uint8_t *ip, uint8_t iplen,
+                         uint8_t cidr, bool has_timeout, uint32_t timeout, bool replace) {
+    nl_real_t *r = (nl_real_t *)self;
+    uint8_t buf[MT_IPSET_REQBUF];
+    memset(buf, 0, sizeof(buf));
+
+    uint16_t flags = ipset_flags(IPSET_CMD_ADD);
+    if (!replace) { flags |= NLM_F_EXCL; }
+
+    struct nlmsghdr *nlh = put_header(buf, IPSET_CMD_ADD, flags, ++r->seq);
+    mnl_attr_put_strz(nlh, IPSET_ATTR_SETNAME, name);
+
+    put_add_data(nlh, ip, iplen, cidr, has_timeout, timeout);
 
     int code = 0;
     mt_err_t err = nl_execute(r, nlh, &code, NULL, NULL);
     if (err != MT_OK) { return err; }
     if (code == 0) { return MT_OK; }
     return mt_err_from_errno(code);
+}
+
+/* A protocol-6 restore packs multiple DATA children under ADT. 76 bytes
+ * cover the header, protocol, longest name, LINENO and ADT. Each IPv6
+ * row needs at most 52 more (DATA, timeout, IP, address, CIDR, LINENO). */
+_Static_assert(76u + MT_IPSET_BATCH_SIZE * 52u <= MT_IPSET_REQBUF, "ipset batch too large");
+
+static mt_err_t real_add_permanent(mt_ipset_nl_t *self, const char *name, uint8_t iplen,
+                                   const mt_ipset_staging_entry_t *entries, size_t count) {
+    if (!name || strlen(name) >= MT_IPSET_NAME_SIZE || (iplen != 4 && iplen != 16) ||
+        !entries || !count || count > MT_IPSET_BATCH_SIZE) { return MT_ERR_INVAL; }
+    for (size_t i = 0; i < count; i++) {
+        if (entries[i].deadline || entries[i].cidr > iplen * 8u) { return MT_ERR_INVAL; }
+    }
+    nl_real_t *r = (nl_real_t *)self;
+    if (!r->single_only) {
+        uint8_t buf[MT_IPSET_REQBUF] = {0};
+        struct nlmsghdr *h = put_header(buf, IPSET_CMD_ADD, ipset_flags(IPSET_CMD_ADD), ++r->seq);
+        mnl_attr_put_strz(h, IPSET_ATTR_SETNAME, name);
+        mnl_attr_put_u32(h, IPSET_ATTR_LINENO | NLA_F_NET_BYTEORDER, htonl(0));
+        struct nlattr *adt = mnl_attr_nest_start(h, IPSET_ATTR_ADT);
+        for (size_t i = 0; i < count; i++) {
+            put_add_data(h, entries[i].address, iplen, entries[i].cidr, true, 0);
+        }
+        mnl_attr_nest_end(h, adt);
+        int code = 0;
+        mt_err_t err = nl_execute(r, h, &code, NULL, NULL);
+        if (err != MT_OK) { return err; }
+        if (code != IPSET_ERR_PROTOCOL && code != EOPNOTSUPP && code != EINVAL) {
+            return mt_err_from_errno(code);
+        }
+        /* Some kernels reject bulk ADD. Replaying a possibly applied prefix
+         * is safe only for permanent replace writes to private staging. */
+        r->single_only = true;
+    }
+    for (size_t i = 0; i < count; i++) {
+        mt_err_t err = real_add(self, name, entries[i].address, iplen, entries[i].cidr, true, 0, true);
+        if (err != MT_OK) { return err; }
+    }
+    return MT_OK;
 }
 
 static mt_err_t real_del(mt_ipset_nl_t *self, const char *name, const uint8_t *ip, uint8_t iplen,
@@ -568,6 +614,7 @@ static const mt_ipset_nl_ops_t k_real_ops = {
     .create = real_create,
     .destroy = real_destroy,
     .add = real_add,
+    .add_permanent = real_add_permanent,
     .del = real_del,
     .test = real_test,
     .list4 = real_list4,

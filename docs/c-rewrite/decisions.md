@@ -335,6 +335,17 @@ Time spent building/filling staging is deducted using the monotonic clock;
 expired dynamic entries are skipped, never installed with timeout=0. DNS TTL
 writes remain the response-local, last-write behavior defined by D-87.
 
+Contiguous permanent entries in a private staging set can share one
+protocol-6 ADD request and ACK. Up to 16 DATA rows fit under IPSET_ATTR_ADT
+in the existing 1024-byte request buffer. Expiring entries keep individual
+ADDs with their remaining TTL computed immediately before each send. If the
+kernel rejects bulk ADD with IPSET_ERR_PROTOCOL, EOPNOTSUPP or EINVAL, the
+transport retries the entire batch as individual permanent replace writes
+and uses that path for the rest of its lifetime. This replay is idempotent
+even if the kernel accepted the first rows. Other errors, including errors
+reading the ACK, stop the fill before either live set is swapped. The benchmark
+in `tools/bench/ipset-refresh.c` exercises both families in an isolated kernel.
+
 Temporary names have 30 characters: `mts_`, a 96-bit random nonce, and a family
 suffix. Exclusive CREATE proves ownership; collisions retry with another nonce
 without adopting, flushing or destroying the existing object. Only exact names

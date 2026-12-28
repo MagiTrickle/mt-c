@@ -5,8 +5,8 @@
  * version pinned to 6) is ported byte-for-byte from what
  * github.com/vishvananda/netlink actually sends (nl/ipset_linux.go,
  * ipset_linux.go) rather than from the current kernel UAPI header's
- * IPSET_PROTOCOL=7 default, so the C backend produces the same requests
- * the Go binary already sends in production.
+ * IPSET_PROTOCOL=7 default. Staging fills can group multiple permanent
+ * ADDs in a single protocol-6 IPSET_ATTR_ADT request.
  *
  * Real-kernel coverage lives in test_ipset_refresh's opt-in namespace mode
  * and the netfilter CI job (legacy/nft references). Ordinary unprivileged
@@ -66,6 +66,13 @@ typedef struct mt_ipset_params {
 #endif
 } mt_ipset_params_t;
 
+/* Normalized staging data. Only permanent entries may share one ACK. */
+typedef struct mt_ipset_staging_entry {
+    uint8_t address[16], cidr;
+    uint64_t deadline; /* absolute CLOCK_MONOTONIC seconds or zero for permanent */
+} mt_ipset_staging_entry_t;
+#define MT_IPSET_BATCH_SIZE 16u
+
 typedef struct mt_ipset_nl mt_ipset_nl_t;
 
 typedef struct mt_ipset_nl_ops {
@@ -83,6 +90,10 @@ typedef struct mt_ipset_nl_ops {
     mt_err_t (*add)(mt_ipset_nl_t *self, const char *name, const uint8_t *ip,
                     uint8_t iplen, uint8_t cidr, bool has_timeout, uint32_t timeout,
                     bool replace);
+    /* Optional. Add up to MT_IPSET_BATCH_SIZE permanent entries with
+     * replace semantics, only to a private, unpublished staging set. */
+    mt_err_t (*add_permanent)(mt_ipset_nl_t *self, const char *name, uint8_t iplen,
+                              const mt_ipset_staging_entry_t *entries, size_t count);
     /* MT_OK both on success and on "entry not present" (matches Go's
      * IPSET_ERR_EXIST swallow in DelIPv4Subnet/DelIPv6Subnet). */
     mt_err_t (*del)(mt_ipset_nl_t *self, const char *name, const uint8_t *ip,
