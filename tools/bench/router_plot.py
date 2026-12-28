@@ -16,29 +16,28 @@ from xml.sax.saxutils import escape
 
 
 # Borderless, theme-aware plots based on the earlier README charts.
-LEFT, RIGHT, TOP, BOTTOM = 150, 1120, 70, 402
-X_MIN = 76
+LEFT, RIGHT, TOP, BOTTOM = 135, 1145, 76, 426
+X_MIN = 80
 
 
 def logarithmic_divisions(low, high):
-    """(coordinate, tier) for full log-paper 1..9 divisions of each decade."""
-    for power in range(math.floor(math.log10(low)) - 1,
-                       math.ceil(math.log10(high)) + 1):
+    """Yield each tick and whether it starts a new decade."""
+    for power in range(math.floor(math.log10(low)), math.floor(math.log10(high)) + 1):
         decade = 10 ** power
         for digit in range(1, 10):
             position = digit * decade
             if low <= position <= high:
-                tier = "major" if digit == 1 else "mid" if digit in (2, 5) else "minor"
-                yield position, tier
+                yield position, digit == 1
+
 
 # Keep the existing measurement units and log-scaled axes: the real-router
 # results span orders of magnitude, unlike the three-point historic plots.
 CHARTS = (
-    ("rps", "Пропускная способность DNS", "Успешные запросы / с",
+    ("rps", "Пропускная способность DNS", "Успешных ответов в секунду",
      "benchmark-throughput.svg", 15, 1600, (20, 50, 100, 200, 500, 1000)),
-    ("cost", "CPU на один успешный DNS-запрос", "CPU демона, мс / запрос",
+    ("cost", "CPU на один успешный DNS-запрос", "Время CPU на запрос, мс",
      "benchmark-cpu.svg", 0.48, 160, (1, 2, 5, 10, 20, 50, 100)),
-    ("rss", "Потребление памяти (RSS)", "RSS демона, МиБ",
+    ("rss", "Потребление памяти (RSS)", "RSS после нагрузки, МиБ",
      "benchmark-memory.svg", 2, 40, (3, 5, 10, 20, 30)),
 )
 
@@ -77,7 +76,7 @@ class Run:
 
 
 def draw_chart(runs, kind, title, ylabel, min_y, max_y, y_ticks):
-    x_max = 1.55 * max(r["rules"] for run in runs for r in run.loads)
+    x_max = 1.6 * max(r["rules"] for run in runs for r in run.loads)
     values = [measured(row, kind) for run in runs for row in run.loads]
     if kind == "rss" and max(values) >= 35:
         max_y, y_ticks = 180, (3, 5, 10, 20, 50, 100)
@@ -92,117 +91,77 @@ def draw_chart(runs, kind, title, ylabel, min_y, max_y, y_ticks):
 
     svg = []
     put = svg.append
-    put('<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="490" '
-        'viewBox="0 0 1200 490" role="img" aria-labelledby="title desc">')
-    put(f'  <title id="title">{escape(title)} — mt-c и MagiTrickle</title>')
+    put('<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="520" '
+        'viewBox="0 0 1200 520" role="img" aria-labelledby="title desc">')
+    put(f'  <title id="title">{escape(title)} (mt-c и MagiTrickle)</title>')
     put('  <desc id="desc">MT7621, UDP, 10 клиентов. Медианы трёх прогонов по 20 с. '
-        'Отрезки показывают диапазон для текущих версий. Логарифмические оси.</desc>')
+        'Отрезки показывают диапазон для текущих версий.</desc>')
     put('''  <style>
     :root {
       color-scheme: light dark;
-      --ink: #424750;
-      --muted: #6b7280;
-      --axis: #97a1af;
-      --grid-major: #d5dce6;
-      --grid-mid: #edf0f4;
-      --mt: #315fc1;
-      --go: #13847e;
-      --mt-old: #a4b9e3;
-      --go-old: #8ec8bf;
+      --ink: #171717;
+      --muted: #656565;
+      --mt: #1f4e94;
+      --go: #539af8;
+      --mt-old: #92a6c4;
+      --go-old: #acd4ff;
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --ink: #c9cdd3;
-        --muted: #a6abb3;
-        --axis: #737d89;
-        --grid-major: #36404c;
-        --grid-mid: #222b36;
-        --mt: #80a3ff;
-        --go: #53cebb;
-        --mt-old: #495f8e;
-        --go-old: #376f6b;
+        --ink: #f3f3f3;
+        --muted: #afafaf;
+        --mt: #a4cdfb;
+        --go: #3a83f7;
+        --mt-old: #587499;
+        --go-old: #254b88;
       }
     }
-    text { font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: var(--ink); }
-    .axis-label { font-size: 17px; font-weight: 600; }
-    .tick { font-size: 16px; }
-    .tick text { fill: var(--muted); }
-    .legend { font-size: 18px; font-weight: 600; }
-    .value { font-size: 17px; font-weight: 600; }
+    text {
+      font-family: "Helvetica Neue", "Noto Sans Display", Aptos, Helvetica, sans-serif;
+      font-weight: 400;
+      font-size: 18px;
+      letter-spacing: -0.02em;
+      fill: var(--ink);
+    }
+    .legend, .axis-label { font-size: 20px; }
     .previous { --mt: var(--mt-old); --go: var(--go-old); }
-    .previous .legend { fill: var(--muted); font-weight: 400; }
-    .series { fill: none; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
-    .previous .series { stroke-width: 2.5; }
-    .axis { stroke: var(--axis); stroke-width: 1.3; }
-    .grid-major { stroke: var(--grid-major); }
-    .grid-mid { stroke: var(--grid-mid); }
-    .c-line { stroke: var(--mt); }
-    .go-line { stroke: var(--go); }
-    .c-point, .c-point text { fill: var(--mt); }
-    .go-point, .go-point text { fill: var(--go); }
+    .previous .legend { fill: var(--muted); }
+    .mt { color: var(--mt); }
+    .go { color: var(--go); }
+    .series { stroke: currentColor; stroke-width: 2.4; stroke-linejoin: round; fill: none; }
+    .previous .series { stroke-width: 1.8; }
+    .range { stroke: currentColor; stroke-width: 1.4; opacity: 0.65; fill: none; }
+    circle { fill: currentColor; }
+    .axis { stroke: var(--ink); stroke-width: 1.3; fill: none; }
   </style>''')
-    # Keep versions of the same project next to each other in one row.
-    legend = {"mt-c": (185, 365), "original": (600, 835)} if len(runs) == 2 else {
-        "mt-c": (400,), "original": (620,)}
-    for backend, xs in legend.items():
-        key = "c" if backend == "mt-c" else "go"
-        for i, x in enumerate(xs):
-            put(f'<g class="{"previous" if i else "current"}">')
-            put(f'<path d="M{x} 29 h40" class="series {key}-line"/>')
-            if not i:
-                put(f'<circle cx="{x+20}" cy="29" r="5" class="{key}-point"/>')
-            put(text(x+52, 35, runs[i].labels[backend], "legend"))
+
+    # List both current versions first, then their predecessors in the same order.
+    for i, run in enumerate(runs):
+        for backend, key, offset in (("mt-c", "mt", 0), ("original", "go", 184)):
+            x = LEFT + offset + i * 470
+            put(f'<g class="{key} {"previous" if i else "current"}">')
+            put(f'<circle cx="{x}" cy="29" r="8"/>')
+            put(text(x + 19, 36, run.labels[backend], "legend"))
             put('</g>')
 
-    # Grid lines at 1, 2 and 5 per decade. Keep minor ticks on the axes only.
-    put('<g aria-hidden="true">')
-    for value, tier in logarithmic_divisions(X_MIN, x_max):
-        if tier == "minor":
-            continue
-        xx = num(x_pos(value))
-        put(f'  <line class="grid-{tier}" x1="{xx}" y1="{TOP}" '
-            f'x2="{xx}" y2="{BOTTOM}"/>')
-    for value, tier in logarithmic_divisions(min_y, max_y):
-        if tier == "minor":
-            continue
-        yy = num(y_pos(value))
-        put(f'  <line class="grid-{tier}" x1="{LEFT}" y1="{yy}" '
-            f'x2="{RIGHT}" y2="{yy}"/>')
-    put('</g>')
-
-    # Axis strokes and minor/major ticks live above the grid.
-    put(f'<line class="axis" x1="{LEFT}" y1="{TOP}" x2="{LEFT}" y2="{BOTTOM}"/>')
-    put(f'<line class="axis" x1="{LEFT}" y1="{BOTTOM}" x2="{RIGHT}" y2="{BOTTOM}"/>')
-    put('<g class="axis" aria-hidden="true">')
-    for value, tier in logarithmic_divisions(X_MIN, x_max):
-        xx = num(x_pos(value))
-        tick_length = 9 if tier == "major" else 6 if tier == "mid" else 3
-        put(f'  <line x1="{xx}" y1="{BOTTOM}" x2="{xx}" '
-            f'y2="{BOTTOM+tick_length}"/>')
-    for value, tier in logarithmic_divisions(min_y, max_y):
-        yy = num(y_pos(value))
-        tick_length = 9 if tier == "major" else 6 if tier == "mid" else 3
-        put(f'  <line x1="{LEFT-tick_length}" y1="{yy}" '
-            f'x2="{LEFT}" y2="{yy}"/>')
-    put('</g>')
-    put('<g class="tick" text-anchor="end">')
+    put(f'<path class="axis" d="M{LEFT} {TOP} V{BOTTOM} H{RIGHT}"/>')
     for tick in y_ticks:
-        put('  ' + text(132, y_pos(tick) + 5, f"{tick:g}"))
-    put('</g>')
-    put('<g class="tick" text-anchor="middle">')
-    for tick, tier in logarithmic_divisions(X_MIN, x_max):
-        if tier == "major" or tick in (20000, 500000):
-            put('  ' + text(x_pos(tick), BOTTOM+31, f"{tick:,}".replace(",", "\u202f")))
-    put('</g>')
-    put(text(635, BOTTOM+66, "Количество правил", "axis-label", 'text-anchor="middle"'))
+        y = y_pos(tick)
+        put(f'<path class="axis" d="M{LEFT} {num(y)} h-7"/>')
+        put(text(LEFT-18, y+6, f"{tick:,}".replace(",", "\u202f"), "tick", 'text-anchor="end"'))
+    for tick, major in logarithmic_divisions(X_MIN, x_max):
+        x = x_pos(tick)
+        show = major or tick in (20000, 500000)
+        put(f'<path class="axis" d="M{num(x)} {BOTTOM} v{8 if show else 4}"/>')
+        if show:
+            put(text(x, BOTTOM+32, f"{tick:,}".replace(",", "\u202f"), "tick", 'text-anchor="middle"'))
+    put(text((LEFT+RIGHT)//2, BOTTOM+70, "Количество правил", "axis-label", 'text-anchor="middle"'))
     center = (TOP + BOTTOM) // 2
-    put(text(56, center, ylabel, "axis-label",
-             f'text-anchor="middle" transform="rotate(-90 56 {center})"'))
+    put(text(38, center, ylabel, "axis-label",
+             f'text-anchor="middle" transform="rotate(-90 38 {center})"'))
 
     def draw_series(run, backend, previous):
         loads = run.loads
-        line_class = "go-line" if backend == "original" else "c-line"
-        point_class = "go-point" if backend == "original" else "c-point"
         sizes = sorted({r["rules"] for r in loads if r["backend"] == backend})
         points = []
         for size in sizes:
@@ -213,10 +172,10 @@ def draw_chart(runs, kind, title, ylabel, min_y, max_y, y_ticks):
             points.append((size, values[0], statistics.median(values), values[-1]))
         d = ' '.join(("M" if i == 0 else "L") + f'{num(x_pos(size))} {num(y_pos(mid))}'
                      for i, (size, _, mid, _) in enumerate(points))
-        put(f'<path d="{d}" class="series {line_class}"/>')
+        put(f'<path d="{d}" class="series"/>')
         if previous:
             return
-        put(f'<g class="{line_class}" stroke-width="1.6" opacity="0.6" fill="none">')
+        put('<g class="range">')
         for size, minimum, _, maximum in points:
             xx, high, low = x_pos(size), y_pos(maximum), y_pos(minimum)
             put(f'<path d="M{num(xx)} {num(high)} V{num(low)} '
@@ -224,23 +183,21 @@ def draw_chart(runs, kind, title, ylabel, min_y, max_y, y_ticks):
                 f'M{num(xx-4)} {num(low)} H{num(xx+4)}"/>')
         put('</g>')
         # Label the README comparison point and the last measured value.
-        put(f'<g class="{point_class} value">')
         for size, minimum, median, maximum in points:
             x, y = x_pos(size), y_pos(median)
-            put(f'<circle cx="{num(x)}" cy="{num(y)}" r="5"/>')
+            put(f'<circle cx="{num(x)}" cy="{num(y)}" r="5.8"/>')
             if size == sizes[-1]:
-                put(text(x + 14, y + 6, readable_value(kind, median)))
+                put(text(x + 14, y + 6, readable_value(kind, median), "value"))
             elif size == 1000:
                 below = (kind, backend) in (("rps", "original"), ("cost", "mt-c"))
                 label_y = y_pos(minimum) + 27 if below else y_pos(maximum) - 16
-                put(text(x, label_y, readable_value(kind, median), extra='text-anchor="middle"'))
-        put('</g>')
+                put(text(x, label_y, readable_value(kind, median), "value", 'text-anchor="middle"'))
 
     for i, run in reversed(list(enumerate(runs))):
-        put(f'<g class="{"previous" if i else "current"}">')
-        for backend in ("original", "mt-c"):
+        for backend, key in (("original", "go"), ("mt-c", "mt")):
+            put(f'<g class="{key} {"previous" if i else "current"}">')
             draw_series(run, backend, i > 0)
-        put('</g>')
+            put('</g>')
     put('</svg>')
     return '\n'.join(svg) + '\n'
 

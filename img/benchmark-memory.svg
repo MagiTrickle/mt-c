@@ -1,222 +1,176 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="490" viewBox="0 0 1200 490" role="img" aria-labelledby="title desc">
-  <title id="title">Потребление памяти (RSS) — mt-c и MagiTrickle</title>
-  <desc id="desc">MT7621, UDP, 10 клиентов. Медианы трёх прогонов по 20 с. Отрезки показывают диапазон для текущих версий. Логарифмические оси.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="520" viewBox="0 0 1200 520" role="img" aria-labelledby="title desc">
+  <title id="title">Потребление памяти (RSS) (mt-c и MagiTrickle)</title>
+  <desc id="desc">MT7621, UDP, 10 клиентов. Медианы трёх прогонов по 20 с. Отрезки показывают диапазон для текущих версий.</desc>
   <style>
     :root {
       color-scheme: light dark;
-      --ink: #424750;
-      --muted: #6b7280;
-      --axis: #97a1af;
-      --grid-major: #d5dce6;
-      --grid-mid: #edf0f4;
-      --mt: #315fc1;
-      --go: #13847e;
-      --mt-old: #a4b9e3;
-      --go-old: #8ec8bf;
+      --ink: #171717;
+      --muted: #656565;
+      --mt: #1f4e94;
+      --go: #539af8;
+      --mt-old: #92a6c4;
+      --go-old: #acd4ff;
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --ink: #c9cdd3;
-        --muted: #a6abb3;
-        --axis: #737d89;
-        --grid-major: #36404c;
-        --grid-mid: #222b36;
-        --mt: #80a3ff;
-        --go: #53cebb;
-        --mt-old: #495f8e;
-        --go-old: #376f6b;
+        --ink: #f3f3f3;
+        --muted: #afafaf;
+        --mt: #a4cdfb;
+        --go: #3a83f7;
+        --mt-old: #587499;
+        --go-old: #254b88;
       }
     }
-    text { font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: var(--ink); }
-    .axis-label { font-size: 17px; font-weight: 600; }
-    .tick { font-size: 16px; }
-    .tick text { fill: var(--muted); }
-    .legend { font-size: 18px; font-weight: 600; }
-    .value { font-size: 17px; font-weight: 600; }
+    text {
+      font-family: "Helvetica Neue", "Noto Sans Display", Aptos, Helvetica, sans-serif;
+      font-weight: 400;
+      font-size: 18px;
+      letter-spacing: -0.02em;
+      fill: var(--ink);
+    }
+    .legend, .axis-label { font-size: 20px; }
     .previous { --mt: var(--mt-old); --go: var(--go-old); }
-    .previous .legend { fill: var(--muted); font-weight: 400; }
-    .series { fill: none; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
-    .previous .series { stroke-width: 2.5; }
-    .axis { stroke: var(--axis); stroke-width: 1.3; }
-    .grid-major { stroke: var(--grid-major); }
-    .grid-mid { stroke: var(--grid-mid); }
-    .c-line { stroke: var(--mt); }
-    .go-line { stroke: var(--go); }
-    .c-point, .c-point text { fill: var(--mt); }
-    .go-point, .go-point text { fill: var(--go); }
+    .previous .legend { fill: var(--muted); }
+    .mt { color: var(--mt); }
+    .go { color: var(--go); }
+    .series { stroke: currentColor; stroke-width: 2.4; stroke-linejoin: round; fill: none; }
+    .previous .series { stroke-width: 1.8; }
+    .range { stroke: currentColor; stroke-width: 1.4; opacity: 0.65; fill: none; }
+    circle { fill: currentColor; }
+    .axis { stroke: var(--ink); stroke-width: 1.3; fill: none; }
   </style>
-<g class="current">
-<path d="M185 29 h40" class="series c-line"/>
-<circle cx="205" cy="29" r="5" class="c-point"/>
-<text x="237" y="35" class="legend" >mt-c 0.9.4</text>
+<g class="mt current">
+<circle cx="135" cy="29" r="8"/>
+<text x="154" y="36" class="legend" >mt-c 0.9.4</text>
 </g>
-<g class="previous">
-<path d="M365 29 h40" class="series c-line"/>
-<text x="417" y="35" class="legend" >mt-c 0.8.5</text>
+<g class="go current">
+<circle cx="319" cy="29" r="8"/>
+<text x="338" y="36" class="legend" >MagiTrickle 0.9.4</text>
 </g>
-<g class="current">
-<path d="M600 29 h40" class="series go-line"/>
-<circle cx="620" cy="29" r="5" class="go-point"/>
-<text x="652" y="35" class="legend" >MagiTrickle 0.9.4</text>
+<g class="mt previous">
+<circle cx="605" cy="29" r="8"/>
+<text x="624" y="36" class="legend" >mt-c 0.8.5</text>
 </g>
-<g class="previous">
-<path d="M835 29 h40" class="series go-line"/>
-<text x="887" y="35" class="legend" >MagiTrickle 0.8.2</text>
+<g class="go previous">
+<circle cx="789" cy="29" r="8"/>
+<text x="808" y="36" class="legend" >MagiTrickle 0.8.2</text>
 </g>
-<g aria-hidden="true">
-  <line class="grid-major" x1="178.842" y1="70" x2="178.842" y2="402"/>
-  <line class="grid-mid" x1="251.687" y1="70" x2="251.687" y2="402"/>
-  <line class="grid-mid" x1="347.983" y1="70" x2="347.983" y2="402"/>
-  <line class="grid-major" x1="420.828" y1="70" x2="420.828" y2="402"/>
-  <line class="grid-mid" x1="493.673" y1="70" x2="493.673" y2="402"/>
-  <line class="grid-mid" x1="589.969" y1="70" x2="589.969" y2="402"/>
-  <line class="grid-major" x1="662.814" y1="70" x2="662.814" y2="402"/>
-  <line class="grid-mid" x1="735.66" y1="70" x2="735.66" y2="402"/>
-  <line class="grid-mid" x1="831.956" y1="70" x2="831.956" y2="402"/>
-  <line class="grid-major" x1="904.801" y1="70" x2="904.801" y2="402"/>
-  <line class="grid-mid" x1="977.646" y1="70" x2="977.646" y2="402"/>
-  <line class="grid-mid" x1="1073.942" y1="70" x2="1073.942" y2="402"/>
-  <line class="grid-mid" x1="150" y1="402" x2="1120" y2="402"/>
-  <line class="grid-mid" x1="150" y1="334.395" x2="1120" y2="334.395"/>
-  <line class="grid-major" x1="150" y1="283.254" x2="1120" y2="283.254"/>
-  <line class="grid-mid" x1="150" y1="232.113" x2="1120" y2="232.113"/>
-  <line class="grid-mid" x1="150" y1="164.508" x2="1120" y2="164.508"/>
-  <line class="grid-major" x1="150" y1="113.367" x2="1120" y2="113.367"/>
+<path class="axis" d="M135 76 V426 H1145"/>
+<path class="axis" d="M135 394.462 h-7"/>
+<text x="117" y="400.462" class="tick" text-anchor="end">3</text>
+<path class="axis" d="M135 354.73 h-7"/>
+<text x="117" y="360.73" class="tick" text-anchor="end">5</text>
+<path class="axis" d="M135 300.816 h-7"/>
+<text x="117" y="306.816" class="tick" text-anchor="end">10</text>
+<path class="axis" d="M135 246.902 h-7"/>
+<text x="117" y="252.902" class="tick" text-anchor="end">20</text>
+<path class="axis" d="M135 175.632 h-7"/>
+<text x="117" y="181.632" class="tick" text-anchor="end">50</text>
+<path class="axis" d="M135 121.719 h-7"/>
+<text x="117" y="127.719" class="tick" text-anchor="end">100</text>
+<path class="axis" d="M135 426 v4"/>
+<path class="axis" d="M147.916 426 v4"/>
+<path class="axis" d="M159.47 426 v8"/>
+<text x="159.47" y="458" class="tick" text-anchor="middle">100</text>
+<path class="axis" d="M235.48 426 v4"/>
+<path class="axis" d="M279.943 426 v4"/>
+<path class="axis" d="M311.49 426 v4"/>
+<path class="axis" d="M335.96 426 v4"/>
+<path class="axis" d="M355.953 426 v4"/>
+<path class="axis" d="M372.857 426 v4"/>
+<path class="axis" d="M387.5 426 v4"/>
+<path class="axis" d="M400.416 426 v4"/>
+<path class="axis" d="M411.97 426 v8"/>
+<text x="411.97" y="458" class="tick" text-anchor="middle">1 000</text>
+<path class="axis" d="M487.98 426 v4"/>
+<path class="axis" d="M532.443 426 v4"/>
+<path class="axis" d="M563.99 426 v4"/>
+<path class="axis" d="M588.46 426 v4"/>
+<path class="axis" d="M608.453 426 v4"/>
+<path class="axis" d="M625.357 426 v4"/>
+<path class="axis" d="M640 426 v4"/>
+<path class="axis" d="M652.916 426 v4"/>
+<path class="axis" d="M664.47 426 v8"/>
+<text x="664.47" y="458" class="tick" text-anchor="middle">10 000</text>
+<path class="axis" d="M740.48 426 v8"/>
+<text x="740.48" y="458" class="tick" text-anchor="middle">20 000</text>
+<path class="axis" d="M784.943 426 v4"/>
+<path class="axis" d="M816.49 426 v4"/>
+<path class="axis" d="M840.96 426 v4"/>
+<path class="axis" d="M860.953 426 v4"/>
+<path class="axis" d="M877.857 426 v4"/>
+<path class="axis" d="M892.5 426 v4"/>
+<path class="axis" d="M905.416 426 v4"/>
+<path class="axis" d="M916.97 426 v8"/>
+<text x="916.97" y="458" class="tick" text-anchor="middle">100 000</text>
+<path class="axis" d="M992.98 426 v4"/>
+<path class="axis" d="M1037.443 426 v4"/>
+<path class="axis" d="M1068.99 426 v4"/>
+<path class="axis" d="M1093.46 426 v8"/>
+<text x="1093.46" y="458" class="tick" text-anchor="middle">500 000</text>
+<path class="axis" d="M1113.453 426 v4"/>
+<path class="axis" d="M1130.357 426 v4"/>
+<path class="axis" d="M1145 426 v4"/>
+<text x="640" y="496" class="axis-label" text-anchor="middle">Количество правил</text>
+<text x="38" y="251" class="axis-label" text-anchor="middle" transform="rotate(-90 38 251)">RSS после нагрузки, МиБ</text>
+<g class="go previous">
+<path d="M159.47 274.754 L235.48 276.512 L335.96 274.018 L411.97 277.025 L487.98 274.104 L588.46 271.811 L664.47 263.146 L740.48 240.911" class="series"/>
 </g>
-<line class="axis" x1="150" y1="70" x2="150" y2="402"/>
-<line class="axis" x1="150" y1="402" x2="1120" y2="402"/>
-<g class="axis" aria-hidden="true">
-  <line x1="155.391" y1="402" x2="155.391" y2="405"/>
-  <line x1="167.769" y1="402" x2="167.769" y2="405"/>
-  <line x1="178.842" y1="402" x2="178.842" y2="411"/>
-  <line x1="251.687" y1="402" x2="251.687" y2="408"/>
-  <line x1="294.298" y1="402" x2="294.298" y2="405"/>
-  <line x1="324.532" y1="402" x2="324.532" y2="405"/>
-  <line x1="347.983" y1="402" x2="347.983" y2="408"/>
-  <line x1="367.144" y1="402" x2="367.144" y2="405"/>
-  <line x1="383.344" y1="402" x2="383.344" y2="405"/>
-  <line x1="397.377" y1="402" x2="397.377" y2="405"/>
-  <line x1="409.755" y1="402" x2="409.755" y2="405"/>
-  <line x1="420.828" y1="402" x2="420.828" y2="411"/>
-  <line x1="493.673" y1="402" x2="493.673" y2="408"/>
-  <line x1="536.285" y1="402" x2="536.285" y2="405"/>
-  <line x1="566.518" y1="402" x2="566.518" y2="405"/>
-  <line x1="589.969" y1="402" x2="589.969" y2="408"/>
-  <line x1="609.13" y1="402" x2="609.13" y2="405"/>
-  <line x1="625.33" y1="402" x2="625.33" y2="405"/>
-  <line x1="639.364" y1="402" x2="639.364" y2="405"/>
-  <line x1="651.742" y1="402" x2="651.742" y2="405"/>
-  <line x1="662.814" y1="402" x2="662.814" y2="411"/>
-  <line x1="735.66" y1="402" x2="735.66" y2="408"/>
-  <line x1="778.271" y1="402" x2="778.271" y2="405"/>
-  <line x1="808.505" y1="402" x2="808.505" y2="405"/>
-  <line x1="831.956" y1="402" x2="831.956" y2="408"/>
-  <line x1="851.117" y1="402" x2="851.117" y2="405"/>
-  <line x1="867.317" y1="402" x2="867.317" y2="405"/>
-  <line x1="881.35" y1="402" x2="881.35" y2="405"/>
-  <line x1="893.728" y1="402" x2="893.728" y2="405"/>
-  <line x1="904.801" y1="402" x2="904.801" y2="411"/>
-  <line x1="977.646" y1="402" x2="977.646" y2="408"/>
-  <line x1="1020.258" y1="402" x2="1020.258" y2="405"/>
-  <line x1="1050.491" y1="402" x2="1050.491" y2="405"/>
-  <line x1="1073.942" y1="402" x2="1073.942" y2="408"/>
-  <line x1="1093.103" y1="402" x2="1093.103" y2="405"/>
-  <line x1="1109.303" y1="402" x2="1109.303" y2="405"/>
-  <line x1="144" y1="402" x2="150" y2="402"/>
-  <line x1="147" y1="372.084" x2="150" y2="372.084"/>
-  <line x1="147" y1="350.859" x2="150" y2="350.859"/>
-  <line x1="144" y1="334.395" x2="150" y2="334.395"/>
-  <line x1="147" y1="320.943" x2="150" y2="320.943"/>
-  <line x1="147" y1="309.57" x2="150" y2="309.57"/>
-  <line x1="147" y1="299.718" x2="150" y2="299.718"/>
-  <line x1="147" y1="291.028" x2="150" y2="291.028"/>
-  <line x1="141" y1="283.254" x2="150" y2="283.254"/>
-  <line x1="144" y1="232.113" x2="150" y2="232.113"/>
-  <line x1="147" y1="202.198" x2="150" y2="202.198"/>
-  <line x1="147" y1="180.972" x2="150" y2="180.972"/>
-  <line x1="144" y1="164.508" x2="150" y2="164.508"/>
-  <line x1="147" y1="151.057" x2="150" y2="151.057"/>
-  <line x1="147" y1="139.683" x2="150" y2="139.683"/>
-  <line x1="147" y1="129.831" x2="150" y2="129.831"/>
-  <line x1="147" y1="121.141" x2="150" y2="121.141"/>
-  <line x1="141" y1="113.367" x2="150" y2="113.367"/>
+<g class="mt previous">
+<path d="M159.47 381.609 L235.48 380.248 L335.96 375.582 L411.97 366.588 L487.98 354.125 L588.46 323.762 L664.47 290.078 L740.48 248.251" class="series"/>
 </g>
-<g class="tick" text-anchor="end">
-  <text x="132" y="377.084" class="" >3</text>
-  <text x="132" y="339.395" class="" >5</text>
-  <text x="132" y="288.254" class="" >10</text>
-  <text x="132" y="237.113" class="" >20</text>
-  <text x="132" y="169.508" class="" >50</text>
-  <text x="132" y="118.367" class="" >100</text>
+<g class="go current">
+<path d="M159.47 271.393 L235.48 273.29 L335.96 271.999 L411.97 271.456 L487.98 270.937 L588.46 268.473 L664.47 261.297 L740.48 249.247" class="series"/>
+<g class="range">
+<path d="M159.47 270.648 V274.083 M155.47 270.648 H163.47 M155.47 274.083 H163.47"/>
+<path d="M235.48 272.589 V273.332 M231.48 272.589 H239.48 M231.48 273.332 H239.48"/>
+<path d="M335.96 271.206 V273.567 M331.96 271.206 H339.96 M331.96 273.567 H339.96"/>
+<path d="M411.97 270.216 V274.277 M407.97 270.216 H415.97 M407.97 274.277 H415.97"/>
+<path d="M487.98 269.137 V271.623 M483.98 269.137 H491.98 M483.98 271.623 H491.98"/>
+<path d="M588.46 266.279 V268.794 M584.46 266.279 H592.46 M584.46 268.794 H592.46"/>
+<path d="M664.47 261.151 V261.571 M660.47 261.151 H668.47 M660.47 261.571 H668.47"/>
+<path d="M740.48 248.654 V249.419 M736.48 248.654 H744.48 M736.48 249.419 H744.48"/>
 </g>
-<g class="tick" text-anchor="middle">
-  <text x="178.842" y="433" class="" >100</text>
-  <text x="420.828" y="433" class="" >1 000</text>
-  <text x="662.814" y="433" class="" >10 000</text>
-  <text x="735.66" y="433" class="" >20 000</text>
-  <text x="904.801" y="433" class="" >100 000</text>
-  <text x="1073.942" y="433" class="" >500 000</text>
+<circle cx="159.47" cy="271.393" r="5.8"/>
+<circle cx="235.48" cy="273.29" r="5.8"/>
+<circle cx="335.96" cy="271.999" r="5.8"/>
+<circle cx="411.97" cy="271.456" r="5.8"/>
+<text x="411.97" y="254.216" class="value" text-anchor="middle">14,59</text>
+<circle cx="487.98" cy="270.937" r="5.8"/>
+<circle cx="588.46" cy="268.473" r="5.8"/>
+<circle cx="664.47" cy="261.297" r="5.8"/>
+<circle cx="740.48" cy="249.247" r="5.8"/>
+<text x="754.48" y="255.247" class="value" >19,41</text>
 </g>
-<text x="635" y="468" class="axis-label" text-anchor="middle">Количество правил</text>
-<text x="56" y="236" class="axis-label" text-anchor="middle" transform="rotate(-90 56 236)">RSS демона, МиБ</text>
-<g class="previous">
-<path d="M178.842 258.532 L251.687 260.2 L347.983 257.834 L420.828 260.686 L493.673 257.916 L589.969 255.741 L662.814 247.522 L735.66 226.43" class="series go-line"/>
-<path d="M178.842 359.892 L251.687 358.601 L347.983 354.175 L420.828 345.644 L493.673 333.821 L589.969 305.02 L662.814 273.068 L735.66 233.392" class="series c-line"/>
+<g class="mt current">
+<path d="M159.47 352.869 L235.48 352.809 L335.96 352.869 L411.97 353.644 L487.98 347.871 L588.46 344.602 L664.47 336.552 L740.48 317.869 L840.96 295.559 L916.97 259.794 L992.98 215.405 L1093.46 150.748" class="series"/>
+<g class="range">
+<path d="M159.47 351.633 V354.125 M155.47 351.633 H163.47 M155.47 354.125 H163.47"/>
+<path d="M235.48 351.574 V354.064 M231.48 351.574 H239.48 M231.48 354.064 H239.48"/>
+<path d="M335.96 351.574 V353.345 M331.96 351.574 H339.96 M331.96 353.345 H339.96"/>
+<path d="M411.97 353.047 V354.973 M407.97 353.047 H415.97 M407.97 354.973 H415.97"/>
+<path d="M487.98 346.986 V348.992 M483.98 346.986 H491.98 M483.98 348.992 H491.98"/>
+<path d="M588.46 343.49 V345.731 M584.46 343.49 H592.46 M584.46 345.731 H592.46"/>
+<path d="M664.47 335.548 V336.792 M660.47 335.548 H668.47 M660.47 336.792 H668.47"/>
+<path d="M740.48 316.855 V318.63 M736.48 316.855 H744.48 M736.48 318.63 H744.48"/>
+<path d="M840.96 295.304 V296.416 M836.96 295.304 H844.96 M836.96 296.416 H844.96"/>
+<path d="M916.97 259.383 V259.848 M912.97 259.383 H920.97 M912.97 259.848 H920.97"/>
+<path d="M992.98 215.395 V215.426 M988.98 215.395 H996.98 M988.98 215.426 H996.98"/>
+<path d="M1093.46 150.713 V150.885 M1089.46 150.713 H1097.46 M1089.46 150.885 H1097.46"/>
 </g>
-<g class="current">
-<path d="M178.842 255.345 L251.687 257.143 L347.983 255.919 L420.828 255.404 L493.673 254.912 L589.969 252.574 L662.814 245.767 L735.66 234.337" class="series go-line"/>
-<g class="go-line" stroke-width="1.6" opacity="0.6" fill="none">
-<path d="M178.842 254.637 V257.896 M174.842 254.637 H182.842 M174.842 257.896 H182.842"/>
-<path d="M251.687 256.479 V257.184 M247.687 256.479 H255.687 M247.687 257.184 H255.687"/>
-<path d="M347.983 255.167 V257.407 M343.983 255.167 H351.983 M343.983 257.407 H351.983"/>
-<path d="M420.828 254.228 V258.08 M416.828 254.228 H424.828 M416.828 258.08 H424.828"/>
-<path d="M493.673 253.204 V255.562 M489.673 253.204 H497.673 M489.673 255.562 H497.673"/>
-<path d="M589.969 250.493 V252.879 M585.969 250.493 H593.969 M585.969 252.879 H593.969"/>
-<path d="M662.814 245.628 V246.028 M658.814 245.628 H666.814 M658.814 246.028 H666.814"/>
-<path d="M735.66 233.775 V234.5 M731.66 233.775 H739.66 M731.66 234.5 H739.66"/>
-</g>
-<g class="go-point value">
-<circle cx="178.842" cy="255.345" r="5"/>
-<circle cx="251.687" cy="257.143" r="5"/>
-<circle cx="347.983" cy="255.919" r="5"/>
-<circle cx="420.828" cy="255.404" r="5"/>
-<text x="420.828" y="238.228" class="" text-anchor="middle">14,59</text>
-<circle cx="493.673" cy="254.912" r="5"/>
-<circle cx="589.969" cy="252.574" r="5"/>
-<circle cx="662.814" cy="245.767" r="5"/>
-<circle cx="735.66" cy="234.337" r="5"/>
-<text x="749.66" y="240.337" class="" >19,41</text>
-</g>
-<path d="M178.842 332.63 L251.687 332.573 L347.983 332.63 L420.828 333.365 L493.673 327.889 L589.969 324.789 L662.814 317.152 L735.66 299.43 L831.956 278.268 L904.801 244.342 L977.646 202.236 L1073.942 140.904" class="series c-line"/>
-<g class="c-line" stroke-width="1.6" opacity="0.6" fill="none">
-<path d="M178.842 331.457 V333.821 M174.842 331.457 H182.842 M174.842 333.821 H182.842"/>
-<path d="M251.687 331.402 V333.764 M247.687 331.402 H255.687 M247.687 333.764 H255.687"/>
-<path d="M347.983 331.402 V333.081 M343.983 331.402 H351.983 M343.983 333.081 H351.983"/>
-<path d="M420.828 332.799 V334.626 M416.828 332.799 H424.828 M416.828 334.626 H424.828"/>
-<path d="M493.673 327.049 V328.952 M489.673 327.049 H497.673 M489.673 328.952 H497.673"/>
-<path d="M589.969 323.733 V325.859 M585.969 323.733 H593.969 M585.969 325.859 H593.969"/>
-<path d="M662.814 316.2 V317.38 M658.814 316.2 H666.814 M658.814 317.38 H666.814"/>
-<path d="M735.66 298.468 V300.152 M731.66 298.468 H739.66 M731.66 300.152 H739.66"/>
-<path d="M831.956 278.026 V279.08 M827.956 278.026 H835.956 M827.956 279.08 H835.956"/>
-<path d="M904.801 243.952 V244.393 M900.801 243.952 H908.801 M900.801 244.393 H908.801"/>
-<path d="M977.646 202.226 V202.255 M973.646 202.226 H981.646 M973.646 202.255 H981.646"/>
-<path d="M1073.942 140.87 V141.034 M1069.942 140.87 H1077.942 M1069.942 141.034 H1077.942"/>
-</g>
-<g class="c-point value">
-<circle cx="178.842" cy="332.63" r="5"/>
-<circle cx="251.687" cy="332.573" r="5"/>
-<circle cx="347.983" cy="332.63" r="5"/>
-<circle cx="420.828" cy="333.365" r="5"/>
-<text x="420.828" y="316.799" class="" text-anchor="middle">5,07</text>
-<circle cx="493.673" cy="327.889" r="5"/>
-<circle cx="589.969" cy="324.789" r="5"/>
-<circle cx="662.814" cy="317.152" r="5"/>
-<circle cx="735.66" cy="299.43" r="5"/>
-<circle cx="831.956" cy="278.268" r="5"/>
-<circle cx="904.801" cy="244.342" r="5"/>
-<circle cx="977.646" cy="202.236" r="5"/>
-<circle cx="1073.942" cy="140.904" r="5"/>
-<text x="1087.942" y="146.904" class="" >68,85</text>
-</g>
+<circle cx="159.47" cy="352.869" r="5.8"/>
+<circle cx="235.48" cy="352.809" r="5.8"/>
+<circle cx="335.96" cy="352.869" r="5.8"/>
+<circle cx="411.97" cy="353.644" r="5.8"/>
+<text x="411.97" y="337.047" class="value" text-anchor="middle">5,07</text>
+<circle cx="487.98" cy="347.871" r="5.8"/>
+<circle cx="588.46" cy="344.602" r="5.8"/>
+<circle cx="664.47" cy="336.552" r="5.8"/>
+<circle cx="740.48" cy="317.869" r="5.8"/>
+<circle cx="840.96" cy="295.559" r="5.8"/>
+<circle cx="916.97" cy="259.794" r="5.8"/>
+<circle cx="992.98" cy="215.405" r="5.8"/>
+<circle cx="1093.46" cy="150.748" r="5.8"/>
+<text x="1107.46" y="156.748" class="value" >68,85</text>
 </g>
 </svg>
