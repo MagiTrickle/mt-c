@@ -149,7 +149,9 @@ class TestCIOrchestration(unittest.TestCase):
             self.assertIn(ref, tests)
         self.assertEqual(tests.count("if: env.RUN_KEENETIC == 'true'"), 2)
         self.assertIn("PACKAGE: ${{ steps.package_outputs.outputs.package_1_path }}", tests)
-        self.assertIn('keenetic-smoke.mjs .build/keenetic/baseline.ipk "$PACKAGE"', tests)
+        self.assertIn('python3 tools/ci/keenetic_feed.py node tools/ci/keenetic-smoke.mjs '
+                      '.build/keenetic/baseline.ipk "$PACKAGE"', tests)
+        self.assertIn("test_keenetic_feed.py", workflow("check-packaging.yml"))
         self.assertIn("tools/ci/router-emulator-smoke.py", tests)
 
     def test_declared_matrix_cannot_succeed_without_a_package(self):

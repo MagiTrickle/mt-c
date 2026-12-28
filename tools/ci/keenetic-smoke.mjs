@@ -14,6 +14,9 @@ const { chromium, expect } = require("@playwright/test");
 const [baseline, candidate] = process.argv.slice(2);
 const { SSH_PORT, SSH_KEY, CHROME_PATH, API_PORT = "8081", DNS_PORT = "8053" } = process.env;
 const { KN_MODEL, KN_TARGET } = process.env;
+const feedPort = process.env.ENTWARE_FEED_PORT;
+const feedConfig = "/opt/tmp/mt-ci-opkg.conf";
+const opkg = feedPort ? `opkg -f ${feedConfig}` : "opkg";
 assert(baseline && candidate && SSH_KEY && SSH_PORT && CHROME_PATH && KN_MODEL && KN_TARGET);
 const origin = `http://127.0.0.1:${API_PORT}`;
 const config = "/opt/var/lib/magitrickle/config.yaml";
@@ -60,6 +63,16 @@ async function eventually(label, check) {
 function prepare() {
   assert(ssh("ndmc -c 'show version'").includes(KN_MODEL));
   assert(ssh("opkg print-architecture").split("\n").some(line => line.startsWith(`arch ${KN_TARGET} `)));
+  // The runner's loopback is 10.0.2.2 on the QEMU user-mode WAN.
+  // Redirect only the two Entware feeds in a private copy of the configuration.
+  if (feedPort) {
+    assert(/^[1-9]\d{0,4}$/.test(feedPort) && Number(feedPort) <= 65535);
+    const original = ssh("cat /opt/etc/opkg.conf");
+    const local = original.replace(/^([ \t]*src\/gz[ \t]+\S+[ \t]+)https?:\/\/bin\.entware\.net\//gm,
+      `$1http://10.0.2.2:${feedPort}/`);
+    assert.notEqual(local, original, "missing Entware feeds");
+    ssh(`mkdir -p /opt/tmp && cat > ${feedConfig}`, local + "\n");
+  }
   ssh(`
     test ! -e /opt/bin/magitrickled
     date -u -s '${new Date().toISOString().slice(0, 19).replace("T", " ")}' >/dev/null || true
@@ -72,8 +85,8 @@ function prepare() {
         sleep 3
       done
     }
-    retry opkg update
-    retry opkg install ip-full ipset iptables socat ca-bundle
+    retry ${opkg} update
+    retry ${opkg} install ip-full ipset iptables socat ca-bundle
   `);
   console.log("PASS", KN_MODEL, KN_TARGET, "and Entware dependencies");
 }
@@ -83,7 +96,7 @@ function install(file) {
   const digest = createHash("sha256").update(data).digest("hex");
   ssh(`cat > /opt/tmp/mt-ci.ipk
     echo '${digest}  /opt/tmp/mt-ci.ipk' | sha256sum -c -
-    opkg install /opt/tmp/mt-ci.ipk </dev/null
+    ${opkg} install /opt/tmp/mt-ci.ipk </dev/null
     opkg status mt-c | grep -q '^Status: install .* installed$'
     for event in netfilter ifcreated ifdestroyed iflayerchanged ifstatechanged neighbour; do
       test -x /opt/etc/ndm/$event.d/100-magitrickle
