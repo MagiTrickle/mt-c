@@ -1,0 +1,47 @@
+Linux 4.9-ndm-5 mips
+system type		: MediaTek MT7621 SoC
+machine			: Unknown
+processor		: 0
+cpu model		: MIPS 1004Kc V2.15
+BogoMIPS		: 583.68
+logical_cpus: 4
+MemTotal:         254640 kB
+MemFree:           30972 kB
+MemAvailable:      81264 kB
+Buffers:           10864 kB
+Cached:            60720 kB
+SwapCached:          536 kB
+Active:            54816 kB
+Inactive:          97888 kB
+Active(anon):      24376 kB
+Inactive(anon):    66648 kB
+Active(file):      30440 kB
+Inactive(file):    31240 kB
+Unevictable:           0 kB
+Mlocked:               0 kB
+SwapTotal:        262140 kB
+SwapFree:         235584 kB
+Dirty:                 0 kB
+Writeback:             0 kB
+AnonPages:         80964 kB
+Mapped:            35756 kB
+Filename				Type		Size	Used	Priority
+/dev/zram0                              partition	262140	26556	0
+AT_CLKTCK 100
+libc - 2.27-12
+libcurl - 8.23.0-1
+libmnl - 1.0.5-2
+libpcre2 - 10.49-2
+libyaml - 0.2.5-2
+mt-c - 0.9.4-1
+production_pid: 15824
+be95cd8655fd4ec82c6f5d315176a4d8c5f0155260e993e03248e3a61d5be431  /opt/bin/magitrickled
+21153c69fd747ac9f15f86d18572bfc4332a02b6f7b9d594e13426b5ea5e7a90  /opt/var/lib/magitrickle/config.yaml
+Mon Dec 28 21:03:30 UTC 2026
+
+After test cleanup
+Mon Dec 28 22:24:08 UTC 2026
+production_pid: 15824
+21153c69fd747ac9f15f86d18572bfc4332a02b6f7b9d594e13426b5ea5e7a90  /opt/var/lib/magitrickle/config.yaml
+MemAvailable:     108616 kB
+SwapFree:         186732 kB

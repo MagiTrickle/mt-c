@@ -1,226 +1,176 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="490" viewBox="0 0 1200 490" role="img" aria-labelledby="title desc">
-  <title id="title">Пропускная способность DNS — mt-c и MagiTrickle</title>
-  <desc id="desc">Медиана, min–max трёх двадцатисекундных прогонов. Нагрузка реального роутера MT7621; UDP, 10 клиентов; логарифмические оси. Точки на 50000 и 100000 правилах остановлены защитой памяти и не измерены.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="520" viewBox="0 0 1200 520" role="img" aria-labelledby="title desc">
+  <title id="title">Пропускная способность DNS (mt-c и MagiTrickle)</title>
+  <desc id="desc">MT7621, UDP, 10 клиентов. Медианы трёх прогонов по 20 с. Отрезки показывают диапазон для текущих версий.</desc>
   <style>
     :root {
       color-scheme: light dark;
-      --ink: #424750;
-      --muted: #6b7280;
-      --axis: #59606b;
-      --grid-major: #bac5d1;
-      --grid-mid: #d7dee7;
-      --grid-minor: #eef1f4;
-      --blue: #4f73c6;
-      --pale-blue: #8ea9d9;
+      --ink: #171717;
+      --muted: #656565;
+      --mt: #1f4e94;
+      --go: #539af8;
+      --mt-old: #92a6c4;
+      --go-old: #acd4ff;
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --ink: #c9cdd3;
-        --muted: #a6abb3;
-        --axis: #b5bac2;
-        --grid-major: #505965;
-        --grid-mid: #404854;
-        --grid-minor: #303740;
-        --blue: #4f73c6;
-        --pale-blue: #c8d9fa;
+        --ink: #f3f3f3;
+        --muted: #afafaf;
+        --mt: #a4cdfb;
+        --go: #3a83f7;
+        --mt-old: #587499;
+        --go-old: #254b88;
       }
     }
-    text { font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: var(--ink); }
-    .axis-label { font-size: 17px; font-weight: 600; }
-    .tick { font-size: 16px; fill: var(--ink); }
-    .legend { font-size: 18px; font-weight: 600; }
-    .value { font-size: 15px; font-weight: 700; }
-    .axis { stroke: var(--axis); }
-    .grid-major { stroke: var(--grid-major); stroke-width: 1.35; }
-    .grid-mid { stroke: var(--grid-mid); stroke-width: 1.05; }
-    .grid-minor { stroke: var(--grid-minor); stroke-width: 0.85; }
-    .c-line { stroke: var(--blue); fill: none; }
-    .go-line { stroke: var(--pale-blue); fill: none; }
-    .c-point { fill: var(--blue); }
-    .go-point { fill: var(--pale-blue); }
-    .c-whisker { stroke: var(--blue); }
-    .go-whisker { stroke: var(--pale-blue); }
+    text {
+      font-family: "Helvetica Neue", "Noto Sans Display", Aptos, Helvetica, sans-serif;
+      font-weight: 400;
+      font-size: 18px;
+      letter-spacing: -0.02em;
+      fill: var(--ink);
+    }
+    .legend, .axis-label { font-size: 20px; }
+    .previous { --mt: var(--mt-old); --go: var(--go-old); }
+    .previous .legend { fill: var(--muted); }
+    .mt { color: var(--mt); }
+    .go { color: var(--go); }
+    .series { stroke: currentColor; stroke-width: 2.4; stroke-linejoin: round; fill: none; }
+    .previous .series { stroke-width: 1.8; }
+    .range { stroke: currentColor; stroke-width: 1.4; opacity: 0.65; fill: none; }
+    circle { fill: currentColor; }
+    .axis { stroke: var(--ink); stroke-width: 1.3; fill: none; }
   </style>
-<g transform="translate(0 -95)">
-<circle cx="80" cy="116" r="7" class="c-point"/>
-<text x="97" y="122" class="legend" >mt-c</text>
-<circle cx="208" cy="116" r="7" class="go-point"/>
-<text x="225" y="122" class="legend" >Go MagiTrickle 0.8.2</text>
-<text x="590" y="122" class="legend" >×</text>
-<text x="615" y="122" class="legend" >Остановлено по памяти</text>
+<g class="mt current">
+<circle cx="135" cy="29" r="8"/>
+<text x="154" y="36" class="legend" >mt-c 0.9.4</text>
 </g>
-<g transform="translate(0 -155)">
-<g aria-hidden="true">
-  <line class="grid-minor" x1="157.561" y1="218" x2="157.561" y2="550"/>
-  <line class="grid-major" x1="171.499" y1="218" x2="171.499" y2="550"/>
-  <line class="grid-mid" x1="263.192" y1="218" x2="263.192" y2="550"/>
-  <line class="grid-minor" x1="316.829" y1="218" x2="316.829" y2="550"/>
-  <line class="grid-minor" x1="354.885" y1="218" x2="354.885" y2="550"/>
-  <line class="grid-mid" x1="384.404" y1="218" x2="384.404" y2="550"/>
-  <line class="grid-minor" x1="408.522" y1="218" x2="408.522" y2="550"/>
-  <line class="grid-minor" x1="428.914" y1="218" x2="428.914" y2="550"/>
-  <line class="grid-minor" x1="446.578" y1="218" x2="446.578" y2="550"/>
-  <line class="grid-minor" x1="462.159" y1="218" x2="462.159" y2="550"/>
-  <line class="grid-major" x1="476.097" y1="218" x2="476.097" y2="550"/>
-  <line class="grid-mid" x1="567.79" y1="218" x2="567.79" y2="550"/>
-  <line class="grid-minor" x1="621.427" y1="218" x2="621.427" y2="550"/>
-  <line class="grid-minor" x1="659.483" y1="218" x2="659.483" y2="550"/>
-  <line class="grid-mid" x1="689.002" y1="218" x2="689.002" y2="550"/>
-  <line class="grid-minor" x1="713.12" y1="218" x2="713.12" y2="550"/>
-  <line class="grid-minor" x1="733.512" y1="218" x2="733.512" y2="550"/>
-  <line class="grid-minor" x1="751.176" y1="218" x2="751.176" y2="550"/>
-  <line class="grid-minor" x1="766.757" y1="218" x2="766.757" y2="550"/>
-  <line class="grid-major" x1="780.695" y1="218" x2="780.695" y2="550"/>
-  <line class="grid-mid" x1="872.388" y1="218" x2="872.388" y2="550"/>
-  <line class="grid-minor" x1="926.025" y1="218" x2="926.025" y2="550"/>
-  <line class="grid-minor" x1="964.081" y1="218" x2="964.081" y2="550"/>
-  <line class="grid-mid" x1="993.6" y1="218" x2="993.6" y2="550"/>
-  <line class="grid-minor" x1="1017.718" y1="218" x2="1017.718" y2="550"/>
-  <line class="grid-minor" x1="1038.11" y1="218" x2="1038.11" y2="550"/>
-  <line class="grid-minor" x1="1055.774" y1="218" x2="1055.774" y2="550"/>
-  <line class="grid-minor" x1="1071.355" y1="218" x2="1071.355" y2="550"/>
-  <line class="grid-major" x1="1085.293" y1="218" x2="1085.293" y2="550"/>
-  <line class="grid-mid" x1="150" y1="528.595" x2="1120" y2="528.595"/>
-  <line class="grid-minor" x1="150" y1="498.426" x2="1120" y2="498.426"/>
-  <line class="grid-minor" x1="150" y1="477.021" x2="1120" y2="477.021"/>
-  <line class="grid-mid" x1="150" y1="460.418" x2="1120" y2="460.418"/>
-  <line class="grid-minor" x1="150" y1="446.853" x2="1120" y2="446.853"/>
-  <line class="grid-minor" x1="150" y1="435.383" x2="1120" y2="435.383"/>
-  <line class="grid-minor" x1="150" y1="425.448" x2="1120" y2="425.448"/>
-  <line class="grid-minor" x1="150" y1="416.684" x2="1120" y2="416.684"/>
-  <line class="grid-major" x1="150" y1="408.845" x2="1120" y2="408.845"/>
-  <line class="grid-mid" x1="150" y1="357.271" x2="1120" y2="357.271"/>
-  <line class="grid-minor" x1="150" y1="327.103" x2="1120" y2="327.103"/>
-  <line class="grid-minor" x1="150" y1="305.698" x2="1120" y2="305.698"/>
-  <line class="grid-mid" x1="150" y1="289.095" x2="1120" y2="289.095"/>
-  <line class="grid-minor" x1="150" y1="275.529" x2="1120" y2="275.529"/>
-  <line class="grid-minor" x1="150" y1="264.06" x2="1120" y2="264.06"/>
-  <line class="grid-minor" x1="150" y1="254.124" x2="1120" y2="254.124"/>
-  <line class="grid-minor" x1="150" y1="245.361" x2="1120" y2="245.361"/>
-  <line class="grid-major" x1="150" y1="237.521" x2="1120" y2="237.521"/>
+<g class="go current">
+<circle cx="319" cy="29" r="8"/>
+<text x="338" y="36" class="legend" >MagiTrickle 0.9.4</text>
 </g>
-<line class="axis" x1="150" y1="218" x2="150" y2="550" stroke-width="2"/>
-<line class="axis" x1="150" y1="550" x2="1120" y2="550" stroke-width="2"/>
-<g class="axis" stroke-width="1.1" aria-hidden="true">
-  <line x1="157.561" y1="550" x2="157.561" y2="553"/>
-  <line x1="171.499" y1="550" x2="171.499" y2="559"/>
-  <line x1="263.192" y1="550" x2="263.192" y2="556"/>
-  <line x1="316.829" y1="550" x2="316.829" y2="553"/>
-  <line x1="354.885" y1="550" x2="354.885" y2="553"/>
-  <line x1="384.404" y1="550" x2="384.404" y2="556"/>
-  <line x1="408.522" y1="550" x2="408.522" y2="553"/>
-  <line x1="428.914" y1="550" x2="428.914" y2="553"/>
-  <line x1="446.578" y1="550" x2="446.578" y2="553"/>
-  <line x1="462.159" y1="550" x2="462.159" y2="553"/>
-  <line x1="476.097" y1="550" x2="476.097" y2="559"/>
-  <line x1="567.79" y1="550" x2="567.79" y2="556"/>
-  <line x1="621.427" y1="550" x2="621.427" y2="553"/>
-  <line x1="659.483" y1="550" x2="659.483" y2="553"/>
-  <line x1="689.002" y1="550" x2="689.002" y2="556"/>
-  <line x1="713.12" y1="550" x2="713.12" y2="553"/>
-  <line x1="733.512" y1="550" x2="733.512" y2="553"/>
-  <line x1="751.176" y1="550" x2="751.176" y2="553"/>
-  <line x1="766.757" y1="550" x2="766.757" y2="553"/>
-  <line x1="780.695" y1="550" x2="780.695" y2="559"/>
-  <line x1="872.388" y1="550" x2="872.388" y2="556"/>
-  <line x1="926.025" y1="550" x2="926.025" y2="553"/>
-  <line x1="964.081" y1="550" x2="964.081" y2="553"/>
-  <line x1="993.6" y1="550" x2="993.6" y2="556"/>
-  <line x1="1017.718" y1="550" x2="1017.718" y2="553"/>
-  <line x1="1038.11" y1="550" x2="1038.11" y2="553"/>
-  <line x1="1055.774" y1="550" x2="1055.774" y2="553"/>
-  <line x1="1071.355" y1="550" x2="1071.355" y2="553"/>
-  <line x1="1085.293" y1="550" x2="1085.293" y2="559"/>
-  <line x1="144" y1="528.595" x2="150" y2="528.595"/>
-  <line x1="147" y1="498.426" x2="150" y2="498.426"/>
-  <line x1="147" y1="477.021" x2="150" y2="477.021"/>
-  <line x1="144" y1="460.418" x2="150" y2="460.418"/>
-  <line x1="147" y1="446.853" x2="150" y2="446.853"/>
-  <line x1="147" y1="435.383" x2="150" y2="435.383"/>
-  <line x1="147" y1="425.448" x2="150" y2="425.448"/>
-  <line x1="147" y1="416.684" x2="150" y2="416.684"/>
-  <line x1="141" y1="408.845" x2="150" y2="408.845"/>
-  <line x1="144" y1="357.271" x2="150" y2="357.271"/>
-  <line x1="147" y1="327.103" x2="150" y2="327.103"/>
-  <line x1="147" y1="305.698" x2="150" y2="305.698"/>
-  <line x1="144" y1="289.095" x2="150" y2="289.095"/>
-  <line x1="147" y1="275.529" x2="150" y2="275.529"/>
-  <line x1="147" y1="264.06" x2="150" y2="264.06"/>
-  <line x1="147" y1="254.124" x2="150" y2="254.124"/>
-  <line x1="147" y1="245.361" x2="150" y2="245.361"/>
-  <line x1="141" y1="237.521" x2="150" y2="237.521"/>
+<g class="mt previous">
+<circle cx="605" cy="29" r="8"/>
+<text x="624" y="36" class="legend" >mt-c 0.8.5</text>
 </g>
-<g class="tick" text-anchor="end">
-  <text x="132" y="533.595" class="" >20</text>
-  <text x="132" y="465.418" class="" >50</text>
-  <text x="132" y="413.845" class="" >100</text>
-  <text x="132" y="362.271" class="" >200</text>
-  <text x="132" y="294.095" class="" >500</text>
-  <text x="132" y="242.521" class="" >1000</text>
+<g class="go previous">
+<circle cx="789" cy="29" r="8"/>
+<text x="808" y="36" class="legend" >MagiTrickle 0.8.2</text>
 </g>
-<g class="tick" text-anchor="middle">
-  <text x="171.499" y="583" class="" >100</text>
-  <text x="476.097" y="583" class="" >1 000</text>
-  <text x="780.695" y="583" class="" >10 000</text>
-  <text x="1085.293" y="583" class="" >100 000</text>
+<path class="axis" d="M135 76 V426 H1145"/>
+<path class="axis" d="M135 404.438 h-7"/>
+<text x="117" y="410.438" class="tick" text-anchor="end">20</text>
+<path class="axis" d="M135 335.761 h-7"/>
+<text x="117" y="341.761" class="tick" text-anchor="end">50</text>
+<path class="axis" d="M135 283.809 h-7"/>
+<text x="117" y="289.809" class="tick" text-anchor="end">100</text>
+<path class="axis" d="M135 231.857 h-7"/>
+<text x="117" y="237.857" class="tick" text-anchor="end">200</text>
+<path class="axis" d="M135 163.179 h-7"/>
+<text x="117" y="169.179" class="tick" text-anchor="end">500</text>
+<path class="axis" d="M135 111.227 h-7"/>
+<text x="117" y="117.227" class="tick" text-anchor="end">1 000</text>
+<path class="axis" d="M135 426 v4"/>
+<path class="axis" d="M147.916 426 v4"/>
+<path class="axis" d="M159.47 426 v8"/>
+<text x="159.47" y="458" class="tick" text-anchor="middle">100</text>
+<path class="axis" d="M235.48 426 v4"/>
+<path class="axis" d="M279.943 426 v4"/>
+<path class="axis" d="M311.49 426 v4"/>
+<path class="axis" d="M335.96 426 v4"/>
+<path class="axis" d="M355.953 426 v4"/>
+<path class="axis" d="M372.857 426 v4"/>
+<path class="axis" d="M387.5 426 v4"/>
+<path class="axis" d="M400.416 426 v4"/>
+<path class="axis" d="M411.97 426 v8"/>
+<text x="411.97" y="458" class="tick" text-anchor="middle">1 000</text>
+<path class="axis" d="M487.98 426 v4"/>
+<path class="axis" d="M532.443 426 v4"/>
+<path class="axis" d="M563.99 426 v4"/>
+<path class="axis" d="M588.46 426 v4"/>
+<path class="axis" d="M608.453 426 v4"/>
+<path class="axis" d="M625.357 426 v4"/>
+<path class="axis" d="M640 426 v4"/>
+<path class="axis" d="M652.916 426 v4"/>
+<path class="axis" d="M664.47 426 v8"/>
+<text x="664.47" y="458" class="tick" text-anchor="middle">10 000</text>
+<path class="axis" d="M740.48 426 v8"/>
+<text x="740.48" y="458" class="tick" text-anchor="middle">20 000</text>
+<path class="axis" d="M784.943 426 v4"/>
+<path class="axis" d="M816.49 426 v4"/>
+<path class="axis" d="M840.96 426 v4"/>
+<path class="axis" d="M860.953 426 v4"/>
+<path class="axis" d="M877.857 426 v4"/>
+<path class="axis" d="M892.5 426 v4"/>
+<path class="axis" d="M905.416 426 v4"/>
+<path class="axis" d="M916.97 426 v8"/>
+<text x="916.97" y="458" class="tick" text-anchor="middle">100 000</text>
+<path class="axis" d="M992.98 426 v4"/>
+<path class="axis" d="M1037.443 426 v4"/>
+<path class="axis" d="M1068.99 426 v4"/>
+<path class="axis" d="M1093.46 426 v8"/>
+<text x="1093.46" y="458" class="tick" text-anchor="middle">500 000</text>
+<path class="axis" d="M1113.453 426 v4"/>
+<path class="axis" d="M1130.357 426 v4"/>
+<path class="axis" d="M1145 426 v4"/>
+<text x="640" y="496" class="axis-label" text-anchor="middle">Количество правил</text>
+<text x="38" y="251" class="axis-label" text-anchor="middle" transform="rotate(-90 38 251)">Успешных ответов в секунду</text>
+<g class="go previous">
+<path d="M159.47 271.488 L235.48 274.807 L335.96 277.927 L411.97 281.445 L487.98 292.074 L588.46 315.309 L664.47 330.534 L740.48 355.934" class="series"/>
 </g>
-<text x="635" y="620" class="axis-label" text-anchor="middle">Количество правил</text>
-<text x="56" y="384" class="axis-label" text-anchor="middle" transform="rotate(-90 56 384)">Успешные запросы / с</text>
-<g class="go-whisker" stroke-width="1.7" opacity="0.65" fill="none">
-<path d="M171.499 395.105 V399.236 M167.499 395.105 H175.499 M167.499 399.236 H175.499"/>
-<path d="M263.192 398.329 V400.475 M259.192 398.329 H267.192 M259.192 400.475 H267.192"/>
-<path d="M384.404 401.212 V403.274 M380.404 401.212 H388.404 M380.404 403.274 H388.404"/>
-<path d="M476.097 406.066 V407.288 M472.097 406.066 H480.097 M472.097 407.288 H480.097"/>
-<path d="M567.79 416.107 V418.383 M563.79 416.107 H571.79 M563.79 418.383 H571.79"/>
-<path d="M689.002 439.609 V440.655 M685.002 439.609 H693.002 M685.002 440.655 H693.002"/>
-<path d="M780.695 455.026 V455.299 M776.695 455.026 H784.695 M776.695 455.299 H784.695"/>
-<path d="M872.388 480.128 V480.55 M868.388 480.128 H876.388 M868.388 480.55 H876.388"/>
+<g class="mt previous">
+<path d="M159.47 125.554 L235.48 126.97 L335.96 127.359 L411.97 126.639 L487.98 127.791 L588.46 127.642 L664.47 125 L740.48 127.539" class="series"/>
 </g>
-<path d="M171.499 396.614 L263.192 399.909 L384.404 403.006 L476.097 406.499 L567.79 417.05 L689.002 440.115 L780.695 455.23 L872.388 480.444" class="go-line" fill="none" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
-<g class="go-point">
-<circle cx="171.499" cy="396.614" r="7"/>
-<circle cx="263.192" cy="399.909" r="7"/>
-<circle cx="384.404" cy="403.006" r="7"/>
-<circle cx="476.097" cy="406.499" r="7"/>
-<circle cx="567.79" cy="417.05" r="7"/>
-<circle cx="689.002" cy="440.115" r="7"/>
-<circle cx="780.695" cy="455.23" r="7"/>
-<circle cx="872.388" cy="480.444" r="7"/>
+<g class="go current">
+<path d="M159.47 157.832 L235.48 159.395 L335.96 165.921 L411.97 163.904 L487.98 166.939 L588.46 166.429 L664.47 187.197 L740.48 178.592" class="series"/>
+<g class="range">
+<path d="M159.47 156.86 V158.856 M155.47 156.86 H163.47 M155.47 158.856 H163.47"/>
+<path d="M235.48 158.425 V159.467 M231.48 158.425 H239.48 M231.48 159.467 H239.48"/>
+<path d="M335.96 158.421 V166.555 M331.96 158.421 H339.96 M331.96 166.555 H339.96"/>
+<path d="M411.97 157.948 V165.194 M407.97 157.948 H415.97 M407.97 165.194 H415.97"/>
+<path d="M487.98 166.335 V180.726 M483.98 166.335 H491.98 M483.98 180.726 H491.98"/>
+<path d="M588.46 162.234 V187.174 M584.46 162.234 H592.46 M584.46 187.174 H592.46"/>
+<path d="M664.47 178.597 V190.909 M660.47 178.597 H668.47 M660.47 190.909 H668.47"/>
+<path d="M740.48 162.566 V191.004 M736.48 162.566 H744.48 M736.48 191.004 H744.48"/>
 </g>
-<g class="value" text-anchor="middle">
-  <text x="171.499" y="424.614" class="" >118</text>
-  <text x="476.097" y="434.499" class="" >103</text>
-  <text x="780.695" y="483.23" class="" >54</text>
-  <text x="872.388" y="508.444" class="" >38</text>
+<circle cx="159.47" cy="157.832" r="5.8"/>
+<circle cx="235.48" cy="159.395" r="5.8"/>
+<circle cx="335.96" cy="165.921" r="5.8"/>
+<circle cx="411.97" cy="163.904" r="5.8"/>
+<text x="411.97" y="192.194" class="value" text-anchor="middle">495</text>
+<circle cx="487.98" cy="166.939" r="5.8"/>
+<circle cx="588.46" cy="166.429" r="5.8"/>
+<circle cx="664.47" cy="187.197" r="5.8"/>
+<circle cx="740.48" cy="178.592" r="5.8"/>
+<text x="754.48" y="184.592" class="value" >407</text>
 </g>
-<g class="c-whisker" stroke-width="1.7" opacity="0.65" fill="none">
-<path d="M171.499 251.082 V259.206 M167.499 251.082 H175.499 M167.499 259.206 H175.499"/>
-<path d="M263.192 252.863 V253.267 M259.192 252.863 H267.192 M259.192 253.267 H267.192"/>
-<path d="M384.404 252.757 V253.705 M380.404 252.757 H388.404 M380.404 253.705 H388.404"/>
-<path d="M476.097 252.276 V252.843 M472.097 252.276 H480.097 M472.097 252.843 H480.097"/>
-<path d="M567.79 253.864 V254.159 M563.79 253.864 H571.79 M563.79 254.159 H571.79"/>
-<path d="M689.002 253.393 V253.9 M685.002 253.393 H693.002 M685.002 253.9 H693.002"/>
-<path d="M780.695 251.087 V252.32 M776.695 251.087 H784.695 M776.695 252.32 H784.695"/>
-<path d="M872.388 253.236 V253.782 M868.388 253.236 H876.388 M868.388 253.782 H876.388"/>
+<g class="mt current">
+<path d="M159.47 117.048 L235.48 117.901 L335.96 127.707 L411.97 117.732 L487.98 123.523 L588.46 127.784 L664.47 135.736 L740.48 131.043 L840.96 127.995 L916.97 121.447 L992.98 117.474 L1093.46 117.185" class="series"/>
+<g class="range">
+<path d="M159.47 116.019 V117.293 M155.47 116.019 H163.47 M155.47 117.293 H163.47"/>
+<path d="M235.48 115.678 V123.825 M231.48 115.678 H239.48 M231.48 123.825 H239.48"/>
+<path d="M335.96 115.183 V137.366 M331.96 115.183 H339.96 M331.96 137.366 H339.96"/>
+<path d="M411.97 116.657 V118.878 M407.97 116.657 H415.97 M407.97 118.878 H415.97"/>
+<path d="M487.98 121.033 V124.06 M483.98 121.033 H491.98 M483.98 124.06 H491.98"/>
+<path d="M588.46 113.994 V154.703 M584.46 113.994 H592.46 M584.46 154.703 H592.46"/>
+<path d="M664.47 133.462 V170.189 M660.47 133.462 H668.47 M660.47 170.189 H668.47"/>
+<path d="M740.48 130.008 V136.575 M736.48 130.008 H744.48 M736.48 136.575 H744.48"/>
+<path d="M840.96 118.22 V149.949 M836.96 118.22 H844.96 M836.96 149.949 H844.96"/>
+<path d="M916.97 116.196 V121.68 M912.97 116.196 H920.97 M912.97 121.68 H920.97"/>
+<path d="M992.98 116.86 V120.637 M988.98 116.86 H996.98 M988.98 120.637 H996.98"/>
+<path d="M1093.46 116.509 V118.666 M1089.46 116.509 H1097.46 M1089.46 118.666 H1097.46"/>
 </g>
-<path d="M171.499 251.744 L263.192 253.149 L384.404 253.535 L476.097 252.821 L567.79 253.965 L689.002 253.816 L780.695 251.194 L872.388 253.714" class="c-line" fill="none" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
-<g class="c-point">
-<circle cx="171.499" cy="251.744" r="7"/>
-<circle cx="263.192" cy="253.149" r="7"/>
-<circle cx="384.404" cy="253.535" r="7"/>
-<circle cx="476.097" cy="252.821" r="7"/>
-<circle cx="567.79" cy="253.965" r="7"/>
-<circle cx="689.002" cy="253.816" r="7"/>
-<circle cx="780.695" cy="251.194" r="7"/>
-<circle cx="872.388" cy="253.714" r="7"/>
-</g>
-<g class="value" text-anchor="middle">
-  <text x="171.499" y="232.744" class="" >826</text>
-  <text x="476.097" y="233.821" class="" >814</text>
-  <text x="780.695" y="232.194" class="" >832</text>
-  <text x="872.388" y="234.714" class="" >804</text>
-</g>
-<path d="M988.6 186 l10 10 m-10 0 l10 -10" stroke="var(--axis)" stroke-width="2" fill="none"/>
-<path d="M1080.293 186 l10 10 m-10 0 l10 -10" stroke="var(--axis)" stroke-width="2" fill="none"/>
+<circle cx="159.47" cy="117.048" r="5.8"/>
+<circle cx="235.48" cy="117.901" r="5.8"/>
+<circle cx="335.96" cy="127.707" r="5.8"/>
+<circle cx="411.97" cy="117.732" r="5.8"/>
+<text x="411.97" y="100.657" class="value" text-anchor="middle">917</text>
+<circle cx="487.98" cy="123.523" r="5.8"/>
+<circle cx="588.46" cy="127.784" r="5.8"/>
+<circle cx="664.47" cy="135.736" r="5.8"/>
+<circle cx="740.48" cy="131.043" r="5.8"/>
+<circle cx="840.96" cy="127.995" r="5.8"/>
+<circle cx="916.97" cy="121.447" r="5.8"/>
+<circle cx="992.98" cy="117.474" r="5.8"/>
+<circle cx="1093.46" cy="117.185" r="5.8"/>
+<text x="1107.46" y="123.185" class="value" >924</text>
 </g>
 </svg>

@@ -1,14 +1,32 @@
 """Ensure private production settings never enter the benchmark config."""
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 import yaml
 
-from router_dns import live_rules_config
+from router_dns import config, live_rules_config
 
 
 class LiveRulesIsolationTest(unittest.TestCase):
+    def test_source_hash_uses_the_bytes_parsed_from_a_pipe(self):
+        raw = b"groups: []\nsubscriptions: []\n"
+        stream = Mock()
+        stream.read_bytes.side_effect = [raw, b""]
+        _, shape = live_rules_config(stream, ["example.com", "github.com"], 53)
+        self.assertEqual(shape["source_sha256"], hashlib.sha256(raw).hexdigest())
+        stream.read_bytes.assert_called_once()
+
+    def test_isolated_proxy_keeps_the_same_enabled_rules(self):
+        names = ["example.org", "example.com"]
+        expected = yaml.safe_load(config(names, 100, 53))
+        expected["app"]["dnsProxy"]["mode"] = "proxy"
+        expected["app"]["dnsProxy"]["host"]["address"] = "127.0.0.1"
+        actual = yaml.safe_load(config(names, 100, 53, isolated_proxy=True))
+        self.assertEqual(actual, expected)
+
     def test_private_snapshot_detaches_routing_and_fetch(self):
         source = dict(app={"password": "fixture-secret", "link": ["production-br"]},
                       profiles=[{"id": "production-profile"}],
@@ -22,8 +40,11 @@ class LiveRulesIsolationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "private.yaml"
             path.write_text(yaml.safe_dump(source))
-            text, shape = live_rules_config(path, ["example.com", "github.com"], 53)
+            text, shape = live_rules_config(path, ["example.com", "github.com"], 53,
+                                            isolated_proxy=True)
         target = yaml.safe_load(text)
+        self.assertEqual(target["app"]["dnsProxy"]["mode"], "proxy")
+        self.assertEqual(target["app"]["dnsProxy"]["host"]["address"], "127.0.0.1")
         self.assertNotIn("fixture-secret", text)
         self.assertNotIn("private-token", text)
         self.assertNotIn("production-", text)

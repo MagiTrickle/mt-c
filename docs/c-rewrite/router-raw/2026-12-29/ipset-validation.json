@@ -1,0 +1,67 @@
+{
+  "original": {
+    "config_sha256": "936000ddad5a2b685e02ef26e3b6287aa4bf9c472dc245714213bf780e4c8e2a",
+    "date_utc": "2026-12-28T22:02:25.620954+00:00",
+    "probe_ms": 3262.1,
+    "diagnostic": {
+      "proto": "udp",
+      "concurrency": 10,
+      "duration_sec": 3,
+      "ndomains": 32,
+      "sent": 150,
+      "ok": 150,
+      "errors": 0,
+      "timeouts": 0,
+      "rps": 50.035258946344825,
+      "p50_ms": 5.313,
+      "p95_ms": 22.441,
+      "p99_ms": 53.506,
+      "max_ms": 76.05,
+      "elapsed_sec": 2.997885954,
+      "invalid": 0,
+      "offered_qps": 50,
+      "loader_cpu_pct": 18.813257363825652
+    },
+    "sets": [],
+    "iptables_matches": 0,
+    "policy_matches": 0
+  },
+  "mt-c": {
+    "config_sha256": "936000ddad5a2b685e02ef26e3b6287aa4bf9c472dc245714213bf780e4c8e2a",
+    "date_utc": "2026-12-28T22:02:40.493928+00:00",
+    "probe_ms": 47.9,
+    "diagnostic": {
+      "proto": "udp",
+      "concurrency": 10,
+      "duration_sec": 3,
+      "ndomains": 32,
+      "sent": 150,
+      "ok": 150,
+      "errors": 0,
+      "timeouts": 0,
+      "rps": 50.278815236996564,
+      "p50_ms": 2.469,
+      "p95_ms": 70.901,
+      "p99_ms": 86.983,
+      "max_ms": 87.805,
+      "elapsed_sec": 2.9833638540000003,
+      "invalid": 0,
+      "offered_qps": 50,
+      "loader_cpu_pct": 17.027758760262838
+    },
+    "sets": [
+      {
+        "name": "mtb_aa000001_4",
+        "references": 0,
+        "entries": 79
+      },
+      {
+        "name": "mtb_aa000001_6",
+        "references": 0,
+        "entries": 0
+      }
+    ],
+    "iptables_matches": 0,
+    "policy_matches": 0
+  }
+}

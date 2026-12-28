@@ -4,7 +4,7 @@ Reproducible performance measurement of the C daemon and original Go package.
 For real-device comparisons, use [router-benchmark.md](router-benchmark.md):
 paired package runs, real DNS upstream, paced and capacity workloads, response
 validation, daemon and generator CPU recorded separately. Published device
-results: [router-raw](../../docs/c-rewrite/router-raw/2026-10-14/).
+results: [0.9.4](../../docs/c-rewrite/router-raw/2026-12-29/) · [October archive](../../docs/c-rewrite/router-raw/2026-10-14/).
 
 Historical host methodology: `docs/c-rewrite/benchmark-methodology.md`.
 Frozen Go baseline: `docs/c-rewrite/baseline-raw/`.

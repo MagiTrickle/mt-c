@@ -6,6 +6,31 @@ SSH, а `dnsload` выполняет запросы локально на это
 DNS роутера. Это контролируемая нагрузка с реальными DNS-ответами, а не
 запись трафика пользователей и не измерение скорости интернет-соединения.
 
+## Повтор на релизах 0.9.4
+
+В [декабрьском сравнении](../../docs/c-rewrite/router-raw/2026-12-29/)
+использованы оба IPK из GitHub Releases для Entware `mipsel-3.4_kn`.
+Для каждого репозитория запросите `GET /repos/MagiTrickle/<repo>/releases/latest`,
+выберите нужный IPK из `assets`, сверьте его SHA-256 с `digest` и извлеките
+`opt/bin/magitrickled` без установки пакета. Сохраните URLs, версии и хеши.
+Чтобы повторить именно опубликованный тест, используйте зафиксированные
+[пакеты](../../docs/c-rewrite/router-raw/2026-12-29/packages.json).
+
+После подготовки chroot по инструкции ниже во **всех** сериях добавьте
+`--isolated-proxy --memory-guard`. Первый флаг задаёт `dnsProxy.mode: proxy`,
+привязывает DNS к `127.0.0.1` и перед каждым запуском удаляет только
+`root/tmp/magitrickle-dns-cache.gob` внутри тестового каталога. Go 0.9.4
+сохраняет этот кэш при остановке. Кэш штатного DNS не сбрасывается.
+Поле YAML `configVersion: 0.8.2` указывает версию формата входных данных.
+
+У Go 0.9.4 при отключённых семействах iptables отключаются и соответствующие
+[ipset](https://github.com/MagiTrickle/MagiTrickle/blob/9342da26e97f211f01925d2078be5eb5374acfcb/src/backend/utils/netfilterTools/ipset.go#L785-L792).
+У mt-c сохраняются записи в тестовое множество. Проверьте это отдельным
+запуском каждого пакета после запросов по корпусу через `ipset list -name`
+и `ipset list <имя>`. Публикуйте только число элементов и ссылок.
+Сопоставлять можно работу пакетов на одинаковом YAML. Стоимость одинаковых
+операций netfilter из этих измерений выделить нельзя.
+
 ## Подготовка
 
 Нужны Entware с `chroot`, bind mounts, `iptables-save`/`iptables-restore`,
@@ -22,7 +47,7 @@ SSH-доступ root и свободные порты 13553 (DNS) и 18080 (HTT
    tar -xzf /tmp/original-package/data.tar.gz -C /tmp/original-package
    ```
 
-   В опубликованном прогоне использован
+   В октябрьском прогоне использован
    [официальный пакет 0.8.2-2 для mipsel-3.4_kn](https://github.com/MagiTrickle/MagiTrickle/releases/tag/0.8.2-rev2).
    URL и контрольная сумма зафиксированы в `packages.json` результатов.
    Проверяется именно пакетный бинарник, включая применённый издателем UPX.
@@ -65,7 +90,7 @@ SSH-доступ root и свободные порты 13553 (DNS) и 18080 (HTT
 ```sh
 ssh -M -N -f -o ControlPath=/tmp/mt-bench-ssh.sock -o ControlPersist=600 \
   -p 222 root@172.16.3.3
-python3 tools/bench/router_dns.py --clk-tck 100 \
+python3 tools/bench/router_dns.py --clk-tck 100 --isolated-proxy --memory-guard \
   --control-path /tmp/mt-bench-ssh.sock --output /tmp/router-results
 python3 tools/bench/router_summary.py /tmp/router-results/results.jsonl
 ```
@@ -108,8 +133,9 @@ YAML и архивы конфигов не публикуются.
 
 Оба демона работают в одинаковом chroot с библиотеками и утилитами роутера.
 Конфиг, socket и PID-файлы приватные. Префиксы netfilter — `MTB_`/`mtb_`;
-DNS remap отключён. Группа **включена** у обеих версий: выполняются
-сопоставление правил и записи реальных ответов в отдельные `mtb_` ipset.
+DNS remap отключён. Оба пакета сопоставляют запросы с правилами
+**включённой** группы. В октябрьских версиях оба пакета записывали реальные
+ответы в отдельные `mtb_` ipset. Для 0.9.4 см. оговорку выше.
 `netfilter.disableIPv4: true` и `disableIPv6: true` отключают iptables,
 policy rules и маршруты, оставляя тестовые множества непривязанными
 к рабочему трафику. Выключать саму группу нельзя: C исключает её из
@@ -121,9 +147,10 @@ Governor, affinity и фоновые службы не меняются. Ген�
 демоном, поэтому capacity-RPS ограничен также генератором и upstream.
 Это измерение конкретной связки на работающем устройстве; переносить
 абсолютные цифры на другое железо, интернет-канал или обычный трафик нельзя.
-Малые различия внутри разброса не доказывают преимущества. Измеряется
-обновление ipset, но нет измерения полного пути маршрутизации через iptables,
-холодной рекурсии DNS, смешанных/regex-правил, пиков памяти при обновлении подписок или длительного soak.
+Малые различия внутри разброса не доказывают преимущества. В основной
+серии нет измерения полного пути маршрутизации через iptables, холодной
+рекурсии DNS, смешанных/regex-правил, пиков памяти при обновлении
+подписок или длительного soak.
 
 Промежуточные графики по исходным трём точкам можно построить с Python 3, без сторонних библиотек. Для воспроизведения всех опубликованных SVG используйте команду с полным набором данных ниже:
 
@@ -155,7 +182,7 @@ SHA-256 конфига публикуются, значения правил/п�
 конфига или запись пользовательского трафика.
 
 ```sh
-python3 tools/bench/router_dns.py --clk-tck 100 \
+python3 tools/bench/router_dns.py --clk-tck 100 --isolated-proxy --memory-guard \
   --control-path /tmp/mt-bench-ssh.sock --live-rules /path/to/private-config.yaml \
   --output /tmp/live-rule-results
 python3 tools/bench/router_summary.py /tmp/live-rule-results/results.jsonl
@@ -172,24 +199,85 @@ python3 tools/bench/router_summary.py /tmp/live-rule-results/results.jsonl
 ```sh
 python3 tools/bench/router_dns.py --clk-tck 100 \
   --control-path /tmp/mt-bench-ssh.sock --udp-only --skip-upstream --memory-guard \
-  --rules 200 500 2000 5000 20000 50000 100000 --output /tmp/curve-extra
+  --isolated-proxy --rules 200 500 2000 5000 20000 --output /tmp/curve-extra
 python3 tools/bench/router_summary.py /tmp/router-results/results.jsonl /tmp/curve-extra/results.jsonl
 ```
 
-Для точного воспроизведения опубликованных SVG, включая отметки остановленных запусков RAM (50 000 и 100 000 правил), необходимы три сохранённых файла:
+В декабре с 50 000 правил использовали один и тот же YAML из SquashFS
+для обоих пакетов. На миллион правил он занимает 125 889 485 байт, что
+больше свободного места на tmpfs устройства. Сжатие XZ меняет способ
+хранения файла, сохраняя все поля и порядок правил. Чтение и распаковка
+происходят на роутере до нагрузочного интервала. Образ лежит в RAM,
+его размер и кэш файловой системы влияют на доступную память. Для
+каждого размера создайте отдельный образ на компьютере из корня репозитория.
+
+```sh
+n=50000
+work=$(mktemp -d)
+mkdir "$work/input"
+PYTHONPATH=tools/bench python3 - "$n" > "$work/input/config.yaml" <<'PY'
+import sys
+from pathlib import Path
+from router_dns import config
+lines = Path('tools/bench/router-domains.txt').read_text().splitlines()
+names = [s.strip() for s in lines if s.strip() and not s.startswith('#')]
+sys.stdout.write(config(names, int(sys.argv[1]), 53, isolated_proxy=True))
+PY
+mksquashfs "$work/input" "$work/$n.sqfs" -noappend -all-root \
+  -all-time 0 -mkfs-time 0 -comp xz -processors 3
+unsquashfs -cat "$work/$n.sqfs" config.yaml | cmp - "$work/input/config.yaml"
+sha256sum "$work/$n.sqfs"
+```
+
+Перенесите только образ в тестовый каталог на роутере, сверьте SHA-256.
+При остановленных тестовых процессах подключите его внутри того же
+chroot. Подставляйте текущий размер вместо 50000. Ядро должно поддерживать
+loop и SquashFS с XZ.
+
+```sh
+cd /tmp/mt-router-bench || exit 1
+n=50000
+loop=$(losetup -f) || exit 1
+losetup -r "$loop" "$n.sqfs" || exit 1
+mount -t squashfs -o ro,nodev,nosuid,noexec "$loop" root/opt/var/lib/magitrickle
+```
+
+На компьютере запустите одну серию. `--preloaded` проверяет SHA-256
+смонтированного YAML до старта, не перезаписывает файл и увеличивает
+предел ожидания probe до 360 с. При завершении демона probe прерывается.
+Для 50 000 и 100 000 правил тестируют оба пакета. Для 200 000, 500 000
+и 1 000 000 добавьте `--backends mt-c`.
+
+```sh
+python3 tools/bench/router_dns.py --clk-tck 100 --control-path /tmp/mt-bench-ssh.sock \
+  --isolated-proxy --memory-guard --udp-only --skip-upstream --preloaded \
+  --rules "$n" --output "$work/results-$n"
+```
+
+После остановки тестового демона отключите на роутере только этот образ
+в той же оболочке, где сохранили номер loop.
+
+```sh
+umount root/opt/var/lib/magitrickle && losetup -d "$loop" && rm "$n.sqfs"
+```
+
+Команды сборки текущих SVG приведены в [отчёте](../../docs/c-rewrite/router-raw/2026-12-29/).
+Для построения графиков только по октябрьским данным используйте журналы этой серии.
 
 ```sh
 python3 tools/bench/router_plot.py \
   docs/c-rewrite/router-raw/2026-10-14/results.jsonl \
   docs/c-rewrite/router-raw/2026-10-14/curve-extra/results.jsonl \
   docs/c-rewrite/router-raw/2026-10-14/curve-large/results.jsonl \
-  --output img
+  --output /tmp/october-charts
 ```
 
-Графики используют логарифмические шкалы обеих осей и соединяют реальные
-медианы, без расчётных промежуточных точек или экстраполяции. Третий график —
-RSS после нагрузки. VmHWM и VmSwap вынесены в таблицы; отсутствие VmSwap
-в старых строках обозначается «—», а не нулём.
+Линии соединяют медианы измеренных точек.
+Вертикальные отрезки показывают минимум и максимум основной серии.
+С флагом `--previous` тонкие линии показывают медианы предыдущей серии.
+Неудачные попытки остаются в таблицах. Третий график показывает RSS
+после нагрузки. VmHWM и VmSwap вынесены в таблицы. Прочерк в столбце
+VmSwap означает, что ядро не сообщило значение или оно не записано.
 
 На использованном роутере нет memory cgroups, но есть штатный zram-swap.
 `--memory-guard` меняет только `oom_score_adj` тестового дочернего процесса
@@ -199,7 +287,8 @@ RSS после нагрузки. VmHWM и VmSwap вынесены в табли�
 устройства, а не cgroup-лимит или гарантия изоляции памяти. Production
 параметры и настройки swap не меняются. Достигнутый предел публикуется как
 неудавшийся запуск, без нулевого или расчётного RPS. Контроль сам расходует
-небольшую долю CPU; первоначальные три точки получены без него.
+небольшую долю CPU. В октябре первоначальные три точки получили без
+контроля, в декабре защиту включили для всей серии.
 
 Одна из целей крупных точек — обнаружить рост памяти и возможное влияние
 swap. Нельзя интерпретировать RSS как всю память приложения, особенно если

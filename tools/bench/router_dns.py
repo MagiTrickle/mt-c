@@ -15,10 +15,10 @@ import time
 from pathlib import Path
 
 
-def config(names, rules, upstream_port):
+def config(names, rules, upstream_port, *, isolated_proxy=False):
     # A private namespace prevents the cleaners from touching production rules.
-    # Enabled groups exercise matching and real ipset writes. Disabling both
-    # iptables families leaves these private sets detached from routing.
+    # Enabled groups exercise matching. With iptables disabled, mt-c writes
+    # detached sets while Go 0.9.4 skips their creation.
     header = f'''configVersion: 0.8.2
 app:
   httpWeb:
@@ -62,6 +62,9 @@ groups:
     enable: true
     rules:
 '''
+    if isolated_proxy:
+        header = header.replace("  dnsProxy:\n", "  dnsProxy:\n    mode: proxy\n").replace(
+            "address: 0.0.0.0", "address: 127.0.0.1")
     if rules < len(names):
         raise ValueError("rules must cover corpus")
     # Spread corpus matches over the rule list instead of giving Go only early hits.
@@ -72,7 +75,7 @@ groups:
     return header + body + "subscriptions: []\n"
 
 
-def live_rules_config(path, names, upstream_port):
+def live_rules_config(path, names, upstream_port, *, isolated_proxy=False):
     """Use actual enabled groups and cached subscriptions without routing/fetch.
 
     Optional PyYAML dependency; the ordinary generated matrix is stdlib-only.
@@ -82,8 +85,10 @@ def live_rules_config(path, names, upstream_port):
     """
     import yaml
 
-    source = yaml.safe_load(path.read_text())
-    target = yaml.safe_load(config(names, len(names), upstream_port))
+    # Read once: a pipe cannot be rewound, and a live file may change.
+    raw = path.read_bytes()
+    source = yaml.safe_load(raw)
+    target = yaml.safe_load(config(names, len(names), upstream_port, isolated_proxy=isolated_proxy))
     rule_serial = 0
 
     def rules(items):
@@ -109,7 +114,7 @@ def live_rules_config(path, names, upstream_port):
     shape = dict(groups=len(target["groups"]), subscriptions=len(target["subscriptions"]),
                  total_rules=len(all_rules), enabled_rules=sum(r["enable"] for r in all_rules),
                  rule_types=dict(Counter(r["type"] for r in all_rules if r["enable"])),
-                 source_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+                 source_sha256=hashlib.sha256(raw).hexdigest())
     return yaml.safe_dump(target, sort_keys=False), shape
 
 
@@ -156,7 +161,12 @@ class Router:
         self.stop()
         qbase = shlex.quote(self.base)
         cfgpath = shlex.quote(self.base + "/root/opt/var/lib/magitrickle/config.yaml")
-        self.ssh(f"cat > {cfgpath}", cfg)
+        # Go 0.9.4 persists DNS records across restarts. Clean only our private cache.
+        if self.args.isolated_proxy:
+            self.ssh(f"test -f {qbase}/prepared-by-router-bench && "
+                     f"rm -f {qbase}/root/tmp/magitrickle-dns-cache.gob")
+        if not self.args.preloaded:
+            self.ssh(f"cat > {cfgpath}", cfg)
         command = f"PATH=/opt/bin:/opt/sbin:/bin:/sbin /opt/sbin/chroot {qbase}/root /opt/bin/{backend}"
         if self.args.memory_guard:
             # Only the test child gets the maximum OOM preference. No system
@@ -172,17 +182,28 @@ class Router:
                       "a=$(awk '/MemAvailable:/{print $2}' /proc/meminfo); "
                       "s=$(awk '/SwapFree:/{print $2}' /proc/meminfo); "
                       "if [ \"$a\" -lt 16384 ] || [ \"$s\" -lt 65536 ]; then "
-                      f"echo memory_guard > {qbase}/guard-triggered; kill -KILL {self.pid}; exit 0; fi; sleep 1; done")
+                      f'echo "memory_guard $a $s" > {qbase}/guard-triggered; kill -KILL {self.pid}; exit 0; fi; sleep 1; done')
             self.ssh(f"rm -f {qbase}/guard-triggered; /opt/bin/sh -c {shlex.quote(script)} >/dev/null 2>&1 </dev/null &")
 
     def load_command(self, proto, duration, rate=0, mode="load", port=13553):
-        probe_limit = " -probe-limit 180s" if mode == "probe" and self.args.live_rules else ""
+        probe_limit = ""
+        if mode == "probe":
+            if self.args.preloaded:
+                probe_limit = " -probe-limit 360s"
+            elif self.args.live_rules:
+                probe_limit = " -probe-limit 180s"
         return (f"{shlex.quote(self.base)}/dnsload -server 127.0.0.1:{port} "
                    f"-corpus {shlex.quote(self.base)}/domains.txt -proto {proto} "
                    f"-concurrency {self.args.concurrency} -duration {duration}s -qps {rate} -mode {mode}{probe_limit}")
 
     def load(self, proto, duration, rate=0, mode="load", port=13553):
-        output = self.ssh(self.load_command(proto, duration, rate, mode, port))
+        command = self.load_command(proto, duration, rate, mode, port)
+        if self.args.preloaded and mode == "probe":
+            # Don't keep probing a process killed by the guard during YAML parsing.
+            command += (f" & probe=$!; while kill -0 $probe 2>/dev/null; do "
+                        f"if [ ! -d /proc/{self.pid} ]; then kill $probe; break; fi; "
+                        "sleep 1; done; wait $probe")
+        output = self.ssh(command)
         return json.loads(output) if mode == "load" else float(output)
 
     def measured_load(self, proto, duration, rate=0):
@@ -222,6 +243,8 @@ class Router:
 
 
 def bench(args):
+    if args.preloaded and (args.live_rules or len(args.rules) != 1 or not args.memory_guard):
+        raise ValueError("--preloaded requires --memory-guard and one generated rule count")
     if args.repeats < 1 or args.concurrency < 1 or args.duration <= 0 or args.paced_duration <= 0 or args.clk_tck <= 0:
         raise ValueError("repeats, concurrency, duration and CLK_TCK must be positive")
     names = [n.strip() for n in args.corpus.read_text().splitlines() if n.strip() and not n.startswith("#")]
@@ -236,7 +259,8 @@ def bench(args):
 
         try:
             if args.live_rules:
-                cfg, shape = live_rules_config(args.live_rules, names, args.upstream_port)
+                cfg, shape = live_rules_config(args.live_rules, names, args.upstream_port,
+                                               isolated_proxy=args.isolated_proxy)
                 record(dict(metric="live_rules_shape", **shape))
                 cases = [(shape["total_rules"], cfg, [("live_rules_paced", "udp", args.paced_duration, 20)])]
             else:
@@ -247,13 +271,17 @@ def bench(args):
                         record(dict(metric="upstream", rep=rep, **row))
                 cases = []
                 for rules in args.rules:
-                    cfg = config(names, rules, args.upstream_port)
+                    cfg = config(names, rules, args.upstream_port, isolated_proxy=args.isolated_proxy)
                     (args.output / f"config-{rules}.yaml").write_text(cfg)
                     cases.append((rules, cfg, [
                         ("capacity", "udp", args.duration, 0),
                         *([] if args.udp_only else [("capacity", "tcp", args.duration, 0)]),
                         *(([("paced", "udp", args.paced_duration, 20)] if rules == 1000 else []))]))
             for rules, cfg, scenarios in cases:
+                if args.preloaded:
+                    path = shlex.quote(router.base + "/root/opt/var/lib/magitrickle/config.yaml")
+                    if router.ssh(f"sha256sum {path}").split()[0] != hashlib.sha256(cfg.encode()).hexdigest():
+                        raise ValueError("preloaded YAML differs from the generated config")
                 for scenario, proto, duration, rate in scenarios:
                     for rep in range(args.repeats):
                         order = ["original", "mt-c"] if rep % 2 == 0 else ["mt-c", "original"]
@@ -287,8 +315,12 @@ def bench(args):
                                 if not args.memory_guard:
                                     raise
                                 guard = router.ssh(f"cat {shlex.quote(router.base)}/guard-triggered 2>/dev/null || true").strip()
+                                trigger = guard.split()
+                                memory = (dict(mem_available_kb=int(trigger[1]), swap_free_kb=int(trigger[2]))
+                                          if len(trigger) == 3 else {})
                                 record(dict(metric="failure", backend=backend, rules=rules, scenario=scenario,
-                                            proto=proto, rep=rep, reason=guard or "startup_or_measurement",
+                                            proto=proto, rep=rep, reason=trigger[0] if trigger else "startup_or_measurement",
+                                            **memory,
                                             config_sha256=hashlib.sha256(cfg.encode()).hexdigest(),
                                             exception=type(exc).__name__))
                                 router.stop()
@@ -314,6 +346,10 @@ def main():
     parser.add_argument("--udp-only", action="store_true", help="only UDP capacity points")
     parser.add_argument("--skip-upstream", action="store_true", help="reuse separately captured upstream baseline")
     parser.add_argument("--memory-guard", action="store_true", help="test child OOM preference and emergency memory floor")
+    parser.add_argument("--isolated-proxy", action="store_true",
+                        help="force proxy mode on loopback and clear the private Go DNS cache before each start")
+    parser.add_argument("--preloaded", action="store_true",
+                        help="verify an already mounted read-only YAML instead of copying it to tmpfs")
     parser.add_argument("--backends", nargs="+", choices=["original", "mt-c"], default=["original", "mt-c"])
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rules", type=int, nargs="+", default=[100, 1000, 10000])
