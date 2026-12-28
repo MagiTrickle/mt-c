@@ -86,8 +86,6 @@ apk update && apk add --upgrade mt-c
   <img src="img/benchmark-memory.svg" alt="RSS после нагрузки при разном числе правил на MT7621" width="900"/>
 </p>
 
-Чтобы сохранить рабочую маршрутизацию, в тестовых конфигах отключили iptables и перенаправление DNS. При этих настройках mt-c обновлял отдельный ipset, а MagiTrickle 0.9.4 его не создавал. В предыдущих замерах ipset обновляли оба пакета. Полную маршрутизацию не измеряли.
-
 [Все условия и результаты](docs/c-rewrite/router-raw/2026-12-29/README.md) · [Архитектура и совместимость](docs/c-rewrite/implementation-overview.md) · [Методика](tools/bench/router-benchmark.md)
 
 ### Профили интерфейсов
