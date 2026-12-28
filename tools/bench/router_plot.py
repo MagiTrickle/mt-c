@@ -2,26 +2,22 @@
 """Rebuild README router charts in the original borderless, theme-aware SVG style.
 
 Requires only Python 3 stdlib. Reads original JSONL (not the historical
-host-only baseline) and plots median + min/max for three UDP capacity runs.
-RAM-guarded cases are marked as unmeasured instead of plotting zeros.
+host-only baseline) and plots the median and range of three UDP capacity
+runs. Earlier versions show only the median. Failed starts stay in the report.
 """
 
 import argparse
 import json
 import math
 import statistics
+from dataclasses import dataclass
 from pathlib import Path
 from xml.sax.saxutils import escape
 
 
-# Borderless, theme-aware plots based on the earlier README charts. The
-# logarithmic paper grid (decades + subdivisions 2..9) replaces textual
-# "log" qualifiers so the scale is readable on sight.
-BLUE = "#4f73c6"
-PALE_BLUE = "#c8d9fa"
-LEFT, RIGHT, TOP, BOTTOM = 150, 1120, 218, 550
-X_MIN, X_MAX = 85, 130000
-LABELED_RULES = {100, 1000, 10000, 20000}
+# Borderless, theme-aware plots based on the earlier README charts.
+LEFT, RIGHT, TOP, BOTTOM = 150, 1120, 70, 402
+X_MIN = 76
 
 
 def logarithmic_divisions(low, high):
@@ -39,10 +35,10 @@ def logarithmic_divisions(low, high):
 # results span orders of magnitude, unlike the three-point historic plots.
 CHARTS = (
     ("rps", "Пропускная способность DNS", "Успешные запросы / с",
-     "benchmark-throughput.svg", 15, 1300, (20, 50, 100, 200, 500, 1000)),
+     "benchmark-throughput.svg", 15, 1600, (20, 50, 100, 200, 500, 1000)),
     ("cost", "CPU на один успешный DNS-запрос", "CPU демона, мс / запрос",
-     "benchmark-cpu.svg", 0.55, 160, (1, 2, 5, 10, 20, 50, 100)),
-    ("rss", "Потребление памяти (RSS)", "RSS демона, MiB",
+     "benchmark-cpu.svg", 0.48, 160, (1, 2, 5, 10, 20, 50, 100)),
+    ("rss", "Потребление памяти (RSS)", "RSS демона, МиБ",
      "benchmark-memory.svg", 2, 40, (3, 5, 10, 20, 30)),
 )
 
@@ -71,14 +67,25 @@ def measured(row, kind):
 def readable_value(kind, value):
     if kind == "rps":
         return f"{value:.0f}"
-    if kind == "cost":
-        return f"{value:.2f}" if value < 10 else f"{value:.1f}"
-    return f"{value:.1f}"
+    return f"{value:.2f}".replace(".", ",")
 
 
-def draw_chart(loads, failures, kind, title, ylabel, min_y, max_y, y_ticks):
+@dataclass
+class Run:
+    loads: list
+    labels: dict
+
+
+def draw_chart(runs, kind, title, ylabel, min_y, max_y, y_ticks):
+    x_max = 1.55 * max(r["rules"] for run in runs for r in run.loads)
+    values = [measured(row, kind) for run in runs for row in run.loads]
+    if kind == "rss" and max(values) >= 35:
+        max_y, y_ticks = 180, (3, 5, 10, 20, 50, 100)
+    if not min_y <= min(values) <= max(values) <= max_y:
+        raise ValueError(f"{kind} values outside plot bounds")
+
     def x_pos(value):
-        return LEFT + math.log(value / X_MIN) / math.log(X_MAX / X_MIN) * (RIGHT - LEFT)
+        return LEFT + math.log(value / X_MIN) / math.log(x_max / X_MIN) * (RIGHT - LEFT)
 
     def y_pos(value):
         return BOTTOM - math.log(value / min_y) / math.log(max_y / min_y) * (BOTTOM - TOP)
@@ -88,80 +95,86 @@ def draw_chart(loads, failures, kind, title, ylabel, min_y, max_y, y_ticks):
     put('<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="490" '
         'viewBox="0 0 1200 490" role="img" aria-labelledby="title desc">')
     put(f'  <title id="title">{escape(title)} — mt-c и MagiTrickle</title>')
-    put('  <desc id="desc">Медиана, min–max трёх двадцатисекундных прогонов. '
-        'Нагрузка реального роутера MT7621; UDP, 10 клиентов; логарифмические оси. '
-        'Точки на 50000 и 100000 правилах остановлены защитой памяти и не измерены.</desc>')
+    put('  <desc id="desc">MT7621, UDP, 10 клиентов. Медианы трёх прогонов по 20 с. '
+        'Отрезки показывают диапазон для текущих версий. Логарифмические оси.</desc>')
     put('''  <style>
     :root {
       color-scheme: light dark;
       --ink: #424750;
       --muted: #6b7280;
-      --axis: #59606b;
-      --grid-major: #bac5d1;
-      --grid-mid: #d7dee7;
-      --grid-minor: #eef1f4;
-      --blue: #4f73c6;
-      --pale-blue: #8ea9d9;
+      --axis: #97a1af;
+      --grid-major: #d5dce6;
+      --grid-mid: #edf0f4;
+      --mt: #315fc1;
+      --go: #13847e;
+      --mt-old: #a4b9e3;
+      --go-old: #8ec8bf;
     }
     @media (prefers-color-scheme: dark) {
       :root {
         --ink: #c9cdd3;
         --muted: #a6abb3;
-        --axis: #b5bac2;
-        --grid-major: #505965;
-        --grid-mid: #404854;
-        --grid-minor: #303740;
-        --blue: #4f73c6;
-        --pale-blue: #c8d9fa;
+        --axis: #737d89;
+        --grid-major: #36404c;
+        --grid-mid: #222b36;
+        --mt: #80a3ff;
+        --go: #53cebb;
+        --mt-old: #495f8e;
+        --go-old: #376f6b;
       }
     }
     text { font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: var(--ink); }
     .axis-label { font-size: 17px; font-weight: 600; }
-    .tick { font-size: 16px; fill: var(--ink); }
+    .tick { font-size: 16px; }
+    .tick text { fill: var(--muted); }
     .legend { font-size: 18px; font-weight: 600; }
-    .value { font-size: 15px; font-weight: 700; }
-    .axis { stroke: var(--axis); }
-    .grid-major { stroke: var(--grid-major); stroke-width: 1.35; }
-    .grid-mid { stroke: var(--grid-mid); stroke-width: 1.05; }
-    .grid-minor { stroke: var(--grid-minor); stroke-width: 0.85; }
-    .c-line { stroke: var(--blue); fill: none; }
-    .go-line { stroke: var(--pale-blue); fill: none; }
-    .c-point { fill: var(--blue); }
-    .go-point { fill: var(--pale-blue); }
-    .c-whisker { stroke: var(--blue); }
-    .go-whisker { stroke: var(--pale-blue); }
+    .value { font-size: 17px; font-weight: 600; }
+    .previous { --mt: var(--mt-old); --go: var(--go-old); }
+    .previous .legend { fill: var(--muted); font-weight: 400; }
+    .series { fill: none; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
+    .previous .series { stroke-width: 2.5; }
+    .axis { stroke: var(--axis); stroke-width: 1.3; }
+    .grid-major { stroke: var(--grid-major); }
+    .grid-mid { stroke: var(--grid-mid); }
+    .c-line { stroke: var(--mt); }
+    .go-line { stroke: var(--go); }
+    .c-point, .c-point text { fill: var(--mt); }
+    .go-point, .go-point text { fill: var(--go); }
   </style>''')
-    # Preserve a transparent background and the original unframed style.
-    # Two independent translations reduce the large empty header and the
-    # gap between legend and plot without rescaling any measured value.
-    put('<g transform="translate(0 -95)">')
-    put('<circle cx="80" cy="116" r="7" class="c-point"/>')
-    put(text(97, 122, "mt-c", "legend"))
-    put('<circle cx="208" cy="116" r="7" class="go-point"/>')
-    put(text(225, 122, "Go MagiTrickle 0.8.2", "legend"))
-    put(text(590, 122, "×", "legend"))
-    put(text(615, 122, "Остановлено по памяти", "legend"))
-    put('</g>')
-    put('<g transform="translate(0 -155)">')
+    # Keep versions of the same project next to each other in one row.
+    legend = {"mt-c": (185, 365), "original": (600, 835)} if len(runs) == 2 else {
+        "mt-c": (400,), "original": (620,)}
+    for backend, xs in legend.items():
+        key = "c" if backend == "mt-c" else "go"
+        for i, x in enumerate(xs):
+            put(f'<g class="{"previous" if i else "current"}">')
+            put(f'<path d="M{x} 29 h40" class="series {key}-line"/>')
+            if not i:
+                put(f'<circle cx="{x+20}" cy="29" r="5" class="{key}-point"/>')
+            put(text(x+52, 35, runs[i].labels[backend], "legend"))
+            put('</g>')
 
-    # Logarithmic paper: every 10x decade is a strong line, and each decade
-    # has 2..9 subdivisions. Slightly stronger 2x/5x lines aid interpolation.
+    # Grid lines at 1, 2 and 5 per decade. Keep minor ticks on the axes only.
     put('<g aria-hidden="true">')
-    for value, tier in logarithmic_divisions(X_MIN, X_MAX):
+    for value, tier in logarithmic_divisions(X_MIN, x_max):
+        if tier == "minor":
+            continue
         xx = num(x_pos(value))
         put(f'  <line class="grid-{tier}" x1="{xx}" y1="{TOP}" '
             f'x2="{xx}" y2="{BOTTOM}"/>')
     for value, tier in logarithmic_divisions(min_y, max_y):
+        if tier == "minor":
+            continue
         yy = num(y_pos(value))
         put(f'  <line class="grid-{tier}" x1="{LEFT}" y1="{yy}" '
             f'x2="{RIGHT}" y2="{yy}"/>')
     put('</g>')
 
     # Axis strokes and minor/major ticks live above the grid.
-    put(f'<line class="axis" x1="{LEFT}" y1="{TOP}" x2="{LEFT}" y2="{BOTTOM}" stroke-width="2"/>')
-    put(f'<line class="axis" x1="{LEFT}" y1="{BOTTOM}" x2="{RIGHT}" y2="{BOTTOM}" stroke-width="2"/>')
-    put('<g class="axis" stroke-width="1.1" aria-hidden="true">')
-    for value, tier in logarithmic_divisions(X_MIN, X_MAX):
+    put(f'<line class="axis" x1="{LEFT}" y1="{TOP}" x2="{LEFT}" y2="{BOTTOM}"/>')
+    put(f'<line class="axis" x1="{LEFT}" y1="{BOTTOM}" x2="{RIGHT}" y2="{BOTTOM}"/>')
+    put('<g class="axis" aria-hidden="true">')
+    for value, tier in logarithmic_divisions(X_MIN, x_max):
         xx = num(x_pos(value))
         tick_length = 9 if tier == "major" else 6 if tier == "mid" else 3
         put(f'  <line x1="{xx}" y1="{BOTTOM}" x2="{xx}" '
@@ -177,18 +190,19 @@ def draw_chart(loads, failures, kind, title, ylabel, min_y, max_y, y_ticks):
         put('  ' + text(132, y_pos(tick) + 5, f"{tick:g}"))
     put('</g>')
     put('<g class="tick" text-anchor="middle">')
-    for tick, label in ((100, "100"), (1000, "1 000"),
-                        (10000, "10 000"), (100000, "100 000")):
-        put('  ' + text(x_pos(tick), 583, label))
+    for tick, tier in logarithmic_divisions(X_MIN, x_max):
+        if tier == "major" or tick in (20000, 500000):
+            put('  ' + text(x_pos(tick), BOTTOM+31, f"{tick:,}".replace(",", "\u202f")))
     put('</g>')
-    put(text(635, 620, "Количество правил", "axis-label", 'text-anchor="middle"'))
-    put(text(56, 384, ylabel, "axis-label",
-             'text-anchor="middle" transform="rotate(-90 56 384)"'))
+    put(text(635, BOTTOM+66, "Количество правил", "axis-label", 'text-anchor="middle"'))
+    center = (TOP + BOTTOM) // 2
+    put(text(56, center, ylabel, "axis-label",
+             f'text-anchor="middle" transform="rotate(-90 56 {center})"'))
 
-    for backend in ("original", "mt-c"):
+    def draw_series(run, backend, previous):
+        loads = run.loads
         line_class = "go-line" if backend == "original" else "c-line"
         point_class = "go-point" if backend == "original" else "c-point"
-        whisker_class = "go-whisker" if backend == "original" else "c-whisker"
         sizes = sorted({r["rules"] for r in loads if r["backend"] == backend})
         points = []
         for size in sizes:
@@ -197,51 +211,41 @@ def draw_chart(loads, failures, kind, title, ylabel, min_y, max_y, y_ticks):
                 raise ValueError(f"expected three repeats for {backend}, {size}")
             values = sorted(measured(r, kind) for r in trials)
             points.append((size, values[0], statistics.median(values), values[-1]))
-        put(f'<g class="{whisker_class}" stroke-width="1.7" opacity="0.65" fill="none">')
+        d = ' '.join(("M" if i == 0 else "L") + f'{num(x_pos(size))} {num(y_pos(mid))}'
+                     for i, (size, _, mid, _) in enumerate(points))
+        put(f'<path d="{d}" class="series {line_class}"/>')
+        if previous:
+            return
+        put(f'<g class="{line_class}" stroke-width="1.6" opacity="0.6" fill="none">')
         for size, minimum, _, maximum in points:
             xx, high, low = x_pos(size), y_pos(maximum), y_pos(minimum)
             put(f'<path d="M{num(xx)} {num(high)} V{num(low)} '
                 f'M{num(xx-4)} {num(high)} H{num(xx+4)} '
                 f'M{num(xx-4)} {num(low)} H{num(xx+4)}"/>')
         put('</g>')
-        d = ' '.join(("M" if i == 0 else "L") + f'{num(x_pos(size))} {num(y_pos(mid))}'
-                     for i, (size, _, mid, _) in enumerate(points))
-        put(f'<path d="{d}" class="{line_class}" fill="none" '
-            'stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>')
-        put(f'<g class="{point_class}">')
-        for size, _, median, _ in points:
-            put(f'<circle cx="{num(x_pos(size))}" cy="{num(y_pos(median))}" r="7"/>')
-        put('</g>')
-        # Like the original charts, annotate medians, but use key points only
-        # so 8-point measured series remain readable without label collisions.
-        put('<g class="value" text-anchor="middle">')
-        for size, _, median, _ in points:
-            if size not in LABELED_RULES:
-                continue
-            # Values outside the denser side of each chart reduce overlap.
-            if kind == "rps":
-                below = backend == "original"
-            else:
-                below = backend == "mt-c"
-            offset = 28 if below else -19
-            put('  ' + text(x_pos(size), y_pos(median) + offset,
-                             readable_value(kind, median)))
+        # Label the README comparison point and the last measured value.
+        put(f'<g class="{point_class} value">')
+        for size, minimum, median, maximum in points:
+            x, y = x_pos(size), y_pos(median)
+            put(f'<circle cx="{num(x)}" cy="{num(y)}" r="5"/>')
+            if size == sizes[-1]:
+                put(text(x + 14, y + 6, readable_value(kind, median)))
+            elif size == 1000:
+                below = (kind, backend) in (("rps", "original"), ("cost", "mt-c"))
+                label_y = y_pos(minimum) + 27 if below else y_pos(maximum) - 16
+                put(text(x, label_y, readable_value(kind, median), extra='text-anchor="middle"'))
         put('</g>')
 
-    # Position RAM markers *outside* the plot, to avoid implying a zero rate,
-    # CPU time or RSS at rules where both processes were stopped.
-    failure_sizes = sorted({r["rules"] for r in failures})
-    for size in failure_sizes:
-        xx = x_pos(size)
-        put(f'<path d="M{num(xx-5)} 186 l10 10 m-10 0 l10 -10" '
-            'stroke="var(--axis)" stroke-width="2" fill="none"/>')
-
-    put('</g>')
+    for i, run in reversed(list(enumerate(runs))):
+        put(f'<g class="{"previous" if i else "current"}">')
+        for backend in ("original", "mt-c"):
+            draw_series(run, backend, i > 0)
+        put('</g>')
     put('</svg>')
     return '\n'.join(svg) + '\n'
 
 
-def plot(sources, output):
+def read_run(sources):
     measurements = [json.loads(line) for path in sources
                     for line in path.read_text(encoding="utf-8").splitlines()
                     if line.strip()]
@@ -249,17 +253,39 @@ def plot(sources, output):
                 and r["scenario"] == "capacity" and r["proto"] == "udp"]
     rows = [r for r in measurements if r["metric"] == "load"
             and r["scenario"] == "capacity" and r["proto"] == "udp"]
-    sizes = sorted({r["rules"] for r in rows + failures})
+    if any(r["duration_sec"] != 20 or r["concurrency"] != 10 for r in rows):
+        raise ValueError("expected 20 s and 10 clients")
+    sizes = {r["rules"] for r in rows + failures}
+    for size in sizes:
+        if len({r["config_sha256"] for r in rows + failures if r["rules"] == size}) != 1:
+            raise ValueError(f"config mismatch at {size} rules")
     for backend in ("original", "mt-c"):
+        stopped = {r["rules"] for r in failures if r["backend"] == backend}
         for size in sizes:
-            count = sum(r["backend"] == backend and r["rules"] == size for r in rows)
-            failed = any(r["backend"] == backend and r["rules"] == size for r in failures)
-            if count != 3 and not (count == 0 and failed):
-                raise ValueError(f"missing/incomplete samples: {backend}, {size} (got {count})")
+            reps = sorted(r["rep"] for r in rows if r["backend"] == backend and r["rules"] == size)
+            failed = sorted(r["rep"] for r in failures if r["backend"] == backend and r["rules"] == size)
+            if not reps and not failed and stopped and size > min(stopped):
+                continue
+            if (reps, failed) not in (([0, 1, 2], []), ([], [0, 1, 2])):
+                raise ValueError(f"incomplete samples: {backend}, {size} (loads {reps}, failures {failed})")
+    labels = {"mt-c": "mt-c", "original": "MagiTrickle"}
+    metadata = sources[0].parent / "packages.json"
+    if metadata.is_file():
+        packages = json.loads(metadata.read_text(encoding="utf-8"))
+        for backend in labels:
+            version = packages[backend.replace("-", "_")]["version"]
+            labels[backend] += " " + version.split("~")[0].split("-")[0]
+    return Run(rows, labels)
+
+
+def plot(sources, output, previous=None):
+    runs = [read_run(sources)]
+    if previous:
+        runs.append(read_run(previous))
     output.mkdir(parents=True, exist_ok=True)
     for kind, title, ylabel, filename, min_y, max_y, ticks in CHARTS:
         (output / filename).write_text(
-            draw_chart(rows, failures, kind, title, ylabel, min_y, max_y, ticks),
+            draw_chart(runs, kind, title, ylabel, min_y, max_y, ticks),
             encoding="utf-8")
 
 
@@ -267,5 +293,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", type=Path, nargs="+")
     parser.add_argument("--output", type=Path, default=Path("img"))
+    parser.add_argument("--previous", type=Path, nargs="+", help="earlier JSONL files for comparison")
     args = parser.parse_args()
-    plot(args.results, args.output)
+    plot(args.results, args.output, args.previous)
