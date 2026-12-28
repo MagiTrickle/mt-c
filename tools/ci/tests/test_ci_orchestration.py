@@ -443,6 +443,52 @@ esac
             for duplicate in ("setup-bun", "bun install", "bun run build", "setup-node", "setup-deno", "npm ci", "npx "):
                 self.assertNotIn(duplicate, content)
 
+    def test_prerelease_after_history_rewrite(self):
+        with tempfile.TemporaryDirectory(prefix="version-base-") as directory:
+            def git(*args):
+                subprocess.run(
+                    ["git", "-c", "user.name=CI test", "-c", "user.email=ci@example.invalid", *args],
+                    cwd=directory, check=True, capture_output=True,
+                )
+
+            def metadata():
+                result = subprocess.run(
+                    ["make", "-s", "-f", str(ROOT / "Makefile"), "_return_export_dynamic_env"],
+                    cwd=directory, check=True, capture_output=True, text=True,
+                )
+                return dict(line.split("=", 1) for line in result.stdout.splitlines())
+
+            git("init", "--quiet", "-b", "main")
+            source = Path(directory) / "source"
+            source.write_text("released")
+            git("add", "source")
+            git("commit", "-m", "published")
+            git("tag", "0.9.3")
+            # Same files, different commit ID. This checkout is not a release.
+            git("commit", "--amend", "-m", "rewritten")
+            self.assertEqual(metadata()["PKG_VERSION_PRERELEASE"], "0.9.4")
+            source.write_text("new work")
+            git("commit", "-am", "development")
+            # A larger tag on unrelated content must not set the version.
+            git("checkout", "--orphan", "other")
+            source.write_text("unrelated")
+            git("commit", "-am", "unrelated")
+            self.assertEqual(metadata()["PKG_VERSION_PRERELEASE"], "0.0.0")
+            git("tag", "9.9.9")
+            git("checkout", "main")
+            env = metadata()
+            self.assertEqual(env["TAG"], "''")
+            self.assertRegex(env["PKG_VERSION"], r"^0\.9\.4~git[0-9]{14}\.[0-9a-f]+$")
+            self.assertRegex(env["PKG_VERSION_APK"], r"^0\.9\.4_pre[0-9]{14}$")
+
+            git("tag", "-a", "0.9.4-rev2", "-m", "next release")
+            env = metadata()
+            self.assertEqual((env["PKG_VERSION"], env["PKG_REVISION"]), ("0.9.4", "2"))
+            git("commit", "--amend", "-m", "rewritten next release")
+            self.assertEqual(metadata()["PKG_VERSION_PRERELEASE"], "0.9.5")
+            git("tag", "0.9.5")
+            git("commit", "--allow-empty", "-m", "next development")
+            self.assertEqual(metadata()["PKG_VERSION_PRERELEASE"], "0.9.6")
 
     def test_release_source_guard_rejects_a_different_or_missing_tag(self):
         assets = workflow("build-frontend.yml")

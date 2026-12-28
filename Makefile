@@ -28,7 +28,21 @@ ifeq ($(strip $(PKG_VERSION)),)
 	endif
 
 	ifeq ($(strip $(PKG_VERSION)),)
-		PKG_VERSION_PRERELEASE := $(if $(TAG),$(shell echo "$(TAG)" | sed 's/-rev[0-9]*$$//' | awk -F. 'BEGIN{OFS="."} {if (NF >= 3) {$$3=$$3+1; NF=3} else {$$NF=$$NF+1}; print}'),0.0.0)
+		PRERELEASE_BASE := $(TAG)
+		ifeq ($(strip $(PRERELEASE_BASE)),)
+			# A metadata-only rewrite leaves published tags on the old graph.
+			# Match the newest first-parent tree to a release, including annotated
+			# tags. A tree match can seed a dev version, never an exact release.
+			PRERELEASE_BASE := $(shell \
+				{ git for-each-ref --sort=version:refname --format='%(tree)%(*tree) %(refname:strip=2)' refs/tags; \
+				  git log --first-parent --format=%T HEAD; } 2>/dev/null | \
+				awk 'NF == 2 && $$2 ~ /^v?[0-9]+[.][0-9]+([.][0-9]+)?([.][0-9]+)?(-rev[1-9][0-9]*)?$$/ \
+				     { sub(/^v/, "", $$2); tags[$$1]=$$2 } \
+				     NF == 1 && $$1 in tags { print tags[$$1]; exit }')
+		endif
+		PKG_VERSION_PRERELEASE := $(if $(PRERELEASE_BASE),$(shell \
+			echo "$(PRERELEASE_BASE)" | sed 's/-rev[0-9]*$$//' | \
+			awk -F. 'BEGIN{OFS="."} {if (NF >= 3) {$$3=$$3+1; NF=3} else {$$NF=$$NF+1}; print}'),0.0.0)
 		PRERELEASE_DATE := $(shell date -u +%Y%m%d%H%M%S)
 		COMMIT := $(shell git rev-parse --short HEAD)
 		PKG_VERSION := $(PKG_VERSION_PRERELEASE)~git$(PRERELEASE_DATE).$(COMMIT)
