@@ -1,10 +1,11 @@
 /* Deterministic local CPU benchmark; no public list or router required.
  * Build from src/backend-c: make bench_large_rules
- * Run: src/backend-c/build/host/bench-large-rules 50000 */
+ * Run: src/backend-c/build/host/bench-large-rules 50000 [mixed] */
 #include "magitrickle/subparse.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 static double now(void) {
@@ -17,10 +18,18 @@ int main(int argc, char **argv) {
         char *end; errno = 0; count = strtoul(argv[1], &end, 10);
         if (errno || *end || !count || count > 100000) { fprintf(stderr, "count must be 1..100000\n"); return 2; }
     }
+    bool mixed = argc > 2 && !strcmp(argv[2], "mixed");
+    if (argc > 3 || (argc > 2 && !mixed)) {
+        fprintf(stderr, "usage: %s [count [mixed]]\n", argv[0]);
+        return 2;
+    }
     size_t n = (size_t)count, cap = n * 32 + 1, off = 0;
     char *text = malloc(cap); if (!text) { return 2; }
     for (size_t i = 0; i < n; i++) {
-        int wrote = snprintf(text + off, cap - off, "10.%zu.%zu.0/24\n", i / 256, i % 256);
+        /* One explicit record for every four bare domains. */
+        int wrote = mixed ?
+            snprintf(text + off, cap - off, "%sd%zu.example\n", i % 5 == 0 ? "DOMAIN," : "", i) :
+            snprintf(text + off, cap - off, "10.%zu.%zu.0/24\n", i / 256, i % 256);
         if (wrote < 0 || (size_t)wrote >= cap - off) { free(text); return 2; }
         off += (size_t)wrote;
     }

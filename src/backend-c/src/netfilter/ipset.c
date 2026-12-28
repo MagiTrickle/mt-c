@@ -226,14 +226,8 @@ mt_err_t mt_ipset_list6(mt_ipset_t *r, mt_ipset_entry6_t **out, size_t *out_n) {
 
 /* ---- full-content refresh ------------------------------------------------ */
 
-typedef struct refresh_entry {
-    uint8_t address[16], cidr;
-    /* Zero is permanent; otherwise absolute CLOCK_MONOTONIC seconds. */
-    uint64_t deadline;
-} refresh_entry_t;
-
 typedef struct refresh_family {
-    refresh_entry_t *entries;
+    mt_ipset_staging_entry_t *entries;
     size_t n, capacity;
     uint8_t iplen;
     mt_lookup_t index;
@@ -265,7 +259,7 @@ static mt_err_t refresh_put(refresh_family_t *f, const uint8_t *address, uint8_t
     if (err != MT_OK) { return err; }
     if (pos == f->n) { f->n++; }
     if (!f->entries || pos >= f->n || pos >= f->capacity) { return MT_ERR_STATE; }
-    refresh_entry_t *e = &f->entries[pos];
+    mt_ipset_staging_entry_t *e = &f->entries[pos];
     memcpy(e->address, key, f->iplen); e->cidr = key[f->iplen];
     /* Last desired alias wins, as successive ADD replace operations would. */
     e->deadline = timed && timeout ? now + timeout : 0;
@@ -281,7 +275,7 @@ static mt_err_t refresh_keep(refresh_family_t *f, const uint8_t *address, uint8_
     }
     if (!f->entries || pos >= f->n || pos >= f->capacity) { return MT_ERR_STATE; }
     (*kept)++;
-    refresh_entry_t *e = &f->entries[pos];
+    mt_ipset_staging_entry_t *e = &f->entries[pos];
     uint64_t old = timed && timeout ? now + timeout : 0;
     if (old && (!e->deadline || e->deadline > old)) { f->changed = true; }
     else if (!old || (e->deadline && old > e->deadline)) { e->deadline = old; }
@@ -343,11 +337,26 @@ static mt_err_t create_staging(mt_ipset_t *r, const char *live, char *owned, uin
 
 static mt_err_t fill_staging(mt_ipset_t *r, const refresh_family_t *f, const char *name) {
     for (size_t i = 0; i < f->n; i++) {
-        const refresh_entry_t *e = &f->entries[i];
-        uint64_t now;
-        if (!monotonic_seconds(&now)) { return MT_ERR_IO; }
-        if (e->deadline && e->deadline <= now) { continue; }
-        uint32_t ttl = e->deadline ? (uint32_t)(e->deadline - now) : 0;
+        const mt_ipset_staging_entry_t *e = &f->entries[i];
+        /* Preserve order around expiring addresses. Their remaining TTL
+         * must still be computed immediately before each individual ADD. */
+        if (!e->deadline && r->nl->ops->add_permanent) {
+            size_t n = 1;
+            while (n < MT_IPSET_BATCH_SIZE && n < f->n - i && !e[n].deadline) { n++; }
+            if (n > 1) {
+                mt_err_t err = r->nl->ops->add_permanent(r->nl, name, f->iplen, e, n);
+                if (err != MT_OK) { return err; }
+                i += n - 1;
+                continue;
+            }
+        }
+        uint32_t ttl = 0;
+        if (e->deadline) {
+            uint64_t now;
+            if (!monotonic_seconds(&now)) { return MT_ERR_IO; }
+            if (e->deadline <= now) { continue; }
+            ttl = (uint32_t)(e->deadline - now);
+        }
         mt_err_t err = r->nl->ops->add(r->nl, name, e->address, f->iplen, e->cidr, true, ttl, true);
         if (err != MT_OK) { return err; }
     }

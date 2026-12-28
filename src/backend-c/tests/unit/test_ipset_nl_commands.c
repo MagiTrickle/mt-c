@@ -404,6 +404,86 @@ TEST address_test_preserves_nonmembership_and_kernel_or_transport_errors(void) {
     PASS();
 }
 
+TEST permanent_batch_has_one_ack_and_all_addresses_in_order(void) {
+    const uint8_t widths[] = {4, 16};
+    const char name[] = "mts_1234567890123456789012345_4";
+    for (size_t w = 0; w < sizeof(widths); w++) {
+        uint8_t size = widths[w];
+        mt_ipset_staging_entry_t rows[MT_IPSET_BATCH_SIZE] = {0};
+        for (size_t i = 0; i < MT_IPSET_BATCH_SIZE; i++) {
+            rows[i].address[0] = 0x20;
+            rows[i].address[size - 2] = (uint8_t)i;
+            rows[i].cidr = (uint8_t)(size * 8 - 1);
+        }
+        reset_io(); queue_ack(EIO); io.stale_replies[0] = true; queue_ack(0);
+        mt_ipset_nl_t *nl = mt_ipset_nl_real_new(); ASSERT(nl);
+        ASSERT_EQ(MT_OK, nl->ops->add_permanent(nl, name, size, rows, MT_IPSET_BATCH_SIZE));
+        ASSERT_EQ(1u, io.sends); ASSERT_EQ(2u, io.reads);
+        ASSERT(request_header_matches(IPSET_CMD_ADD, NLM_F_REQUEST | NLM_F_ACK));
+        attributes_t attrs; ASSERT(get_request_attrs(&attrs));
+        ASSERT(is_u8(attrs.items[IPSET_ATTR_PROTOCOL], 6));
+        ASSERT(is_string(attrs.items[IPSET_ATTR_SETNAME], name));
+        ASSERT(is_network_u32(attrs.items[IPSET_ATTR_LINENO], 0));
+        ASSERT(!attrs.items[IPSET_ATTR_DATA]);
+        const struct nlattr *adt = attrs.items[IPSET_ATTR_ADT];
+        ASSERT(adt && (adt->nla_type & NLA_F_NESTED));
+        const struct nlattr *data = mnl_attr_get_payload(adt);
+        const uint8_t *end = (const uint8_t *)data + mnl_attr_get_payload_len(adt);
+        for (size_t i = 0; i < MT_IPSET_BATCH_SIZE; i++) {
+            ASSERT(mnl_attr_ok(data, (int)(end - (const uint8_t *)data)));
+            ASSERT_EQ(IPSET_ATTR_DATA, mnl_attr_get_type(data));
+            ASSERT(data->nla_type & NLA_F_NESTED);
+            attributes_t row = {0}; ASSERT(mnl_attr_parse_nested(data, collect_attr, &row) >= 0);
+            ASSERT(is_network_u32(row.items[IPSET_ATTR_TIMEOUT], 0));
+            ASSERT(is_u8(row.items[IPSET_ATTR_CIDR], rows[i].cidr));
+            const struct nlattr *address = row.items[IPSET_ATTR_IP];
+            ASSERT(address && (address->nla_type & NLA_F_NESTED));
+            attributes_t ip = {0}; ASSERT(mnl_attr_parse_nested(address, collect_attr, &ip) >= 0);
+            unsigned type = size == 4 ? IPSET_ATTR_IPADDR_IPV4 : IPSET_ATTR_IPADDR_IPV6;
+            ASSERT(ip.items[type] && (ip.items[type]->nla_type & NLA_F_NET_BYTEORDER));
+            ASSERT_EQ(size, mnl_attr_get_payload_len(ip.items[type]));
+            ASSERT_EQ(0, memcmp(rows[i].address, mnl_attr_get_payload(ip.items[type]), size));
+            data = mnl_attr_next(data);
+        }
+        ASSERT_EQ(end, (const uint8_t *)data);
+        mt_ipset_nl_free(nl);
+    }
+    PASS();
+}
+
+TEST permanent_batch_rejects_bad_rows_and_propagates_fill_errors(void) {
+    mt_ipset_staging_entry_t rows[] = {{{192,0,2,1}, 32, 0}, {{192,0,2,2}, 32, 1}};
+    reset_io();
+    mt_ipset_nl_t *nl = mt_ipset_nl_real_new(); ASSERT(nl);
+    ASSERT_EQ(MT_ERR_INVAL, nl->ops->add_permanent(nl, "staging", 4, rows, 2));
+    rows[1].deadline = 0;
+    ASSERT_EQ(MT_ERR_INVAL, nl->ops->add_permanent(nl, "staging", 4, rows, MT_IPSET_BATCH_SIZE + 1));
+    ASSERT_EQ(MT_ERR_INVAL, nl->ops->add_permanent(nl, "staging", 17, rows, 2));
+    ASSERT_EQ(0u, io.sends);
+    queue_ack(ENOMEM);
+    ASSERT_EQ(MT_ERR_NOMEM, nl->ops->add_permanent(nl, "staging", 4, rows, 2));
+    ASSERT_EQ(1u, io.sends);
+    ASSERT_EQ(MT_ERR_IO, nl->ops->add_permanent(nl, "staging", 4, rows, 2)); /* absent ACK */
+    ASSERT_EQ(2u, io.sends);
+    mt_ipset_nl_free(nl);
+    PASS();
+}
+
+TEST unsupported_bulk_add_replays_all_rows_and_remembers_single_mode(void) {
+    mt_ipset_staging_entry_t rows[] = {{{192,0,2,1}, 32, 0}, {{192,0,2,2}, 32, 0}};
+    reset_io(); queue_ack(IPSET_ERR_PROTOCOL); queue_ack(0); queue_ack(0);
+    mt_ipset_nl_t *nl = mt_ipset_nl_real_new(); ASSERT(nl);
+    ASSERT_EQ(MT_OK, nl->ops->add_permanent(nl, "staging", 4, rows, 2));
+    ASSERT_EQ(3u, io.sends); ASSERT_EQ(3u, io.reads);
+    attributes_t attrs; ASSERT(get_request_attrs(&attrs));
+    ASSERT(attrs.items[IPSET_ATTR_DATA] && !attrs.items[IPSET_ATTR_ADT]);
+    queue_ack(0); queue_ack(EIO);
+    ASSERT_EQ(MT_ERR_IO, nl->ops->add_permanent(nl, "other", 4, rows, 2));
+    ASSERT_EQ(5u, io.sends); ASSERT_EQ(5u, io.reads);
+    mt_ipset_nl_free(nl);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
@@ -418,5 +498,8 @@ int main(int argc, char **argv) {
     RUN_TEST(stale_ack_and_done_cannot_complete_a_new_request);
     RUN_TEST(address_test_requests_only_read_only_host_membership_in_both_families);
     RUN_TEST(address_test_preserves_nonmembership_and_kernel_or_transport_errors);
+    RUN_TEST(permanent_batch_has_one_ack_and_all_addresses_in_order);
+    RUN_TEST(permanent_batch_rejects_bad_rows_and_propagates_fill_errors);
+    RUN_TEST(unsupported_bulk_add_replays_all_rows_and_remembers_single_mode);
     GREATEST_MAIN_END();
 }

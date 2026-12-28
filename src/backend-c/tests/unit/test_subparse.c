@@ -25,6 +25,24 @@ TEST type_detection(void)
     PASS();
 }
 
+TEST mixed_dotted_names_and_cidr_keep_legacy_types(void)
+{
+    const char *list = "DOMAIN,Example.COM\nGEOIP\nGEOIP.example\n"
+                       "10.1.2.3,300.1.2.3,10.1.2.3/32,*.example.net,2001:db8::1/128\n";
+    const char *expected[] = {
+        MT_RULE_DOMAIN, MT_RULE_NAMESPACE, MT_RULE_SUBNET, MT_RULE_NAMESPACE,
+        MT_RULE_SUBNET, MT_RULE_WILDCARD, MT_RULE_SUBNET6,
+    };
+    mt_sub_rule_t **rules = NULL;
+    size_t n = 0;
+    ASSERT_EQ(MT_OK, mt_sub_parse_rules(list, &rules, &n));
+    ASSERT_EQ(sizeof(expected) / sizeof(expected[0]), n);
+    ASSERT_STR_EQ("GEOIP.example", rules[1]->rule);
+    for (size_t i = 0; i < n; i++) { ASSERT_STR_EQ(expected[i], rules[i]->type); }
+    mt_sub_rules_free(rules, n);
+    PASS();
+}
+
 TEST parse_dedup_and_comments(void)
 {
     const char *list =
@@ -534,6 +552,7 @@ int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(type_detection);
+    RUN_TEST(mixed_dotted_names_and_cidr_keep_legacy_types);
     RUN_TEST(parse_dedup_and_comments);
     RUN_TEST(mixed_subscription_refresh_keeps_bare_domains);
     RUN_TEST(comments_are_skipped_before_comma_tokenization);

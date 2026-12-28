@@ -258,6 +258,48 @@ TEST large_refresh_counts_bound_live_changes_to_two_swaps(void) {
     free(a); mt_ipset_free(set); PASS();
 }
 
+static mt_err_t slow_batch(mt_ipset_nl_t *nl, const char *name, uint8_t iplen,
+                           const mt_ipset_staging_entry_t *rows, size_t count) {
+    if (count < 2 || count > MT_IPSET_BATCH_SIZE || strncmp(name, "mts_", 4)) { return MT_ERR_INVAL; }
+    clock_seconds++;
+    for (size_t i = 0; i < count; i++) {
+        if (rows[i].deadline) { return MT_ERR_INVAL; }
+        mt_err_t err = nl->ops->add(nl, name, rows[i].address, iplen, rows[i].cidr, true, 0, true);
+        if (err != MT_OK) { return err; }
+    }
+    return MT_OK;
+}
+
+TEST batch_partial_failure_keeps_live_sets_and_retry_rechecks_expiry(void) {
+    mt_fake_ipset_nl_t *f; mt_ipset_t *set = setup(&f); ASSERT(set);
+    mt_ipset_nl_ops_t ops = *set->nl->ops;
+    ops.add_permanent = slow_batch;
+    set->nl->ops = &ops;
+    enum { n = MT_IPSET_BATCH_SIZE };
+    mt_ipset_entry4_t a[n + 4];
+    mt_ipset_entry6_t b[n + 2];
+    for (size_t i = 0; i < n + 4; i++) { a[i] = entry4((uint8_t)(2 + i), 0); }
+    for (size_t i = 0; i < n + 2; i++) { b[i] = entry6((uint8_t)(2 + i), 0); }
+    a[n] = entry4(90, 1); /* expires while inserting the preceding full batch */
+    a[n + 3] = entry4(91, 25);
+    /* Fail on the last row in the second IPv6 batch, after both families
+     * have made progress. No partial content should become visible. */
+    mt_fake_ipset_nl_fail_after(f, FAKE_IPSET_CALL_ADD, (n + 3) + (n + 1), MT_ERR_IO);
+    ASSERT_EQ(MT_ERR_IO, mt_ipset_replace(set, a, n + 4, b, n + 2));
+    CHECK_CALL(expect_live(set, 1, 1));
+    ASSERT_EQ(2u, mt_fake_ipset_nl_set_count(f));
+    ASSERT_EQ(MT_OK, mt_ipset_replace(set, a, n + 4, b, n + 2));
+    ASSERT_EQ(2u, mt_fake_ipset_nl_set_count(f));
+    ASSERT_EQ(n + 2, mt_fake_ipset_nl_entry_count(f, "live_6"));
+    mt_ipset_entry4_t *out; size_t count;
+    ASSERT_EQ(MT_OK, mt_ipset_list4(set, &out, &count));
+    ASSERT_EQ(n + 3, count);
+    for (size_t i = 0; i < count; i++) { ASSERT(out[i].subnet.addr[3] != 90); }
+    ASSERT_EQ(91u, out[count - 1].subnet.addr[3]);
+    ASSERT_EQ(23u, out[count - 1].timeout);
+    free(out); mt_ipset_free(set); PASS();
+}
+
 /* CI explicitly runs this binary under sudo unshare --net. The environment
  * switch never converts an unavailable kernel into a successful test. */
 TEST real_kernel_referenced_sets_ttl_and_failed_fill(void) {
@@ -287,7 +329,7 @@ TEST real_kernel_referenced_sets_ttl_and_failed_fill(void) {
     ASSERT_EQ(0, system("iptables -t mangle -D OUTPUT -m set --match-set mt_swap_it_4 dst -j MARK --set-mark 7"));
     ASSERT_EQ(0, system("ip6tables -t mangle -D OUTPUT -m set --match-set mt_swap_it_6 dst -j MARK --set-mark 7"));
     ASSERT_EQ(MT_OK, mt_ipset_disable(set));
-    /* A real kernel maxelem rejection occurs after one staging ADD succeeds. */
+    /* A real kernel maxelem rejection occurs within a two-row ADD batch. */
     original.maxelem = 1;
     ASSERT_EQ(MT_OK, nl->ops->create_exclusive(nl, "mt_swap_it_4", &original));
     original.family = AF_INET6;
@@ -298,6 +340,10 @@ TEST real_kernel_referenced_sets_ttl_and_failed_fill(void) {
     ASSERT_EQ(MT_OK, mt_ipset_add6(set, b.subnet, NULL));
     mt_ipset_entry4_t too_many[] = {entry4(2, 0), entry4(3, 0)};
     ASSERT(mt_ipset_replace(set, too_many, 2, &b, 1) != MT_OK);
+    CHECK_CALL(expect_live(set, 1, 1));
+    ASSERT(!set->staging4[0] && !set->staging6[0]);
+    mt_ipset_entry6_t too_many6[] = {entry6(2, 0), entry6(3, 0)};
+    ASSERT(mt_ipset_replace(set, too_many, 1, too_many6, 2) != MT_OK);
     CHECK_CALL(expect_live(set, 1, 1));
     ASSERT(!set->staging4[0] && !set->staging6[0]);
     ASSERT_EQ(MT_OK, mt_ipset_disable(set)); mt_ipset_free(set);
@@ -318,6 +364,7 @@ int main(int argc, char **argv) {
     RUN_TEST(zero_monotonic_time_is_valid_and_names_respect_kernel_bound);
     RUN_TEST(empty_refresh_replaces_both_sets_without_destroying_live_names);
     RUN_TEST(large_refresh_counts_bound_live_changes_to_two_swaps);
+    RUN_TEST(batch_partial_failure_keeps_live_sets_and_retry_rechecks_expiry);
     RUN_TEST(real_kernel_referenced_sets_ttl_and_failed_fill);
     GREATEST_MAIN_END();
 }
