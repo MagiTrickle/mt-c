@@ -174,6 +174,26 @@ class MatrixTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(output.exists())
 
+    def test_release_signer_accepts_every_declared_package_identity(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.pop, 0)
+        from sign_release import package_identity, release_manifest
+
+        for row in MODULE.build_matrix(ROOT / "config"):
+            firmware = "entware" if row["platform"] == "entware" else f'openwrt-{row["openwrt_version"]}'
+            name = f'mt-c_1.2.3-1_{firmware}_{row["name"]}.{row["package_ext"]}'
+            with self.subTest(package=name):
+                identity = package_identity(name)
+                self.assertEqual(identity["firmware"], firmware)
+                self.assertEqual(identity["target"], row["name"])
+                self.assertEqual(identity["format"], row["package_ext"])
+                manifest = release_manifest(name, "stable", b"packaged bytes")
+                self.assertIn(f"firmware={firmware}\n".encode(), manifest)
+                self.assertIn(f"asset={name}\n".encode(), manifest)
+        for suffix in ("snapshot_target.ipk", "snapshot2_target.apk", "rolling_target.apk"):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                package_identity("mt-c_1.2.3-1_openwrt-" + suffix)
+
     def test_every_repository_config_is_present_and_renamed_archs_are_scoped(self):
         matrix = MODULE.build_matrix()
         expected = {(path.parent.name, path.stem) for path in (ROOT / "config").glob("*/*.config")}

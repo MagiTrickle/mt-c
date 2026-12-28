@@ -9,10 +9,12 @@ import json
 from pathlib import Path
 import socket
 import ssl
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -110,17 +112,33 @@ class BaselineTests(unittest.TestCase):
 
 
 class HTTPSFixtureTests(unittest.TestCase):
+    def test_relabelled_manifest_reaches_identity_check(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package = root / "candidate.ipk"
+            package.write_bytes(b"unchanged SDK payload")
+            fixture = updates.GitHubFixture(package, SUFFIX, root / "fixture")
+            scenario = "relabelled-package"
+            expected = updates.release_manifest(fixture.asset_name(scenario), "stable", package.read_bytes())
+            other = fixture.manifest(scenario)
+            self.assertNotEqual(other, expected)
+            self.assertEqual(len(other), len(expected))
+            self.assertNotIn(fixture.version(scenario).encode(), other)
+
     def test_production_hostnames_tls_digests_and_real_invalid_archive(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             package = root / "candidate.ipk"
             package.write_bytes(b"unchanged current SDK package bytes")
+            bootstrap = root / "bootstrap.ipk"
+            bootstrap.write_bytes(b"signature-aware legacy bootstrap package")
             hook_package = root / "hook-failure.ipk"
             hook_package.write_bytes(b"valid test package with deliberate failing lifecycle hooks")
             before_hook = Mock()
             checkpoint = Mock()
             fixture = updates.GitHubFixture(package, SUFFIX, root / "fixture", hook_package, before_hook,
-                                            before_scenario_change=checkpoint)
+                                            before_scenario_change=checkpoint,
+                                            bootstrap_package=bootstrap)
             with fixture.serve():
                 def get(path, host, context):
                     with socket.create_connection(("127.0.0.1", fixture.tls_port), timeout=5) as raw:
@@ -142,32 +160,103 @@ class HTTPSFixtureTests(unittest.TestCase):
                 old_path = "/repos/dan0102dan/mt-c/releases?per_page=100"
                 control = f"http://127.0.0.1:{fixture.control_port}"
                 with urllib.request.urlopen(control + current_path) as response:
-                    self.assertEqual(json.load(response), fixture.metadata("success"))
-                for scenario in ("success", "failure", "failure", "hook-failure"):
+                    self.assertEqual(json.load(response), fixture.release_listing(updates.REPOSITORY))
+                scenarios = fixture.scenarios()
+                for scenario in scenarios:
                     if scenario != "success":
                         request = urllib.request.Request(f"http://127.0.0.1:{fixture.control_port}/scenario/{scenario}", data=b"")
                         with urllib.request.urlopen(request) as response:
                             self.assertEqual(json.load(response), {"scenario": scenario})
-                    metadata_path = old_path if scenario == "success" else current_path
-                    data = json.loads(get(metadata_path, "api.github.com", trusted))
-                    with urllib.request.urlopen(control + metadata_path) as response:
-                        self.assertEqual(json.load(response), data)
-                    asset = data[0]["assets"][0]
+                    paths = ["/repos/MagiTrickle/mt-c/releases?per_page=2"]
+                    if scenario == "success":
+                        paths = [old_path]
+                    elif scenario == "signed-success":
+                        paths = list(updates.RELEASE_PAGES)
+                    data = []
+                    largest = 0
+                    for path in paths:
+                        raw = get(path, "api.github.com", trusted)
+                        largest = max(largest, len(raw))
+                        page = json.loads(raw)
+                        with urllib.request.urlopen(control + path) as response:
+                            self.assertEqual(json.load(response), page)
+                        if scenario == "signed-success":
+                            self.assertEqual(len(page), int(path.split("per_page=")[1].split("&")[0]))
+                        data.extend(page)
+                    if scenario in ("success", "signed-success"):
+                        self.assertEqual(len(data), 100)
+                        self.assertEqual(len({release["id"] for release in data}), 100)
+                        self.assertIs(max(data, key=lambda entry: entry["published_at"]), data[-1])
+                        self.assertEqual(largest > 4 * 1024 * 1024, scenario == "signed-success")
+                        self.assertTrue(all(entry["prerelease"] for entry in data[:-1]))
+                        self.assertFalse(data[-1]["prerelease"])
+                        count = len(data[-1]["assets"])
+                        self.assertGreater(count, 3)
+                        for entry in data[:-1]:
+                            self.assertEqual(len(entry["assets"]), count // 3 if scenario == "success" else count)
+                    asset = data[-1]["assets"][0]
                     repo = "dan0102dan/mt-c" if scenario == "success" else "MagiTrickle/mt-c"
                     self.assertTrue(asset["browser_download_url"].startswith(f"https://github.com/{repo}/releases/download/"))
-                    path = urllib.parse.urlsplit(asset["browser_download_url"]).path
-                    payload = get(path, "github.com", trusted)
-                    self.assertEqual(asset["digest"], "sha256:" + hashlib.sha256(payload).hexdigest())
-                    self.assertEqual(asset["size"], len(payload))
-                    self.assertEqual(payload, {"success": package.read_bytes(), "failure": updates.BROKEN_PACKAGE,
-                                               "hook-failure": hook_package.read_bytes()}[scenario])
+                    if scenario in ("success", "signed-success", "failure", "hook-failure"):
+                        path = urllib.parse.urlsplit(asset["browser_download_url"]).path
+                        payload = get(path, "github.com", trusted)
+                        self.assertEqual(asset["digest"], "sha256:" + hashlib.sha256(payload).hexdigest())
+                        self.assertEqual(asset["size"], len(payload))
+                        expected = (bootstrap.read_bytes() if scenario == "success" else
+                                    updates.BROKEN_PACKAGE if scenario == "failure" else
+                                    hook_package.read_bytes() if scenario == "hook-failure" else
+                                    package.read_bytes())
+                        self.assertEqual(payload, expected)
+                    if scenario == "success":
+                        # Older daemons select only the package from a signed release.
+                        self.assertEqual(data[-1]["assets"][:3], fixture.metadata("success", repo)[0]["assets"])
+                    elif scenario == "missing-signature":
+                        self.assertEqual([item["name"] for item in data[0]["assets"]],
+                                         [asset["name"], asset["name"] + ".manifest"])
+                    elif scenario == "duplicate-signature":
+                        names = [item["name"] for item in data[0]["assets"]]
+                        self.assertEqual(names.count(asset["name"] + ".manifest.sig"), 2)
+                    elif scenario == "missing-manifest-metadata":
+                        self.assertNotIn("digest", data[0]["assets"][1])
+                    elif scenario not in ("missing-signature", "duplicate-signature",
+                                           "missing-manifest-metadata"):
+                        manifest, signature = data[-1]["assets"][1:3]
+                        self.assertEqual(manifest["name"], asset["name"] + ".manifest")
+                        self.assertEqual(signature["name"], manifest["name"] + ".sig")
+                        manifest_payload = get(urllib.parse.urlsplit(manifest["browser_download_url"]).path,
+                                               "github.com", trusted)
+                        signature_payload = get(urllib.parse.urlsplit(signature["browser_download_url"]).path,
+                                                "github.com", trusted)
+                        self.assertEqual(manifest["digest"], "sha256:" + hashlib.sha256(manifest_payload).hexdigest())
+                        self.assertEqual(signature["digest"], "sha256:" + hashlib.sha256(signature_payload).hexdigest())
+                        manifest_file, signature_file = root / "manifest", root / "manifest.sig"
+                        manifest_file.write_bytes(manifest_payload)
+                        signature_file.write_bytes(signature_payload)
+                        verified = subprocess.run(
+                            ["openssl", "dgst", "-sha256", "-verify", fixture.public_key,
+                             "-signature", signature_file, manifest_file], capture_output=True).returncode == 0
+                        self.assertEqual(verified, scenario not in ("tampered-signature", "wrong-key-signature"))
                 with self.assertRaises(urllib.error.HTTPError) as old_endpoint:
                     urllib.request.urlopen(control + old_path)
                 self.assertEqual(old_endpoint.exception.code, 404)
                 before_hook.assert_called_once_with()
-                self.assertEqual(checkpoint.call_args_list, [call("success", "failure"),
-                                 call("failure", "failure"), call("failure", "hook-failure")])
+                self.assertEqual(checkpoint.call_args_list,
+                                 [call(scenarios[i - 1], scenarios[i]) for i in range(1, len(scenarios))])
                 fixture.require_backend_downloads()
+                for scenario in ("missing-signature", "duplicate-signature", "missing-manifest-metadata",
+                                 "tampered-signature", "wrong-key-signature", "relabelled-package", "wrong-target"):
+                    path = urllib.parse.urlsplit(fixture.metadata(scenario)[0]["assets"][0]["browser_download_url"]).path
+                    fixture.record("https", "GET", path, 404)
+                    with self.subTest(scenario=scenario), self.assertRaisesRegex(updates.UpdateTestError, "requested the package"):
+                        fixture.require_backend_downloads()
+                    fixture.events.pop()
+                with self.assertRaisesRegex(updates.UpdateTestError, "did not download success"):
+                    fixture.require_backend_downloads(signed_baseline=True)
+                for item in fixture.metadata("success")[0]["assets"][1:]:
+                    get(urllib.parse.urlsplit(item["browser_download_url"]).path, "github.com", trusted)
+                fixture.require_backend_downloads(signed_baseline=True)
+                with self.assertRaisesRegex(updates.UpdateTestError, "legacy bootstrap"):
+                    fixture.require_backend_downloads()
                 checkpoint.side_effect = RuntimeError("guest download remains")
                 request = urllib.request.Request(f"http://127.0.0.1:{fixture.control_port}/scenario/failure", data=b"")
                 with self.assertRaises(urllib.error.HTTPError) as failed:

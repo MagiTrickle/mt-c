@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Guard parallel builds, complete test coverage and per-package publication."""
+import hashlib
 import importlib.util
 import json
 import os
@@ -95,6 +96,7 @@ class TestCIOrchestration(unittest.TestCase):
         self.assertEqual(build.count("if: " + both), 2)
         self.assertEqual(build.count("if: env.RUN_OPENWRT == 'true'"), 5)
         self.assertIn("--baseline-package", build)
+        self.assertIn("--bootstrap-package", build)
         self.assertIn("tools/ci/router-emulator-smoke.py", build)
         self.assertIn("Prepare published baseline and current WebUI update candidate", build)
         self.assertIn("--baseline-release", build)
@@ -108,7 +110,9 @@ class TestCIOrchestration(unittest.TestCase):
         self.assertIn('"$test_root/hook-failure-package.json" --hook-failure', build)
         self.assertIn('"$SDK_DIR/staging_dir/host/bin/fakeroot" python3 tools/ci/build-upgrade-fixture.py', build)
         self.assertNotIn('            fakeroot python3 tools/ci/build-upgrade-fixture.py', build)
-        self.assertIn("--version 999.999.999 --revision 1", build)
+        for kind, version in (("bootstrap", "999.999.998"), ("signed", "999.999.999")):
+            self.assertIn(f'--output "$test_root/candidate-{kind}" --version {version} --revision 1', prepare)
+            self.assertIn(f'"$test_root/candidate-{kind}"/mt-c_{version}-*."$PACKAGE_EXT"', prepare)
         self.assertIn("PRESET: cudy-${{ matrix.cudy_model }}", build)
         self.assertIn("PROFILE: cudy_${{ matrix.cudy_model }}", build)
         self.assertNotIn("matrix.openwrt_version ==", build)
@@ -145,7 +149,9 @@ class TestCIOrchestration(unittest.TestCase):
             self.assertIn(ref, tests)
         self.assertEqual(tests.count("if: env.RUN_KEENETIC == 'true'"), 2)
         self.assertIn("PACKAGE: ${{ steps.package_outputs.outputs.package_1_path }}", tests)
-        self.assertIn('keenetic-smoke.mjs .build/keenetic/baseline.ipk "$PACKAGE"', tests)
+        self.assertIn('python3 tools/ci/keenetic_feed.py node tools/ci/keenetic-smoke.mjs '
+                      '.build/keenetic/baseline.ipk "$PACKAGE"', tests)
+        self.assertIn("test_keenetic_feed.py", workflow("check-packaging.yml"))
         self.assertIn("tools/ci/router-emulator-smoke.py", tests)
 
     def test_declared_matrix_cannot_succeed_without_a_package(self):
@@ -229,6 +235,7 @@ class TestCIOrchestration(unittest.TestCase):
         self.assertIn("hook-failure-package.json", em_upload)
         self.assertIn("/work/logs/", em_upload)
         self.assertNotIn("/update-fixture/", em_upload)
+        self.assertNotIn("update-signing.key", em_upload)
 
         package_upload = build.split(
             "      - name: Upload package artifact 1\n", 1
@@ -241,19 +248,40 @@ class TestCIOrchestration(unittest.TestCase):
         self.assertIn("test_ghcr_login.py", workflow("check-packaging.yml"))
         self.assertIn("Authenticate Entware builder registry", workflow("build.yml"))
 
-    def test_only_release_apks_receive_the_signing_key_before_upload(self):
+    def test_all_release_packages_are_signed_before_upload(self):
         ci, build = workflow("ci.yml"), workflow("build.yml")
         release = "(github.event_name == 'release' || github.event_name == 'workflow_dispatch')"
         self.assertIn(f"{release} && secrets.BUILD_KEY_APK_SEC || ''", ci)
         self.assertEqual(build.count("secrets.BUILD_KEY_APK_SEC"), 1)
-        signing = build.split("      - name: Sign and verify release APK\n")[1].split("\n      - name:", 1)[0]
-        self.assertIn(f"if: matrix.package_ext == 'apk' && {release}", signing)
+        signing = build.split("      - name: Sign and verify release package\n")[1].split("\n      - name:", 1)[0]
+        self.assertIn(f"if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'", signing)
         self.assertIn("BUILD_KEY_APK_SEC: ${{ secrets.BUILD_KEY_APK_SEC }}", signing)
         self.assertIn("PACKAGE: ${{ steps.package_outputs.outputs.package_1_path }}", signing)
+        self.assertIn('python3 tools/ci/sign_release.py "$PACKAGE" --channel "$channel"', signing)
+        self.assertIn('--release-tag "$RELEASE_TAG"', signing)
+        self.assertIn("gh api --header 'Accept: application/vnd.github+json'", signing)
+        self.assertIn("if [ '${{ matrix.package_ext }}' = apk ]", signing)
         self.assertNotIn("continue-on-error", signing)
         self.assertLess(build.index("tools/ci/check-openwrt-apk.py"), build.index(signing))
         for upload in ("Upload package artifact 1", "Upload package to release"):
             self.assertLess(build.index(signing), build.index(upload))
+        release_upload = build.split("      - name: Upload package to release\n")[1]
+        self.assertIn('gh release upload "$RELEASE_TAG" "$PACKAGE" "$MANIFEST" "$SIGNATURE"', release_upload)
+
+    def test_update_verification_key_and_tool_are_packaged(self):
+        public_key = ROOT / "files/common/usr/share/magitrickle/keys/magitrickle.pem"
+        self.assertIn("BEGIN PUBLIC KEY", public_key.read_text())
+        root_make = (ROOT / "Makefile").read_text()
+        self.assertIn("openssl-util", root_make)
+        for relative, destination in (
+            ("tools/ci/openwrt-package/Makefile", "/usr/share/magitrickle/keys/magitrickle.pem"),
+            ("tools/ci/entware-package/Makefile", "/opt/usr/share/magitrickle/keys/magitrickle.pem"),
+        ):
+            recipe = (ROOT / relative).read_text()
+            self.assertIn("+openssl-util", recipe)
+            self.assertIn(destination, recipe)
+        self.assertNotIn("/etc/apk/keys/magitrickle.pem",
+                         (ROOT / "tools/ci/openwrt-package/Makefile").read_text())
 
     def test_release_apk_signing_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -284,6 +312,67 @@ esac
                         self.assertIn("BUILD_KEY_APK_SEC is required", result.stderr)
                     self.assertEqual(package.read_bytes(), b"original SDK package")
                     self.assertEqual(set(Path(directory).iterdir()), {tool, package})
+
+    def test_manifest_signing_is_atomic_on_verification_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "mt-c_1.2.3-1_entware_aarch64-3.10.ipk"
+            package.write_bytes(b"original package")
+            tool = root / "openssl"
+            tool.write_text("""#!/bin/sh
+set -eu
+case " $* " in
+  *" -sign "*)
+    while [ "$1" != -out ]; do shift; done
+    printf signature > "$2"
+    ;;
+  *" -verify "*) exit 1 ;;
+  *) exit 2 ;;
+esac
+""")
+            tool.chmod(0o700)
+            result = subprocess.run(
+                [sys.executable, ROOT / "tools/ci/sign_release.py", package,
+                 "--channel", "stable", "--release-tag", "1.2.3"],
+                env={**os.environ, "PATH": str(root), "BUILD_KEY_APK_SEC": "test-only-private-key"},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(package.read_bytes(), b"original package")
+            self.assertFalse((root / (package.name + ".manifest")).exists())
+            self.assertFalse((root / (package.name + ".manifest.sig")).exists())
+
+    def test_release_manifest_binds_final_asset_identity_and_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "mt-c_1.2.3-r2_openwrt-25.12.6_aarch64_cortex-a53.apk"
+            package.write_bytes(b"final signed APK bytes")
+            tool = root / "openssl"
+            tool.write_text("""#!/bin/sh
+set -eu
+case " $* " in
+  *" -sign "*) while [ "$1" != -out ]; do shift; done; printf signature > "$2" ;;
+  *" -verify "*) exit 0 ;;
+  *) exit 2 ;;
+esac
+""")
+            tool.chmod(0o700)
+            result = subprocess.run(
+                [sys.executable, ROOT / "tools/ci/sign_release.py", package,
+                 "--channel", "preview", "--release-tag", "1.2.3-rev2",
+                 "--apk-tool", "/bin/true"],
+                env={**os.environ, "PATH": str(root), "BUILD_KEY_APK_SEC": "test-only-private-key"},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            manifest = (root / (package.name + ".manifest")).read_text()
+            for line in ("project=MagiTrickle/mt-c", "channel=preview", "version=1.2.3",
+                         "revision=2", "platform=openwrt", "firmware=openwrt-25.12.6",
+                         "target=aarch64_cortex-a53", "architecture=aarch64_cortex-a53",
+                         "format=apk", f"asset={package.name}"):
+                self.assertIn(line + "\n", manifest)
+            self.assertIn(f"size={package.stat().st_size}\n", manifest)
+            self.assertIn(f"sha256={hashlib.sha256(package.read_bytes()).hexdigest()}\n", manifest)
 
     def test_release_upload_follows_each_packages_own_checks(self):
         ci = workflow("ci.yml")
@@ -414,38 +503,46 @@ class TestReleaseUploadCommand(unittest.TestCase):
     def run_upload(self, package, **env):
         return subprocess.run(
             ["bash", "-e", "-c", self.script], cwd=self.directory,
-            env={**self.env, "PACKAGE": str(package), **env},
+            env={**self.env, "PACKAGE": str(package), "MANIFEST": f"{package}.manifest",
+                 "SIGNATURE": f"{package}.manifest.sig", **env},
             capture_output=True, text=True, timeout=10,
         )
+
+    def make_signed_fixture(self, package):
+        package.write_bytes(b"checked package")
+        Path(f"{package}.manifest").write_bytes(b"manifest")
+        Path(f"{package}.manifest.sig").write_bytes(b"signature")
 
     def upload_calls(self):
         if not self.calls.exists():
             return []
         return [json.loads(line) for line in self.calls.read_text().splitlines()]
 
-    def test_uploads_only_its_own_ipk_or_apk_and_allows_replacement(self):
+    def test_uploads_only_its_own_package_and_companions_and_allows_replacement(self):
         # A second package in the same directory must never be uploaded by
         # this matrix job. Spaces remain within their original arguments.
         (self.directory / "unrelated.ipk").write_bytes(b"another architecture")
         for extension in ("ipk", "apk"):
             with self.subTest(extension=extension):
                 package = self.directory / f"mt-c package.{extension}"
-                package.write_bytes(b"checked package")
+                self.make_signed_fixture(package)
                 tag = f"release tag {extension}"
                 for _ in range(2):
                     result = self.run_upload(package, RELEASE_TAG=tag)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 expected = [
                     "release", "upload", tag, str(package),
+                    f"{package}.manifest", f"{package}.manifest.sig",
                     "--repo", "owner/repository", "--clobber",
                 ]
                 self.assertEqual(self.upload_calls()[-2:], [expected, expected])
 
     def test_missing_tag_or_missing_or_empty_package_never_calls_github(self):
         package = self.directory / "valid.ipk"
-        package.write_bytes(b"checked package")
+        self.make_signed_fixture(package)
         empty = self.directory / "empty.apk"
-        empty.touch()
+        self.make_signed_fixture(empty)
+        empty.write_bytes(b"")
         for filename, tag in (
             (package, ""),
             (self.directory / "missing.ipk", "0.8.7.6"),
@@ -457,9 +554,20 @@ class TestReleaseUploadCommand(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(self.upload_calls(), [])
 
+    def test_missing_or_empty_companion_prevents_upload(self):
+        package = self.directory / "checked.ipk"
+        for suffix in (".manifest", ".manifest.sig"):
+            self.make_signed_fixture(package)
+            companion = Path(f"{package}{suffix}")
+            companion.write_bytes(b"")
+            self.assertNotEqual(self.run_upload(package).returncode, 0)
+            companion.unlink()
+            self.assertNotEqual(self.run_upload(package).returncode, 0)
+        self.assertEqual(self.upload_calls(), [])
+
     def test_upload_failure_fails_the_package_job(self):
         package = self.directory / "checked.apk"
-        package.write_bytes(b"checked package")
+        self.make_signed_fixture(package)
         result = self.run_upload(package, UPLOAD_EXIT_CODE="27")
         self.assertEqual(result.returncode, 27, result.stdout + result.stderr)
         self.assertEqual(len(self.upload_calls()), 1)

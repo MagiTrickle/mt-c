@@ -57,7 +57,7 @@ class RouterEmulatorTest(unittest.TestCase):
             if fail_install and command.startswith("opkg install /tmp/"):
                 return 1
             if fail_upgrade and command in ("opkg install /tmp/mt-c-ci.ipk",
-                                             "apk add /tmp/mt-c-ci.apk"):
+                                             "apk --keys-dir /tmp/mtci-apk-keys add /tmp/mt-c-ci.apk"):
                 return 1
             if fail_replacement and command.startswith("old_pid="):
                 raise smoke.SmokeFailure("running executable was not replaced")
@@ -91,7 +91,7 @@ class RouterEmulatorTest(unittest.TestCase):
 
     def test_webui_upgrade_installs_only_real_baseline_from_harness(self):
         for version, suffix, install in (("24.10.8", ".ipk", "opkg install"),
-                                         ("25.12.6", ".apk", "apk add")):
+                                         ("25.12.6", ".apk", "apk --keys-dir /tmp/mtci-apk-keys add")):
             with self.subTest(version=version):
                 self.package = self.package.rename(self.package.with_suffix(suffix))
                 self.run_guest(version, baseline=True, webui=True)
@@ -106,11 +106,13 @@ class RouterEmulatorTest(unittest.TestCase):
                 present = next(i for i, command in enumerate(self.commands) if "command -v \"$tool\"" in command)
                 tools = next(i for i, command in enumerate(self.commands) if "ip-full kmod-veth" in command)
                 if suffix == ".apk":
-                    key = next(i for i, cmd in enumerate(self.commands) if "/etc/apk/keys/mt-c-ci.pem" in cmd)
-                    verify = self.commands.index("apk verify /tmp/mt-c-baseline.apk")
+                    key = next(i for i, cmd in enumerate(self.commands) if "/tmp/mtci-apk-keys/magitrickle.pem" in cmd)
+                    verify = self.commands.index("apk --keys-dir /tmp/mtci-apk-keys verify /tmp/mt-c-baseline.apk")
                     self.assertLess(key, verify)
                     self.assertLess(verify, installed)
                     self.assertFalse(any("--allow-untrusted" in cmd for cmd in self.commands))
+                    self.assertTrue(any("test ! -e /etc/apk/keys/magitrickle.pem" in cmd
+                                        for cmd in self.commands))
                 self.assertLess(missing, installed)
                 self.assertLess(installed, present)
                 self.assertLess(present, tools)
@@ -172,6 +174,12 @@ class RouterEmulatorTest(unittest.TestCase):
         self.assertNotIn("opkg install /tmp/mt-c-ci.ipk", self.commands)
         self.assertFalse(any("wget -T 30 -O /tmp/mtci-dhcp.sh" in command for command in self.commands))
 
+    def test_update_wait_ignores_a_previous_jobs_failure(self):
+        previous = {"job_id": "a" * 32, "stage": "failed", "error": "earlier failure"}
+        current = {"job_id": "b" * 32, "stage": "failed", "error": "signature rejected"}
+        with patch.object(smoke, "router_api", side_effect=[previous, current]), patch.object(smoke.time, "sleep"):
+            self.assertEqual(smoke.wait_for_update("failed", current["job_id"]), current)
+
     def test_upgrade_syncs_clock_after_certificates_before_tls_preflight(self):
         release = {"version": "0.8.7.6", "revision": 1, "suffix": "aarch64_cortex-a53.ipk"}
         baseline = self.directory / "baseline-release.json"
@@ -181,11 +189,13 @@ class RouterEmulatorTest(unittest.TestCase):
         browser_script = self.directory / "webui" / "tests" / "router-update.ts"
         info = {"installed_version": release["version"], "installed_revision": 1,
                 "asset_suffix": release["suffix"], "can_install": True}
-        for fail_clock, chrome in ((True, ""), (False, ""), (False, "/opt/test browser/chrome")):
-            with self.subTest(fail_clock=fail_clock, chrome=chrome), ExitStack() as stack:
+        for fail_clock, chrome, signed in ((True, "", False), (False, "", False),
+                                           (False, "/opt/test browser/chrome", True)):
+            with self.subTest(fail_clock=fail_clock, chrome=chrome, signed=signed), ExitStack() as stack:
                 stack.enter_context(patch.dict(os.environ, CHROME_PATH=chrome))
                 order = []
                 serial = MagicMock()
+                serial.run.return_value = 0 if signed else 1
                 fixture = MagicMock(events=[], control_port=12345)
 
                 @contextmanager
@@ -199,18 +209,29 @@ class RouterEmulatorTest(unittest.TestCase):
                     if fail_clock:
                         raise smoke.SmokeFailure("guest UTC clock failed verification")
 
-                def launch_browser(*_args, **_kwargs):
+                def launch_browser(command, **_kwargs):
+                    if chrome:
+                        self.assertEqual(command[-2:], ["--browser-path", chrome])
+                    else:
+                        self.assertNotIn("--browser-path", command)
+                    if "--bootstrap" in command:
+                        order.append("browser bootstrap")
+                        return
                     order.append("browser upgrade")
                     raise RuntimeError("browser boundary reached")
 
+                fixture.version.return_value = "999.999.998"
                 fixture.serve.side_effect = serve
                 fixture.configure_guest.side_effect = lambda _serial: order.append("TLS preflight")
                 stack.enter_context(patch.object(smoke, "GitHubFixture", return_value=fixture))
-                stack.enter_context(patch.object(smoke, "router_api", return_value=info))
+                stack.enter_context(patch.object(smoke, "router_api", side_effect=[
+                    info, {"stage": "succeeded", "target_version": "999.999.998"}]))
                 stack.enter_context(patch.object(smoke, "set_guest_clock", side_effect=synchronize))
                 for name in ("preserve_upgrade_config", "record_upgrade_baseline", "record_daemon_evidence",
                              "check_upgraded_service", "check_update_package_cleanup"):
                     stack.enter_context(patch.object(smoke, name))
+                direct = stack.enter_context(patch.object(smoke, "request_fixture_update"))
+                fixture.provision_release_key.side_effect = lambda _: order.append("test trust root")
                 browser = stack.enter_context(patch.object(smoke.subprocess, "run",
                     side_effect=launch_browser))
                 invoke = lambda: smoke.run_webui_upgrade(serial, self.package, baseline, log_dir,
@@ -224,13 +245,13 @@ class RouterEmulatorTest(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(RuntimeError, "browser boundary reached"):
                         invoke()
-                    self.assertEqual(order, ["new certificates", "verified guest clock",
-                                             "TLS preflight", "browser upgrade"])
-                    command = browser.call_args.args[0]
-                    if chrome:
-                        self.assertEqual(command[-2:], ["--browser-path", chrome])
-                    else:
-                        self.assertNotIn("--browser-path", command)
+                    expected = ["new certificates", "verified guest clock", "TLS preflight"]
+                    if signed:
+                        expected.append("test trust root")
+                    self.assertEqual(order, expected + ["browser bootstrap", "test trust root", "browser upgrade"])
+                    self.assertEqual(fixture.scenario, "signed-success")
+                    self.assertEqual(browser.call_count, 2)
+                    direct.assert_not_called()
                     fixture.restore_guest.assert_called_once_with(serial)
 
     def test_ipk_installs_with_opkg_before_testing_backend(self):
@@ -248,8 +269,8 @@ class RouterEmulatorTest(unittest.TestCase):
     def test_apk_still_installs_with_apk(self):
         self.package = self.package.rename(self.package.with_suffix(".apk"))
         self.run_guest("25.12.5")
-        self.assertLess(self.commands.index("apk verify /tmp/mt-c-ci.apk"),
-                        self.commands.index("apk add /tmp/mt-c-ci.apk"))
+        self.assertLess(self.commands.index("apk --keys-dir /tmp/mtci-apk-keys verify /tmp/mt-c-ci.apk"),
+                        self.commands.index("apk --keys-dir /tmp/mtci-apk-keys add /tmp/mt-c-ci.apk"))
         self.assertIn("apk info -e mt-c", self.commands)
         self.assertFalse(any(command.startswith("opkg ") for command in self.commands))
         self.assertTrue(self.api_called)
@@ -258,7 +279,7 @@ class RouterEmulatorTest(unittest.TestCase):
     def test_both_managers_upgrade_without_removing_or_restarting_service(self):
         for version, suffix, install in (
             ("24.10.4", ".ipk", "opkg install"),
-            ("25.12.5", ".apk", "apk add"),
+            ("25.12.5", ".apk", "apk --keys-dir /tmp/mtci-apk-keys add"),
         ):
             with self.subTest(version=version):
                 self.package = self.package.rename(self.package.with_suffix(suffix))
@@ -285,7 +306,7 @@ class RouterEmulatorTest(unittest.TestCase):
 
     def test_failed_upgrade_does_not_proceed_to_routing_checks(self):
         self.package = self.package.rename(self.package.with_suffix(".apk"))
-        with self.assertRaisesRegex(smoke.SmokeFailure, "apk add .* failed after 4 attempts"):
+        with self.assertRaisesRegex(smoke.SmokeFailure, "apk --keys-dir .* add .* failed after 4 attempts"):
             self.run_guest("25.12.5", baseline=True, fail_upgrade=True)
         self.assertEqual(1, self.api_calls)
         self.assertFalse(any(command.startswith("old_pid=") for command in self.commands))

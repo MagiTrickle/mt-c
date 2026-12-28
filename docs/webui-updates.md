@@ -2,22 +2,46 @@
 
 ## Flow
 
-WebUI fetches `MagiTrickle/mt-c/releases?per_page=100` once on each page load.
-One GitHub response contains both stable and prerelease entries: stable selects
-the most recently published non-draft stable release, and dev selects the latest
-non-draft release including prereleases. These choices are retained **only in
-memory for the current page**. Opening the version popup and switching stable/dev
-do not issue another GitHub request. Reloading the page fetches the list again;
-an explicit Retry after an error can also fetch again. No release list is stored
-in localStorage, and no TTL or ETag is used. Simultaneous checks share an in-flight
-request, with GitHub rate-limit backoff; empty/error responses never display
-"Up to date". Router tokens are never sent to GitHub. Actions-only artifacts
-are not updates.
+WebUI starts each page load with `MagiTrickle/mt-c/releases?per_page=2`.
+Stable stops at the first page containing a published stable release. Dev
+looks for a published prerelease. Only a missing channel triggers another
+request, ending at a short or empty page or 100 records. Both clients ask
+for 2, 2, 4, 8, 16, 32, 32 and 4 records at most, using the corresponding
+GitHub page numbers to avoid rereading the start of a fixed list. These
+requests transfer metadata. Only an installation downloads package files.
+
+Within the pages needed for each channel, publication time decides. Stable
+excludes prereleases. Dev includes both, so a newer stable release still
+wins over an older beta. A tie keeps the first entry. Asset timestamps are
+ignored. This relies on the order GitHub returns for discovery. A publication
+farther down the list cannot displace a candidate after the search stops.
+
+The tab retains channel choices and the next offset in memory. Opening the
+popup or switching to an already resolved channel reuses the result. Switching
+to an unresolved channel continues from the next page. Reloading or explicitly
+retrying starts fresh. Concurrent checks share a request. GitHub rate limits
+trigger backoff and failed checks never report "Up to date". The browser
+allows 60 seconds for a search and sends no router tokens to GitHub.
+Actions-only artifacts are not updates.
+
+Each client reads each array incrementally. The 4 MiB limit applies to
+**one release object**, including its assets. A page can be larger. A
+truncated or malformed page, excess entry or oversized object invalidates
+that search even if an earlier record matched. The daemon requests compression
+when supported and checks decompressed data within one 180-second deadline.
 
 On Update, **the existing daemon** prepares the package on a background thread.
-It independently re-fetches that same release list and verifies release ID/tag,
+It independently searches from the first two entries and verifies release ID/tag,
 newer version/revision, exact build/firmware target, official download URL, size
-and SHA-256 over HTTPS. A failed installation can explicitly retry the same
+and SHA-256 over HTTPS. It also requires exactly one `<package>.manifest` and
+one `<package>.manifest.sig`. The deterministic manifest binds the project,
+stable/preview channel, canonical version and revision, platform, firmware,
+compiled target, package architecture and format, exact asset name, complete
+size and SHA-256. The daemon checks both companions' GitHub metadata, verifies
+the manifest signature with `openssl dgst -sha256 -verify` and its pinned
+MagiTrickle release key, then requires a byte-for-byte match with locally
+reconstructed device/release expectations before downloading the package.
+There is no unsigned fallback. A failed installation can explicitly retry the same
 version only when its tag and release ID match the saved failed attempt;
 downgrades remain forbidden. It saves the current configuration before preparation.
 In startup recovery there is no running application graph to save, so the
@@ -26,7 +50,14 @@ No download or package-manager wait runs in the DNS/HTTP event loop.
 
 Once verified, a detached **shell command** uses **`/opt/bin/sh` on Entware**
 and **`/bin/sh` on OpenWrt** to invoke the configured `opkg install` or
-`apk add --allow-untrusted`, restarts the existing init service
+`apk --keys-dir <MagiTrickle release keys> add`. The APK manager therefore
+checks its embedded signature against the same pinned release key. This key
+directory is private to MagiTrickle's update command; the project key is not
+installed into apk's system-wide `/etc/apk/keys` trust store. `--keys-dir`
+replaces apk's normal key set for this transaction, so the updater trusts only
+the local MagiTrickle package; its declared dependencies must already be
+installed by the package/feed installation path. Signed manifests authenticate
+both package formats before handoff. The shell restarts the existing init service
 on success, and removes its private temporary package. On failure, if the
 `magitrickled` process has disappeared, it makes one best-effort `start` through
 the same init script while preserving the original installation failure. It
@@ -42,6 +73,9 @@ the paths needed for installation and cleanup. A missing/non-executable
 `/opt/bin/sh` makes installation unavailable; failure to exec it aborts the
 handoff rather than trying the firmware shell. This is the 2026-10-20 amendment
 to D-75, not a change to OpenWrt's shell or the installation/status protocol.
+The fixed platform `openssl` utility and root-owned packaged release key are
+also capability requirements; their absence fails closed before an update is
+accepted. `openssl-util` is a declared package dependency on every target.
 
 The shell starts a package manager only after a startup handshake completes.
 Its stdin/stdout/stderr and inherited descriptors do not depend on the daemon.
@@ -83,6 +117,39 @@ For affected older Entware builds, see [Entware update recovery](entware-update-
 They need a one-time installation of a **fixed build** through the package
 manager; reinstalling the unpatched 0.8.5 release does not repair its updater.
 Do not replace the firmware's `/bin/sh` as a workaround.
+
+### Legacy bootstrap and key rotation
+
+Version 0.9.3 still requests up to 100 entries at once and limits the **entire**
+response. Its browser counts JavaScript string units and its daemon checks
+4 MiB of bytes independently. Before the first rollout, check the size of the
+public response with the full set of packages, manifests and signatures.
+While it fits, the installed WebUI can initiate the transition. Reload the
+page after upgrading to load the new client. A 0.9.3 router that already sees
+an oversized list needs a one-time installation through a trusted package
+channel. Updating the browser alone or compressing the response cannot change
+the old daemon's limit. Do not remove signatures to make the list fit.
+
+An already deployed daemon which predates manifest verification cannot safely
+bootstrap this boundary through mutable GitHub release metadata: it cannot
+authenticate the new manifest or trust root. Administrators must install the
+first signature-aware package through a trusted out-of-band path, such as a
+vendor-signed package feed or a package copied over an authenticated management
+channel after its digest and signer are checked against independently obtained
+release information. Merely clicking Update in the legacy WebUI is not that
+bootstrap. The emulator retains a clearly labelled compatibility transition to
+prove old-package migration mechanics, then provisions only its disposable test
+guest's ephemeral key out of band before requiring a real signed-to-signed update.
+
+Protect `magitrickle.pem` as root-owned package content and restrict its
+replacement to the release-signing administration boundary, kept separate from
+release publication access.
+Rotate it in two releases: publish a transition package whose manifest and APK
+are signed by the old key and whose payload installs the new public key, require
+devices to reach that version, then sign subsequent manifests/APKs only with the
+new key. Keep the old private key available only for a bounded rollback window;
+never publish an unsigned key replacement or add the project key to global APK
+trust. Devices which miss the transition need the trusted out-of-band bootstrap.
 
 `<state-dir>/update/lock` keeps its existing `flock` serialization path, including
 an upgrade launched by an older updater. Obsolete `request.json`, `status.json`,
@@ -140,6 +207,8 @@ HTTP auth middleware may return 401. Errors retain `{"error":"..."}`.
 Numeric two-to-four-component tags and package revisions are compared numerically;
 installed `~git...` and APK `_pre...` versions sort before their matching release.
 Unknown formats, unavailable exact targets, missing digests and downgrades fail closed.
+Missing, ambiguous, malformed, relabelled, wrong-target or invalid signed manifests
+and manifest signatures fail closed too.
 
 ## Tests and device checks
 
@@ -155,7 +224,10 @@ Entware/OpenWrt variants verify platform-specific shell
 selection. The Entware variant rejects the firmware `/bin/sh` path and tests
 both an unavailable shell during capability checks and its disappearance before
 exec, without falling back. The synthetic handoff suite still checks argument
-passing, locking, daemon death, restart and cleanup for both platforms.
+passing, locking, daemon death, restart and cleanup for both platforms. It also
+requires APK handoff to use the pinned keys directory and contains no
+`--allow-untrusted` path. Release metadata tests require one exact manifest and
+signature asset and reject missing, duplicated or foreign-URL companions.
 Packaging tests assert absence of the old updater from IPK/APK payloads.
 Bun mock routes cover both older volatile status and saved terminal results.
 Frontend unit/Playwright tests cover failed opkg/apk installs, replaced binaries
@@ -165,13 +237,29 @@ use real HTTP/DNS sockets with narrow privileged-operation fakes to verify
 startup recovery, authentication, unchanged configuration and restoration.
 
 The two OpenWrt router-emulator CI targets use a real previous GitHub release
-with an exact firmware/architecture/format match. They install it with the guest
-package manager, then use its actual WebUI to update to current source built by
-the same SDK with a test-only numeric version `999.999.999`. All builds use the
+with an exact firmware/architecture/format match. After verifying the published
+package digest, the harness installs it with the guest package manager.
+Playwright clicks Update in the installed WebUI. The SDK-built bootstrap
+`999.999.998` is the last of 100 release entries. This first list uses compact
+unsigned historical descriptors so that 0.9.3 can process it. The selected
+release has packages, manifests and signatures. Legacy daemons only fetch the
+package. This compatibility check cannot establish trust in the first
+upgrade. A signature-aware baseline must also fetch both companions.
+The harness provisions the disposable guest with a test public key and drives
+the installed WebUI in Chromium to update to a second SDK build, `999.999.999`,
+signed with the matching ephemeral key. This time every one of the 100 releases
+has the complete package matrix and both companions per package. Browser and
+daemon must each follow the same eight pages to the only stable entry at
+position 100. At least one page must exceed 4 MiB. The next scenario has
+an immediate stable match and must use only the two-entry endpoint.
+Only the selected target's files are real downloads. Tampered, missing,
+duplicate and wrong-key signatures, relabelled identities, wrong targets and
+missing manifest metadata must fail before package download, attempt
+persistence or manager launch. All builds use the
 fixed YAML format version `MT_CONFIG_VERSION` (`0.8.8`), independent of release
 identity; the YAML loader is unchanged (D-99). Normal CI artifacts keep their
 original application version. A disposable HTTPS fixture advertises this candidate;
-production HTTPS, target, size and digest checks remain active. The next fixture
+production HTTPS, target, size and digest checks remain active. A later fixture
 release has a deliberately invalid archive with a valid digest to exercise the
 real opkg/apk error path, then repeats the failed update with a new job ID. After
 each completed attempt, a guest filesystem check requires the downloaded package

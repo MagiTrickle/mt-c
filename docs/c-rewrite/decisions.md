@@ -5715,3 +5715,73 @@ also rejects carriage returns and newlines in every newly staged rule fragment,
 so a missed model check cannot add a second privileged directive. Regression
 coverage includes direct and YAML model inputs, group/subscription HTTP paths,
 and the restore line boundary.
+
+## Authenticated release packages (2026-12-27)
+
+GitHub's release asset digest remains a transport-integrity check, not a trust
+root: the release publisher controls both values. Every published IPK and APK
+therefore gains exact `<package>.manifest` and `<package>.manifest.sig`
+companions produced with the existing MagiTrickle P-256 release key. The
+deterministic record binds project, stable/preview channel, canonical version and
+revision, platform, firmware, target, architecture, format, exact asset name,
+complete size and SHA-256. The daemon verifies the bounded manifest against the
+package-installed public key, byte-compares it with locally reconstructed
+expectations, and only then downloads the package. Missing, ambiguous,
+malformed, relabelled, wrong-target and invalid records fail closed before
+attempt persistence or package-manager handoff.
+
+The public key is installed read-only under the platform's MagiTrickle shared
+data directory. It is not added to OpenWrt's system-wide apk trust store;
+MagiTrickle passes that project-only directory to its one APK update command.
+That command-scoped directory replaces apk's normal trust set for the
+transaction, so update dependencies must already have been installed through
+the normal package/feed path.
+`openssl-util` is a declared dependency for every target. Capability reporting
+requires both the fixed verifier executable and a root-owned, non-writable
+regular key file. Release CI completes APK signing first, constructs and verifies
+the signed manifest over those final bytes, and uploads package, manifest and
+signature together. The existing APK ADB signature uses the same key; runtime
+installation now passes its dedicated key directory to `apk` and removes
+`--allow-untrusted`. IPK continues through ordinary `opkg install`, but only
+after signed-manifest verification.
+
+TLS, exact repository/tag/asset/target matching, size limits and SHA-256 remain
+defense in depth. Version ordering, administrator initiation, retry semantics,
+status/result persistence, service restart and private temporary-package cleanup
+are unchanged. Disposable router tests distinguish a legacy compatibility
+bootstrap from a signed-to-signed update. They provision an ephemeral key only
+on the disposable guest, require a real successful signed update, and reject
+tampered, missing, duplicate, wrong-key, relabelled and wrong-target records
+before manager launch. Production artifacts keep the pinned release key and
+fixture private keys are never saved as evidence or uploaded. Public-key
+replacement remains in the release-signing administration boundary, separate
+from release publication access. Deployed legacy devices require a trusted
+out-of-band first install. Key rotation uses an
+old-key-signed transition package which installs the new key before subsequent
+releases switch signers.
+
+## Streaming GitHub release discovery (2026-12-27)
+
+Amends D-74 and D-77 for the expansion from one to three assets per target.
+Keep the same single request for up to 100 releases, memory-only channel
+selection, independent recheck and publication-time ordering. Both clients
+now frame complete objects across network chunks and apply the 4 MiB bound
+per object. Only the channel winners survive processing. Neither client may
+use a prefix of a malformed or interrupted list. The browser ignores updated
+asset timestamps for mt-c, matching the installer's publication clock.
+This changes no router API, manifest, package size limit or trust policy.
+Already installed 0.9.3 code retains its whole-list limit on the first hop.
+See [WebUI updates](../webui-updates.md) for migration and initial trust.
+
+## On-demand release discovery (2026-12-28)
+
+Amends D-74, D-77 and the streaming decision above. For mt-c, start with
+two entries in GitHub API order. Continue only until the requested channel
+appears, the list ends or the 100-entry bound is reached. Stable looks for
+a stable release and dev looks for a prerelease. Dev still accepts newer
+stable releases. Compare publication times within the pages inspected
+for that channel. This deliberately trades global sorting for a smaller
+normal check. Keep channel results in tab memory and share continuations.
+The daemon independently applies the same page schedule before installation.
+Keep per-object bounds, complete-page validation and package authentication.
+The 0.9.3 bootstrap still has its original single-response limit.

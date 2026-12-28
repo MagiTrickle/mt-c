@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <cjson/cJSON.h>
 #include <curl/curl.h>
@@ -41,9 +42,27 @@
  * Use Entware's own shell, with no fallback to the incompatible wrapper. */
 #define INSTALL_SHELL "/opt/bin/sh"
 #define INIT_SCRIPT "/opt/etc/init.d/S99magitrickle"
+#ifndef RELEASE_VERIFY_TOOL
+#define RELEASE_VERIFY_TOOL "/opt/bin/openssl"
+#endif
+#ifndef RELEASE_KEYS_DIR
+#define RELEASE_KEYS_DIR "/opt/usr/share/magitrickle/keys"
+#endif
 #else
 #define INSTALL_SHELL "/bin/sh"
 #define INIT_SCRIPT "/etc/init.d/magitrickle"
+#ifndef RELEASE_VERIFY_TOOL
+#define RELEASE_VERIFY_TOOL "/usr/bin/openssl"
+#endif
+#ifndef RELEASE_KEYS_DIR
+#define RELEASE_KEYS_DIR "/usr/share/magitrickle/keys"
+#endif
+#ifndef RELEASE_PUBLIC_KEY
+#define RELEASE_PUBLIC_KEY "/usr/share/magitrickle/keys/magitrickle.pem"
+#endif
+#endif
+#ifndef RELEASE_PUBLIC_KEY
+#define RELEASE_PUBLIC_KEY RELEASE_KEYS_DIR "/magitrickle.pem"
 #endif
 
 static const char *str(const cJSON *obj, const char *key) {
@@ -61,6 +80,15 @@ static bool write_all(int fd, const void *data, size_t len) {
         len -= (size_t)n;
     }
     return true;
+}
+
+static bool trusted_public_key_available(void) {
+    int fd = open(RELEASE_PUBLIC_KEY, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    bool ok = fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_uid == 0 && !(st.st_mode & 0022) && st.st_size > 0 && st.st_size <= 4096;
+    if (fd >= 0) { close(fd); }
+    return ok;
 }
 
 static int open_dir(bool create) {
@@ -130,7 +158,10 @@ static const char *capability(char *suffix, size_t cap) {
     mt_update_version_t version;
     if (!identity(suffix, cap, &manager)) { return "Unsupported build target"; }
     if (!mt_update_version_parse(MT_VERSION, MT_PACKAGE_REVISION, &version)) { return "Unknown installed version"; }
-    if (geteuid() != 0 || access(INSTALL_SHELL, X_OK) || access(manager, X_OK)) { return "Installer unavailable"; }
+    if (geteuid() != 0 || access(INSTALL_SHELL, X_OK) || access(manager, X_OK) ||
+        access(RELEASE_VERIFY_TOOL, X_OK) || !trusted_public_key_available()) {
+        return "Installer unavailable";
+    }
     return NULL;
 }
 
@@ -405,7 +436,7 @@ static const char install_command[] =
     ": >\"$6/output.tmp\" || exit 1\n"
     "{\n"
     "  if [ \"$5\" = apk ]; then\n"
-    "    \"$1\" add --allow-untrusted \"$2\"\n"
+    "    \"$1\" --keys-dir \"$7\" add \"$2\"\n"
     "  else\n"
     "    \"$1\" install \"$2\"\n"
     "  fi\n"
@@ -429,7 +460,8 @@ static const char install_command[] =
 
 static bool launch_install(int lock, const char *manager, const char *package,
                            const char *init_script, const char *temp, bool apk,
-                           const char *console, const char *result_dir) {
+                           const char *console, const char *result_dir,
+                           const char *keys_dir) {
     int ack[2], gate[2];
     if (pipe2(ack, O_CLOEXEC)) { return false; }
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, gate)) {
@@ -451,7 +483,7 @@ static bool launch_install(int lock, const char *manager, const char *package,
     }
     char *const args[] = {"sh", "-c", (char *)install_command, "mt-c-install",
         (char *)manager, (char *)package, (char *)init_script, (char *)temp,
-        apk ? "apk" : "ipk", (char *)result_dir, NULL};
+        apk ? "apk" : "ipk", (char *)result_dir, (char *)keys_dir, NULL};
     char *const env[] = {"PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "HOME=/root", NULL};
     pid_t child = fork();
     if (child < 0) {
@@ -513,13 +545,59 @@ failed: {
     return ok;
 }
 
+static bool verify_release_signature(const char *document, const char *signature) {
+    if (!trusted_public_key_available()) { return false; }
+    int output = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (output < 0) { return false; }
+    pid_t child = fork();
+    if (child < 0) { close(output); return false; }
+    if (child == 0) {
+        if (dup2(output, STDOUT_FILENO) < 0 || dup2(output, STDERR_FILENO) < 0) { _exit(127); }
+        close(output);
+        char *const args[] = {(char *)RELEASE_VERIFY_TOOL, "dgst", "-sha256", "-verify",
+            (char *)RELEASE_PUBLIC_KEY, "-signature", (char *)signature, (char *)document, NULL};
+        char *const env[] = {"PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", NULL};
+        execve(RELEASE_VERIFY_TOOL, args, env);
+        _exit(127);
+    }
+    close(output);
+    int status;
+    pid_t waited;
+    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+    return waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static bool manifest_matches(const char *path, const mt_update_asset_t *asset) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    bool ok = fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_uid == 0 && !(st.st_mode & 0022) && st.st_size >= 0 &&
+        (size_t)st.st_size == asset->manifest_length;
+    char contents[MT_UPDATE_MANIFEST_LIMIT + 1];
+    size_t used = 0;
+    while (ok && used < asset->manifest_length) {
+        ssize_t n = read(fd, contents + used, asset->manifest_length - used);
+        if (n < 0 && errno == EINTR) { continue; }
+        if (n <= 0) { ok = false; break; }
+        used += (size_t)n;
+    }
+    if (fd >= 0) { close(fd); }
+    return ok && used == asset->manifest_length &&
+        memcmp(contents, asset->manifest, asset->manifest_length) == 0;
+}
+
+static bool verify_release_manifest(const char *manifest, const char *signature,
+                                    const mt_update_asset_t *asset) {
+    return verify_release_signature(manifest, signature) && manifest_matches(manifest, asset);
+}
+
 static int cancel_transfer(void *ud, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un) {
     (void)ud; (void)dt; (void)dn; (void)ut; (void)un;
     return atomic_load(&stopping) ? 1 : 0;
 }
 
 typedef struct transfer {
-    char *data;
+    mt_update_feed_t *feed;
     size_t len;
     size_t limit;
     int fd;
@@ -530,17 +608,9 @@ static size_t receive(void *data, size_t size, size_t count, void *ud) {
     transfer_t *t = ud;
     if (size && count > SIZE_MAX / size) { return 0; }
     size_t len = size * count;
-    if (len > t->limit - t->len) { return 0; }
-    if (t->fd >= 0) {
-        if (!write_all(t->fd, data, len)) { return 0; }
-        mt_sha256_update(&t->hash, data, len);
-    } else {
-        char *next = realloc(t->data, t->len + len + 1);
-        if (!next) { return 0; }
-        t->data = next;
-        memcpy(t->data + t->len, data, len);
-        t->data[t->len + len] = '\0';
-    }
+    if (t->feed) { return mt_update_feed_write(t->feed, data, len) ? len : 0; }
+    if (len > t->limit - t->len || !write_all(t->fd, data, len)) { return 0; }
+    mt_sha256_update(&t->hash, data, len);
     t->len += len;
     return len;
 }
@@ -570,24 +640,50 @@ static CURL *http_client(transfer_t *t, const char *url) {
     return curl;
 }
 
-static bool fetch_metadata(transfer_t *t) {
-    /* Share the browser's bounded list, but fetch it independently at install
-     * time. Both sides select by published_at with the same channel filter. */
-    CURL *curl = http_client(t, MT_UPDATE_API "?per_page=100");
-    if (!curl) { return false; }
+static const char *fetch_metadata(const update_job_t *job, mt_update_asset_t *asset) {
+    /* Recheck the requested channel independently. Reuse the connection and
+     * the original 180-second metadata deadline across all required pages. */
+    const char *error = "Cannot contact GitHub; try again later";
+    transfer_t t = {.fd = -1, .feed = mt_update_feed_new(job->preview)};
+    if (!t.feed) { return error; }
+    CURL *curl = http_client(&t, MT_UPDATE_API);
     struct curl_slist *headers = curl_slist_append(NULL, "Accept: application/vnd.github+json");
-    if (!headers) { curl_easy_cleanup(curl); return false; }
-    bool ok = curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers) == CURLE_OK;
-    long status = 0;
-    if (ok) { ok = curl_easy_perform(curl) == CURLE_OK && curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) == CURLE_OK && status == 200; }
+    struct timespec start, now;
+    if (!curl || !headers || curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "") != CURLE_OK ||
+        clock_gettime(CLOCK_MONOTONIC, &start)) { goto done; }
+    unsigned page, limit;
+    while ((limit = mt_update_feed_next_page(t.feed, &page)) != 0) {
+        char url[sizeof(MT_UPDATE_API) + 48];
+        if (page == 1) {
+            snprintf(url, sizeof(url), MT_UPDATE_API "?per_page=%u", limit);
+        } else {
+            snprintf(url, sizeof(url), MT_UPDATE_API "?per_page=%u&page=%u", limit, page);
+        }
+        if (clock_gettime(CLOCK_MONOTONIC, &now)) { goto done; }
+        long remaining = 180L - (long)(now.tv_sec - start.tv_sec);
+        if (remaining <= 0 || curl_easy_setopt(curl, CURLOPT_TIMEOUT, remaining) != CURLE_OK ||
+            curl_easy_setopt(curl, CURLOPT_URL, url) != CURLE_OK) { goto done; }
+        CURLcode code = curl_easy_perform(curl);
+        long status = 0;
+        if (curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK || status != 200) {
+            goto done;
+        }
+        if (code == CURLE_WRITE_ERROR) { error = "Invalid release metadata"; }
+        if (code != CURLE_OK) { goto done; }
+    }
+    error = mt_update_resolve(t.feed, job->tag, job->release_id, job->suffix,
+                              MT_VERSION, MT_PACKAGE_REVISION, job->retry, asset);
+done:
+    if (curl) { curl_easy_cleanup(curl); }
     curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
-    return ok;
+    mt_update_feed_free(t.feed);
+    return error;
 }
 
-static bool download(const mt_update_asset_t *asset, transfer_t *t) {
+static bool download(const char *source, transfer_t *t) {
     char url[4096];
-    snprintf(url, sizeof(url), "%s", asset->url);
+    snprintf(url, sizeof(url), "%s", source);
     for (unsigned i = 0; i < 4; i++) {
         if (!mt_update_download_host_allowed(url) || ftruncate(t->fd, 0) || lseek(t->fd, 0, SEEK_SET) < 0) { return false; }
         t->len = 0;
@@ -612,16 +708,13 @@ static void *prepare_install(void *ud) {
     update_job_t *job = ud;
     const char *error = "Cannot contact GitHub; try again later";
     char temp[] = "/tmp/mt-c-update-XXXXXX";
-    char package[512] = "";
+    char package[512] = "", manifest[512] = "", signature[512] = "";
     bool handed_off = false, temp_ready = false;
     int fd = -1;
-    transfer_t metadata = {.fd = -1, .limit = MT_UPDATE_JSON_LIMIT};
     mt_update_asset_t asset;
     set_stage("checking", NULL);
-    if (atomic_load(&stopping) || !fetch_metadata(&metadata)) { goto done; }
-    error = mt_update_resolve(metadata.data, metadata.len, job->preview, job->tag,
-        job->release_id, job->suffix, MT_VERSION, MT_PACKAGE_REVISION, job->retry, &asset);
-    free(metadata.data); metadata.data = NULL;
+    if (atomic_load(&stopping)) { goto done; }
+    error = fetch_metadata(job, &asset);
     if (error) { goto done; }
     /* Let the package manager check installation space. Download storage errors
      * are handled by write_all()/fsync(), not a guessed free-space threshold. */
@@ -629,17 +722,51 @@ static void *prepare_install(void *ud) {
     if (!mkdtemp(temp)) { goto done; }
     temp_ready = true;
     bool apk = strlen(job->suffix) >= 4 && strcmp(job->suffix + strlen(job->suffix) - 4, ".apk") == 0;
+    set_stage("downloading", NULL);
+
+    snprintf(manifest, sizeof(manifest), "%s/package.manifest", temp);
+    fd = open(manifest, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) { error = "Cannot prepare package manifest"; goto done; }
+    transfer_t manifest_data = {.fd = fd, .limit = asset.manifest_size};
+    error = "Package manifest download failed";
+    if (!download(asset.manifest_url, &manifest_data) || fsync(fd)) { goto done; }
+    close(fd); fd = -1;
+    uint8_t digest[32]; char hex[65];
+    error = "Package manifest checksum mismatch";
+    mt_sha256_final(&manifest_data.hash, digest);
+    for (size_t i = 0; i < sizeof(digest); i++) { snprintf(hex + i * 2, 3, "%02x", digest[i]); }
+    if (manifest_data.len != asset.manifest_size || strcmp(hex, asset.manifest_sha256)) { goto done; }
+
+    snprintf(signature, sizeof(signature), "%s/package.manifest.sig", temp);
+    fd = open(signature, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) { error = "Cannot prepare package manifest signature"; goto done; }
+    transfer_t signature_data = {.fd = fd, .limit = asset.manifest_signature_size};
+    error = "Package manifest signature download failed";
+    if (!download(asset.manifest_signature_url, &signature_data) || fsync(fd)) { goto done; }
+    close(fd); fd = -1;
+    set_stage("verifying", NULL);
+    error = "Package manifest signature checksum mismatch";
+    mt_sha256_final(&signature_data.hash, digest);
+    for (size_t i = 0; i < sizeof(digest); i++) { snprintf(hex + i * 2, 3, "%02x", digest[i]); }
+    if (signature_data.len != asset.manifest_signature_size ||
+        strcmp(hex, asset.manifest_signature_sha256)) { goto done; }
+    error = "Package manifest invalid";
+    if (!verify_release_manifest(manifest, signature, &asset)) { goto done; }
+    if (unlink(signature)) { error = "Cannot remove package manifest signature"; goto done; }
+    signature[0] = '\0';
+    if (unlink(manifest)) { error = "Cannot remove package manifest"; goto done; }
+    manifest[0] = '\0';
+
     snprintf(package, sizeof(package), "%s/package.%s", temp, apk ? "apk" : "ipk");
     fd = open(package, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) { goto done; }
+    if (fd < 0) { error = "Cannot prepare package download"; goto done; }
     set_stage("downloading", NULL);
     transfer_t data = {.fd = fd, .limit = asset.size};
     error = "Package download failed";
-    if (!download(&asset, &data) || fsync(fd)) { goto done; }
+    if (!download(asset.url, &data) || fsync(fd)) { goto done; }
     close(fd); fd = -1;
     set_stage("verifying", NULL);
     error = "Package checksum mismatch";
-    uint8_t digest[32]; char hex[65];
     mt_sha256_final(&data.hash, digest);
     for (size_t i = 0; i < sizeof(digest); i++) { snprintf(hex + i * 2, 3, "%02x", digest[i]); }
     if (data.len != asset.size || strcmp(hex, asset.sha256)) { goto done; }
@@ -652,16 +779,18 @@ static void *prepare_install(void *ud) {
     set_stage("installing", NULL);
     /* No daemon PID or descriptors are needed after this handoff. The system
      * shell and manager survive rc.func/procd stopping magitrickled. */
-    handed_off = launch_install(job->lock, job->manager, package, INIT_SCRIPT, temp, apk, "/dev/console", UPDATE_DIR);
+    handed_off = launch_install(job->lock, job->manager, package, INIT_SCRIPT, temp, apk,
+                                "/dev/console", UPDATE_DIR, RELEASE_KEYS_DIR);
     if (handed_off) { error = NULL; }
 done:
     if (fd >= 0) { close(fd); }
     if (!handed_off) {
+        if (signature[0]) { unlink(signature); }
+        if (manifest[0]) { unlink(manifest); }
         if (package[0]) { unlink(package); }
         if (temp_ready) { rmdir(temp); }
         set_stage("failed", atomic_load(&stopping) ? "Update preparation stopped" : error);
     }
-    free(metadata.data);
     close(job->lock);
     free(job);
     return NULL;

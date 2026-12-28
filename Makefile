@@ -108,17 +108,18 @@ APK_DIR := $(BUILD_DIR)/apk
 CROSS_COMPILE ?=
 SYSROOT ?=
 
-# Runtime library deps the C backend links that the old Go binary didn't
-# (libyaml, cJSON, PCRE2, libmnl, libcurl -- see
+# Runtime deps the C backend needs that the old Go binary didn't: its linked
+# libraries (libyaml, cJSON, PCRE2, libmnl, libcurl -- see
 # docs/c-rewrite/dependencies.md, confirmed available in both feeds during
-# the Phase 0 audit). Package NAMES below are this project's best-effort
+# the Phase 0 audit) plus openssl-util for detached update verification.
+# Package NAMES below are this project's best-effort
 # reading of each feed's naming convention (lib-prefixed, unversioned,
 # matching the existing Depends entries below). Entware's cJSON package is
 # named `cJSON`; OpenWrt uses `libcjson`.
 # ipk Depends fields are comma-separated; apk's `-I "depends:..."` is
 # space-separated.
-DEPS_IPK := libatomic, libyaml, libpcre2, libmnl, libcurl
-DEPS_APK := libatomic libyaml libpcre2 libmnl libcurl libcjson
+DEPS_IPK := libatomic, libyaml, libpcre2, libmnl, libcurl, openssl-util
+DEPS_APK := libatomic libyaml libpcre2 libmnl libcurl libcjson openssl-util
 ifeq ($(PLATFORM),openwrt)
 DEPS_IPK := $(DEPS_IPK), libubus, libubox, rpcd-mod-luci
 DEPS_APK += libubus libubox rpcd-mod-luci

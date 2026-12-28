@@ -10,7 +10,7 @@ on:
         default: ''
     secrets:
       BUILD_KEY_APK_SEC:
-        description: MagiTrickle APK signing key for release builds
+        description: MagiTrickle package signing key for release builds
         required: false
 
 permissions:
@@ -382,7 +382,7 @@ jobs:
             fi
             python3 "$pins" verify
             sdk_phase "Install feed recipes"
-            ./scripts/feeds install libyaml pcre2 libmnl libcurl libubus libubox rpcd-mod-luci \
+            ./scripts/feeds install libyaml pcre2 libmnl libcurl openssl-util libubus libubox rpcd-mod-luci \
               iptables-nft iptables-mod-conntrack-extra kmod-ipt-nat kmod-ipt-ipset ip6tables-nft libatomic \
               > "$log_dir/feeds-install.log" 2>&1
 
@@ -592,20 +592,46 @@ jobs:
             exit 1
           fi
 
-      - name: Sign and verify release APK
-        if: matrix.package_ext == 'apk' && (github.event_name == 'release' || github.event_name == 'workflow_dispatch')
+      - name: Sign and verify release package
+        id: release_signature
+        if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
         env:
           BUILD_KEY_APK_SEC: ${{ secrets.BUILD_KEY_APK_SEC }}
           APK_TOOL: ${{ steps.openwrt_sdk.outputs.sdk_dir }}/staging_dir/host/bin/apk
           PACKAGE: ${{ steps.package_outputs.outputs.package_1_path }}
-        run: python3 tools/ci/sign_apk.py "$APK_TOOL" "$PACKAGE"
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          test -n "$RELEASE_TAG"
+          release=$(gh api --header 'Accept: application/vnd.github+json' \
+            "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}")
+          test "$(jq -r .tag_name <<<"$release")" = "$RELEASE_TAG"
+          if [ "$(jq -r .prerelease <<<"$release")" = true ]; then
+            channel=preview
+          else
+            channel=stable
+          fi
+          args=()
+          if [ '${{ matrix.package_ext }}' = apk ]; then
+            args+=(--apk-tool "$APK_TOOL")
+          fi
+          python3 tools/ci/sign_release.py "$PACKAGE" --channel "$channel" \
+            --release-tag "$RELEASE_TAG" "${args[@]}"
+          test -s "$PACKAGE.manifest"
+          test -s "$PACKAGE.manifest.sig"
+          echo "manifest=$PACKAGE.manifest" >> "$GITHUB_OUTPUT"
+          echo "signature=$PACKAGE.manifest.sig" >> "$GITHUB_OUTPUT"
 
       - name: Upload package artifact 1
         if: steps.package_outputs.outputs.package_1_path != ''
         uses: actions/upload-artifact@v6
         with:
           name: ${{ steps.package_outputs.outputs.package_1_name }}
-          path: ${{ steps.package_outputs.outputs.package_1_path }}
+          path: |
+            ${{ steps.package_outputs.outputs.package_1_path }}
+            ${{ steps.release_signature.outputs.manifest }}
+            ${{ steps.release_signature.outputs.signature }}
           if-no-files-found: error
           compression-level: 0
 
@@ -648,7 +674,7 @@ jobs:
           python3 tools/ci/router_emulator_updates.py --destination .build/keenetic \
             --suffix "entware_${KN_TARGET}.ipk" --before-version "$PKG_VERSION" --before-revision "$PKG_REVISION"
           unset GITHUB_TOKEN
-          node tools/ci/keenetic-smoke.mjs .build/keenetic/baseline.ipk "$PACKAGE"
+          python3 tools/ci/keenetic_feed.py node tools/ci/keenetic-smoke.mjs .build/keenetic/baseline.ipk "$PACKAGE"
 
       # Boot the declared OpenWrt 24.10/opkg and 25.12/apk versions using the exact
       # cross-built SDK artifacts above, not host-repacked copies.
@@ -667,27 +693,40 @@ jobs:
           set -euo pipefail
           test_root="$GITHUB_WORKSPACE/.build/router-emulator-smoke"
           mkdir -p "$test_root"
+          openssl ecparam -name prime256v1 -genkey -noout -out "$test_root/update-signing.key"
+          chmod 600 "$test_root/update-signing.key"
+          openssl pkey -in "$test_root/update-signing.key" -pubout \
+            -out "$test_root/update-signing.pem"
           . .build/openwrt-package.env
           python3 tools/ci/router_emulator_updates.py \
             --destination "$test_root" \
             --suffix "openwrt-${OPENWRT_VERSION}_${{ matrix.name }}.${PACKAGE_EXT}" \
             --before-version "$PKG_VERSION" --before-revision "$PKG_REVISION"
 
-          # Release discovery accepts numeric versions, and the old WebUI
+          # Release discovery accepts numeric versions, and the browser test
           # verifies the running version exactly after restart. Compile the
-          # current source with a test-only version using the already prepared
+          # current source with two test-only versions using the already prepared
           # SDK; never relabel/rewrite the production CI artifact or its ELF.
-          # NO_DEPS=1 reuses staged dependencies; only these two smoke targets
-          # compile the extra daemon. This artifact is never published.
+          # The first package models a legacy bootstrap. The second is a real
+          # signed-to-signed update with its own compiled/package identity.
+          # NO_DEPS=1 reuses staged dependencies. Neither artifact is published.
           # The fixed YAML format version is shared with production builds.
           python3 tools/ci/build-emulator-package.py \
             --sdk "$SDK_DIR" --source "$GITHUB_WORKSPACE" \
             --frontend "$GITHUB_WORKSPACE/src/frontend/dist" \
-            --output "$test_root/candidate" --version 999.999.999 --revision 1
+            --output "$test_root/candidate-bootstrap" --version 999.999.998 --revision 1
+          python3 tools/ci/build-emulator-package.py \
+            --sdk "$SDK_DIR" --source "$GITHUB_WORKSPACE" \
+            --frontend "$GITHUB_WORKSPACE/src/frontend/dist" \
+            --release-public-key "$test_root/update-signing.pem" \
+            --output "$test_root/candidate-signed" --version 999.999.999 --revision 1
           shopt -s nullglob
-          candidates=("$test_root/candidate"/mt-c_999.999.999-*."$PACKAGE_EXT")
-          test "${#candidates[@]}" -eq 1
-          cp "${candidates[0]}" "$test_root/webui-candidate.$PACKAGE_EXT"
+          bootstrap=("$test_root/candidate-bootstrap"/mt-c_999.999.998-*."$PACKAGE_EXT")
+          signed=("$test_root/candidate-signed"/mt-c_999.999.999-*."$PACKAGE_EXT")
+          test "${#bootstrap[@]}" -eq 1
+          test "${#signed[@]}" -eq 1
+          cp "${bootstrap[0]}" "$test_root/webui-bootstrap.$PACKAGE_EXT"
+          cp "${signed[0]}" "$test_root/webui-candidate.$PACKAGE_EXT"
 
       - name: Resolve and download latest stable Router Emulator
         id: emulator_release
@@ -751,9 +790,11 @@ jobs:
             --emulator-dir "$test_root/Router-Emulator" \
             --apk-tool "$SDK_DIR/staging_dir/host/bin/apk" \
             --package "$test_root/webui-candidate.${{ matrix.package_ext }}" \
+            --bootstrap-package "$test_root/webui-bootstrap.${{ matrix.package_ext }}" \
             --baseline-package "$test_root/baseline.${{ matrix.package_ext }}" \
             --baseline-release "$test_root/baseline-release.json" \
             --hook-failure-package "$test_root/hook-failure.${{ matrix.package_ext }}" \
+            --update-signing-key "$test_root/update-signing.key" \
             --preset "$PRESET" \
             --openwrt-version "$OPENWRT_VERSION"
 
@@ -768,8 +809,10 @@ jobs:
             .build/router-emulator-smoke/router-emulator-release.json
             .build/router-emulator-smoke/baseline-release.json
             .build/router-emulator-smoke/hook-failure-package.json
-            .build/router-emulator-smoke/candidate/build-metadata.json
-            .build/router-emulator-smoke/candidate/build.log
+            .build/router-emulator-smoke/candidate-bootstrap/build-metadata.json
+            .build/router-emulator-smoke/candidate-bootstrap/build.log
+            .build/router-emulator-smoke/candidate-signed/build-metadata.json
+            .build/router-emulator-smoke/candidate-signed/build.log
           if-no-files-found: warn
           retention-days: 7
 
@@ -779,9 +822,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           PACKAGE: ${{ steps.package_outputs.outputs.package_1_path }}
+          MANIFEST: ${{ steps.release_signature.outputs.manifest }}
+          SIGNATURE: ${{ steps.release_signature.outputs.signature }}
         run: |
           set -euo pipefail
           test -n "$RELEASE_TAG"
           test -s "$PACKAGE"
-          gh release upload "$RELEASE_TAG" "$PACKAGE" \
+          test -s "$MANIFEST"
+          test -s "$SIGNATURE"
+          gh release upload "$RELEASE_TAG" "$PACKAGE" "$MANIFEST" "$SIGNATURE" \
             --repo "$GITHUB_REPOSITORY" --clobber

@@ -15,8 +15,10 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -24,14 +26,31 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from sign_release import release_manifest
+
 
 REPOSITORY = "MagiTrickle/mt-c"
 RELEASE_PATH = f"/repos/{REPOSITORY}/releases?per_page=100"
 RELEASE_API = "https://api.github.com" + RELEASE_PATH
+# Expected GitHub API windows when the first stable release is number 100.
+RELEASE_PAGES = {
+    f"/repos/{REPOSITORY}/releases?per_page={limit}" + (f"&page={page}" if page > 1 else ""):
+        ((page - 1) * limit, page * limit)
+    for limit, page in ((2, 1), (2, 2), (4, 2), (8, 2), (16, 2), (32, 2), (32, 3), (4, 25))
+}
 DOWNLOAD_ROOT = f"https://github.com/{REPOSITORY}/releases/download/"
 # The SDK build keeps the real configuration-writer version separately;
 # these deliberately high values identify only disposable update packages.
-TEST_VERSION = "999.999.999"
+TEST_VERSION = "999.999.998"
+SIGNED_VERSION = "999.999.999"
+TAMPERED_VERSION = "999.999.1002"
+MISSING_SIGNATURE_VERSION = "999.999.1003"
+DUPLICATE_SIGNATURE_VERSION = "999.999.1004"
+WRONG_KEY_VERSION = "999.999.1005"
+RELABELLED_VERSION = "999.999.1006"
+WRONG_TARGET_VERSION = "999.999.1007"
+MISSING_METADATA_VERSION = "999.999.1008"
 FAILURE_VERSION = "999.999.1000"
 HOOK_FAILURE_VERSION = "999.999.1001"
 BROKEN_PACKAGE = b"mt-c emulator fixture: intentionally invalid package archive\n"
@@ -151,8 +170,10 @@ class GitHubFixture:
     """Host-only HTTPS endpoint and loopback control for the browser test."""
 
     def __init__(self, package, suffix, directory, hook_failure_package=None,
-                 before_hook_failure=None, before_scenario_change=None):
+                 before_hook_failure=None, before_scenario_change=None,
+                 signing_key=None, bootstrap_package=None):
         self.package = Path(package)
+        self.bootstrap_package = Path(bootstrap_package) if bootstrap_package else self.package
         self.suffix = suffix
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -165,18 +186,85 @@ class GitHubFixture:
         self.ca = self.directory / "ca.pem"
         self.certificate = self.directory / "server.pem"
         self.key = self.directory / "server.key"
+        self.signing_key = Path(signing_key) if signing_key else self.directory / "release-signing.key"
+        if signing_key is None:
+            subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout",
+                            "-out", self.signing_key], check=True, stderr=subprocess.PIPE, timeout=30)
+            self.signing_key.chmod(0o600)
+        if not self.signing_key.is_file():
+            raise UpdateTestError("release fixture signing key is missing")
+        self.public_key = self.directory / "release-signing.pem"
+        self.public_key.write_bytes(subprocess.check_output(
+            ["openssl", "pkey", "-in", self.signing_key, "-pubout"],
+            stderr=subprocess.PIPE, timeout=30))
+        self.wrong_signing_key = self.directory / "wrong-release-signing.key"
+        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout",
+                        "-out", self.wrong_signing_key], check=True,
+                       stderr=subprocess.PIPE, timeout=30)
+        self.wrong_signing_key.chmod(0o600)
+        self.signatures = {}
 
     def scenarios(self):
-        return ("success", "failure", "hook-failure") if self.hook_failure_package else ("success", "failure")
+        signed = ("signed-success", "tampered-signature", "missing-signature",
+                  "duplicate-signature", "wrong-key-signature", "relabelled-package",
+                  "wrong-target", "missing-manifest-metadata", "failure")
+        return ("success", *signed, "hook-failure") if self.hook_failure_package else ("success", *signed)
 
     def payload(self, scenario):
         if scenario == "success":
+            return self.bootstrap_package.read_bytes()
+        if scenario in ("signed-success", "tampered-signature", "missing-signature",
+                        "duplicate-signature", "wrong-key-signature", "relabelled-package",
+                        "wrong-target", "missing-manifest-metadata"):
             return self.package.read_bytes()
         if scenario == "failure":
             return BROKEN_PACKAGE
         if scenario == "hook-failure" and self.hook_failure_package:
             return self.hook_failure_package.read_bytes()
         raise UpdateTestError(f"unsupported fixture scenario: {scenario}")
+
+    def version(self, scenario):
+        return {"success": TEST_VERSION, "signed-success": SIGNED_VERSION,
+                "tampered-signature": TAMPERED_VERSION,
+                "missing-signature": MISSING_SIGNATURE_VERSION,
+                "duplicate-signature": DUPLICATE_SIGNATURE_VERSION,
+                "wrong-key-signature": WRONG_KEY_VERSION,
+                "relabelled-package": RELABELLED_VERSION,
+                "wrong-target": WRONG_TARGET_VERSION,
+                "missing-manifest-metadata": MISSING_METADATA_VERSION,
+                "failure": FAILURE_VERSION, "hook-failure": HOOK_FAILURE_VERSION}[scenario]
+
+    def asset_name(self, scenario):
+        separator = "-r" if self.suffix.endswith(".apk") else "-"
+        return f"mt-c_{self.version(scenario)}{separator}1_{self.suffix}"
+
+    def canonical_manifest(self, scenario):
+        manifest = release_manifest(self.asset_name(scenario), "stable", self.payload(scenario))
+        if scenario == "relabelled-package":
+            # Use another four-digit patch version. A shorter label fails the
+            # metadata size check before the daemon can verify the signature.
+            manifest = manifest.replace(self.version(scenario).encode(), HOOK_FAILURE_VERSION.encode())
+        elif scenario == "wrong-target":
+            old = self.suffix.removesuffix(Path(self.suffix).suffix).split("_", 1)[-1].encode()
+            replacement = old[:-1] + (b"4" if old[-1:] != b"4" else b"3")
+            manifest = manifest.replace(b"target=" + old + b"\n", b"target=" + replacement + b"\n")
+        return manifest
+
+    def manifest(self, scenario):
+        manifest = self.canonical_manifest(scenario)
+        if scenario == "tampered-signature":
+            marker = b"sha256="
+            offset = manifest.index(marker) + len(marker)
+            manifest = manifest[:offset] + (b"0" if manifest[offset:offset + 1] != b"0" else b"1") + manifest[offset + 1:]
+        return manifest
+
+    def signature(self, scenario):
+        if scenario not in self.signatures:
+            key = self.wrong_signing_key if scenario == "wrong-key-signature" else self.signing_key
+            self.signatures[scenario] = subprocess.check_output(
+                ["openssl", "dgst", "-sha256", "-sign", key],
+                input=self.canonical_manifest(scenario), stderr=subprocess.PIPE, timeout=30)
+        return self.signatures[scenario]
 
     @staticmethod
     def repositories(scenario):
@@ -187,33 +275,128 @@ class GitHubFixture:
 
     def metadata(self, scenario=None, repository=REPOSITORY):
         scenario = scenario or self.scenario
-        version = {"success": TEST_VERSION, "failure": FAILURE_VERSION,
-                   "hook-failure": HOOK_FAILURE_VERSION}[scenario]
+        version = self.version(scenario)
         payload = self.payload(scenario)
-        separator = "-r" if self.suffix.endswith(".apk") else "-"
-        name = f"mt-c_{version}{separator}1_{self.suffix}"
+        name = self.asset_name(scenario)
+        url = f"https://github.com/{repository}/releases/download/{version}/{name}"
+        assets = [{"name": name, "state": "uploaded", "size": len(payload),
+                   "digest": "sha256:" + hashlib.sha256(payload).hexdigest(),
+                   "browser_download_url": url}]
+        # Even a legacy updater sees full signed releases on GitHub.
+        manifest, signature = self.manifest(scenario), self.signature(scenario)
+        manifest_asset = {"name": name + ".manifest", "state": "uploaded",
+                          "size": len(manifest),
+                          "digest": "sha256:" + hashlib.sha256(manifest).hexdigest(),
+                          "browser_download_url": url + ".manifest"}
+        if scenario == "missing-manifest-metadata":
+            manifest_asset.pop("digest")
+        assets.append(manifest_asset)
+        if scenario != "missing-signature":
+            signature_asset = {"name": name + ".manifest.sig", "state": "uploaded",
+                               "size": len(signature),
+                               "digest": "sha256:" + hashlib.sha256(signature).hexdigest(),
+                               "browser_download_url": url + ".manifest.sig"}
+            assets.append(signature_asset)
+            if scenario == "duplicate-signature":
+                assets.append(dict(signature_asset))
         return [{"id": 999000 + self.scenarios().index(scenario),
                  "tag_name": version, "draft": False, "prerelease": False,
-                 "published_at": "2099-01-01T00:00:00Z", "assets": [{
-                     "name": name, "state": "uploaded", "size": len(payload),
-                     "digest": "sha256:" + hashlib.sha256(payload).hexdigest(),
-                     "browser_download_url": f"https://github.com/{repository}/releases/download/{version}/{name}"}]}]
+                 "published_at": "2099-01-01T00:00:00Z", "assets": assets}]
 
-    def record(self, transport, method, path, status):
+    def release_listing(self, repository, start=0, stop=100):
+        """Exercise selection at position 100 with the whole package matrix.
+
+        Only the selected package and its companions are downloadable. Model
+        the legacy hop with compact, unsigned historical package descriptors.
+        On the next hop all 100 releases include both companions per package.
+        """
+        release = self.metadata(repository=repository)[0]
+        if self.scenario not in ("success", "signed-success"):
+            return [release][start:stop]
+        matrix = runpy.run_path(str(Path(__file__).with_name("build-matrix.py")))["build_matrix"]()
+        suffixes = []
+        for row in matrix:
+            system = row["platform"]
+            if system == "openwrt":
+                system += "-" + row["openwrt_version"]
+            suffixes.append(f"{system}_{row['name']}.{row['package_ext']}")
+        if self.suffix not in suffixes:
+            raise UpdateTestError(f"emulated target is outside the package matrix: {self.suffix}")
+
+        def assets(tag, signed, candidate=False):
+            result = []
+            for suffix in suffixes:
+                if candidate and suffix == self.suffix:
+                    continue
+                package = f"mt-c_{tag}-1_{suffix}"
+                for tail in (("", ".manifest", ".manifest.sig") if signed else ("",)):
+                    name = package + tail
+                    result.append({"name": name, "state": "uploaded", "size": 123,
+                                   "digest": "sha256:" + hashlib.sha256(name.encode()).hexdigest(),
+                                   "browser_download_url":
+                                       f"https://github.com/{repository}/releases/download/{tag}/{name}"})
+            return result
+
+        history = []
+        signed = self.scenario == "signed-success"
+        # Exercise the per-object parser even when a single page exceeds 4 MiB.
+        notes = "x" * (60 * 1024) if signed else ""
+        for index in range(start, min(stop, 99)):
+            tag = f"998.0.{index}"
+            history.append({"id": 998000 + index, "tag_name": tag, "draft": False,
+                            "prerelease": True, "published_at": "2098-12-31T23:59:59Z",
+                            "body": notes, "assets": assets(tag, signed)})
+        if start <= 99 < stop:
+            release["assets"].extend(assets(release["tag_name"], True, candidate=True))
+            history.append(release)
+        return history
+
+    def record(self, transport, method, path, status, size=None):
         with self.lock:
-            self.events.append(dict(transport=transport, method=method, path=path, status=status))
+            self.events.append(dict(transport=transport, method=method, path=path, status=status,
+                                    scenario=self.scenario, bytes=size))
             (self.directory / "requests.json").write_text(json.dumps(self.events, indent=2) + "\n")
 
-    def require_backend_downloads(self):
+    def require_backend_downloads(self, signed_baseline=False):
+        requested = {event["path"] for event in self.events if event["transport"] == "https"}
         fetched = {event["path"] for event in self.events
                    if event["transport"] == "https" and event["status"] == 200}
-        for scenario in self.scenarios():
-            expected = {urllib.parse.urlsplit(self.metadata(scenario, repo)[0]["assets"][0]["browser_download_url"]).path
-                        for repo in self.repositories(scenario)}
-            if not expected.intersection(fetched):
-                raise UpdateTestError(f"production updater did not download the {scenario} package over HTTPS")
-        if RELEASE_PATH not in fetched:
-            raise UpdateTestError("production updater did not verify GitHub release metadata")
+        for scenario in ("success", "signed-success", "failure", "hook-failure"):
+            assets = self.metadata(scenario)[0]["assets"]
+            for index, asset in enumerate(assets):
+                paths = {urllib.parse.urlsplit(
+                    self.metadata(scenario, repo)[0]["assets"][index]["browser_download_url"]).path
+                    for repo in self.repositories(scenario)}
+                if scenario == "success" and not signed_baseline and index:
+                    if paths.intersection(requested):
+                        raise UpdateTestError("legacy bootstrap unexpectedly requested signing companions")
+                elif not paths.intersection(fetched):
+                    raise UpdateTestError(
+                        f"production updater did not download {scenario} asset {asset['name']} over HTTPS")
+        for scenario in ("tampered-signature", "wrong-key-signature",
+                         "relabelled-package", "wrong-target", "missing-signature",
+                         "duplicate-signature", "missing-manifest-metadata"):
+            assets = self.metadata(scenario)[0]["assets"]
+            paths = [urllib.parse.urlsplit(asset["browser_download_url"]).path for asset in assets]
+            if paths[0] in requested:
+                raise UpdateTestError(f"{scenario} requested the package before authenticating it")
+            if scenario in ("missing-signature", "duplicate-signature", "missing-manifest-metadata"):
+                if requested.intersection(paths[1:]):
+                    raise UpdateTestError(f"{scenario} should have failed during release selection")
+            elif not fetched.issuperset(paths[1:]):
+                raise UpdateTestError(f"{scenario} did not reach companion verification")
+        for transport in ("http", "https"):
+            listings = [event for event in self.events if event["transport"] == transport
+                        and event["path"].startswith("/repos/")]
+            pages = [event for event in listings if event["scenario"] == "signed-success"]
+            if ([event["path"] for event in pages] != list(RELEASE_PAGES) or
+                    any(event["status"] != 200 for event in pages)):
+                raise UpdateTestError(f"incorrect signed release pagination via {transport}")
+            if not any(event["bytes"] > 4 * 1024 * 1024 for event in pages):
+                raise UpdateTestError(f"missing signed release page over 4 MiB via {transport}")
+            ordinary = [event for event in listings if event["scenario"] == "failure"]
+            if not ordinary or any(event["path"] != next(iter(RELEASE_PAGES)) for event in ordinary):
+                raise UpdateTestError(f"unnecessary release pagination via {transport}")
 
     def make_certificates(self):
         def openssl(*args):
@@ -242,24 +425,38 @@ class GitHubFixture:
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
-                fixture.record(transport, self.command, self.path, status)
+                fixture.record(transport, self.command, self.path, status, len(payload))
 
             def do_GET(self):
                 if transport == "http" and self.path == "/ca.pem":
                     self.send_payload(fixture.ca.read_bytes(), "application/x-pem-file")
                     return
+                if transport == "http" and self.path == "/release-signing.pem":
+                    self.send_payload(fixture.public_key.read_bytes(), "application/x-pem-file")
+                    return
                 if transport == "http" or self.headers.get("Host") == "api.github.com":
                     for repo in fixture.repositories(fixture.scenario):
-                        if self.path == f"/repos/{repo}/releases?per_page=100":
-                            self.send_payload(json.dumps(fixture.metadata(repository=repo)).encode())
-                            return
+                        if fixture.scenario == "success" and self.path == f"/repos/{repo}/releases?per_page=100":
+                            listing = fixture.release_listing(repo)  # Installed 0.9.3 client.
+                        elif repo == REPOSITORY and self.path in RELEASE_PAGES:
+                            listing = fixture.release_listing(repo, *RELEASE_PAGES[self.path])
+                        else:
+                            continue
+                        self.send_payload(json.dumps(listing, separators=(",", ":")).encode())
+                        return
                 if transport == "https" and self.headers.get("Host") == "github.com":
                     for scenario in fixture.scenarios():
                         for repo in fixture.repositories(scenario):
-                            asset = fixture.metadata(scenario, repo)[0]["assets"][0]
-                            if self.path == urllib.parse.urlsplit(asset["browser_download_url"]).path:
-                                self.send_payload(fixture.payload(scenario), "application/octet-stream")
-                                return
+                            for index, asset in enumerate(fixture.metadata(scenario, repo)[0]["assets"]):
+                                if self.path == urllib.parse.urlsplit(asset["browser_download_url"]).path:
+                                    if index == 0:
+                                        payload = fixture.payload(scenario)
+                                    elif asset["name"].endswith(".manifest.sig"):
+                                        payload = fixture.signature(scenario)
+                                    else:
+                                        payload = fixture.manifest(scenario)
+                                    self.send_payload(payload, "application/octet-stream")
+                                    return
                 self.send_payload(b'{"error":"unknown fixture path"}', status=404)
 
             def do_POST(self):
@@ -322,6 +519,20 @@ class GitHubFixture:
         serial.run("cat /tmp/mtci-update-ca.pem >> /etc/ssl/certs/ca-certificates.crt")
         serial.run(f"curl --silent --show-error --fail --connect-timeout 5 --max-time 10 '{RELEASE_API}' "
                    f"| grep -q '{TEST_VERSION}'", timeout=20)
+
+    def provision_release_key(self, serial):
+        """Model an administrator-controlled trust-root handoff on the disposable guest."""
+        expected = hashlib.sha256(self.public_key.read_bytes()).hexdigest()
+        serial.run(f"wget -T 30 -O /tmp/mtci-release-signing.pem "
+                   f"http://10.0.2.2:{self.control_port}/release-signing.pem && "
+                   f"printf '%s  %s\\n' '{expected}' /tmp/mtci-release-signing.pem | sha256sum -c -")
+        serial.run("mkdir -p /usr/share/magitrickle/keys && "
+                   "chmod 0755 /usr/share/magitrickle/keys && "
+                   "cp /tmp/mtci-release-signing.pem "
+                   "/usr/share/magitrickle/keys/magitrickle.pem && "
+                   "chmod 0644 /usr/share/magitrickle/keys/magitrickle.pem && "
+                   "rm -f /tmp/mtci-release-signing.pem && "
+                   "test ! -e /etc/apk/keys/magitrickle.pem")
 
     def restore_guest(self, serial):
         serial.run("nft delete table ip mtci_github; "
