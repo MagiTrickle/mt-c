@@ -1,21 +1,21 @@
 # Benchmark methodology — comparing C vs Go fairly
 
-## Real-router package comparison (2026-10-14)
+## Real-router package comparison (2026-12-29)
 
 The historical host baseline below is retained as rewrite evidence. Current
 on-device measurements use [the router protocol](../../tools/bench/router-benchmark.md)
-and [raw package results](router-raw/2026-10-14/): unmodified binaries in the
+and [raw package results](router-raw/2026-12-29/). They use unmodified binaries in the
 same private chroot on a running Keenetic MT7621, real public DNS queries via
 the device's normal upstream, alternating paired runs, and a paced workload
 alongside capacity runs. There is no dnsstub. Query names are real; rule-list
 size is a controlled fixture, not a capture of user traffic.
 
-The loader runs on the router because external access in this session has
-100–300 ms RTT. Its CPU is recorded separately and can constrain capacity.
-The production service remains running. The test group is enabled and writes real answers to private ipsets. Both
-iptables families and DNS remap are disabled, leaving the sets detached from
-production routing. Disabled groups would bias the comparison: Go still scans
-their rules, while C omits them from its matching snapshot.
+The loader runs on the router. Its CPU is recorded separately and can constrain capacity.
+The production service remains running. The test group is enabled. Both
+iptables families and DNS remap are disabled to isolate production routing.
+In the [October comparison](router-raw/2026-10-14/) both packages wrote to
+private ipsets. With these same netfilter flags in 0.9.4, only mt-c creates
+the sets. The Go package skips them.
 These results therefore do not establish full netfilter performance. PSS is
 unavailable on this kernel. Exact package identities, configuration hashes,
 repeat spreads and errors are attached to the raw run.

@@ -1,0 +1,103 @@
+{
+  "original": {
+    "release": "https://github.com/MagiTrickle/MagiTrickle/releases/tag/0.9.4",
+    "published_at": "2026-12-27T18:07:02Z",
+    "url": "https://github.com/MagiTrickle/MagiTrickle/releases/download/0.9.4/magitrickle_0.9.4-1_entware_mipsel-3.4_kn.ipk",
+    "package_sha256": "da9523fd5c21829d7e8acedf3aa93b119a040963282d28a2fd6bb3d8676df92a",
+    "binary_sha256": "fd6e733e730aa7367e0ef4baa72c84d9d0e7b19d4fcfe6bc45d13a7b1707a666",
+    "binary_bytes": 2548952,
+    "version": "0.9.4-1"
+  },
+  "mt_c": {
+    "release": "https://github.com/MagiTrickle/mt-c/releases/tag/0.9.4",
+    "published_at": "2026-12-28T13:35:51Z",
+    "url": "https://github.com/MagiTrickle/mt-c/releases/download/0.9.4/mt-c_0.9.4-1_entware_mipsel-3.4_kn.ipk",
+    "package_sha256": "4db1efabdebd798760426ef2938879caa6b9cf4b3470250549d4af4e6b8573db",
+    "binary_sha256": "be95cd8655fd4ec82c6f5d315176a4d8c5f0155260e993e03248e3a61d5be431",
+    "binary_bytes": 519132,
+    "version": "0.9.4-1"
+  },
+  "checkout_commit": "edccd4bfb6028dd9824934a9a0ff8a5d3d715bcc",
+  "tools": "See tools/bench in the same revision as this report for the measurement changes. The checkout commit is the starting point.",
+  "clk_tck": 100,
+  "loader": {
+    "go_version": "go1.25.14 linux/amd64",
+    "target": "CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat",
+    "build_flags": "-trimpath -ldflags='-s -w'",
+    "sha256": "9043f36722aa570a0c48be3f49b7693a3b93bfcc3b08287671a6d2103f218826",
+    "corpus_sha256": "b305bf10b0866cd60c503200992e6c735081c9d60820e4a8b59852e8888eb243"
+  },
+  "run": {
+    "date_utc": "2026-12-28T21:06:14+00:00",
+    "date_local": "29.12.2026",
+    "started": "2026-12-29T00:06:14+03:00",
+    "main_end": "2026-12-29T00:35:31+03:00",
+    "extra_start": "2026-12-29T00:35:31+03:00",
+    "extra_end": "2026-12-29T00:54:57+03:00",
+    "live_end": "2026-12-29T01:02:02+03:00",
+    "repeats": 3,
+    "concurrency": 10,
+    "load_sec": 20,
+    "paced_sec": 30,
+    "paced_qps": 20,
+    "proxy": "127.0.0.1:13553",
+    "upstream": "127.0.0.1:53",
+    "group_enable": true,
+    "disable_ipv4": true,
+    "disable_ipv6": true,
+    "dns_remap": false,
+    "memory_guard": {
+      "oom_score_adj": 1000,
+      "min_available_kb": 16384,
+      "min_swap_free_kb": 65536,
+      "poll_sec": 1
+    }
+  },
+  "large_inputs": [
+    {
+      "rules": 50000,
+      "start": "2026-12-29T01:03:21+03:00",
+      "end": "2026-12-29T01:06:56+03:00",
+      "config_bytes": 6239485,
+      "config_sha256": "fe035264a8b27fe664f4df7e6e6f9fc0fe389d152a4323f1c9e8d1156b0b7bdb",
+      "squashfs_xz_bytes": 114688,
+      "squashfs_sha256": "8dffca4bffe6c5689f26ee7c9f165ad2c4cb000133d9868447a856d039ff9367"
+    },
+    {
+      "rules": 100000,
+      "start": "2026-12-29T01:07:03+03:00",
+      "end": "2026-12-29T01:10:31+03:00",
+      "config_bytes": 12489485,
+      "config_sha256": "062ba5f7716e047a9f628092c24b6b99b6f35e363792c6e1d54eb822d3830dec",
+      "squashfs_xz_bytes": 225280,
+      "squashfs_sha256": "24ee282c0dd7ccce0751b9b6dae2ad08368ec5772fabd2611d6b623b6b02c7aa"
+    },
+    {
+      "rules": 200000,
+      "start": "2026-12-29T01:10:40+03:00",
+      "end": "2026-12-29T01:13:21+03:00",
+      "config_bytes": 25089485,
+      "config_sha256": "ee0f7de4f86ef4e77de0c666418d4451e8538efb816d59c081d7dca5f4c95493",
+      "squashfs_xz_bytes": 446464,
+      "squashfs_sha256": "dc22708d14367490badcc164f5deadfa5f70c566350e540335015b91c8cff96f"
+    },
+    {
+      "rules": 500000,
+      "start": "2026-12-29T01:13:21+03:00",
+      "end": "2026-12-29T01:17:34+03:00",
+      "config_bytes": 62889485,
+      "config_sha256": "771616955284037a83cb6477c2319b70ce7e29ab2349392d4f1a5d16b15ba3b8",
+      "squashfs_xz_bytes": 1110016,
+      "squashfs_sha256": "32d5304336ac5657ae549d41d8b8777f32b0476cbb0cf8c8f8fcbcfa218113e6"
+    },
+    {
+      "rules": 1000000,
+      "start": "2026-12-29T01:17:41+03:00",
+      "end": "2026-12-29T01:21:12+03:00",
+      "config_bytes": 125889485,
+      "config_sha256": "58cb9ccb18c0f20e6662b26af27a052ed99b814f119369d92635436e0ba80348",
+      "squashfs_xz_bytes": 2220032,
+      "squashfs_sha256": "175b20ec5842ad2ed58aa4ae0323140c9d1e532421b8123b2cbd239a23839e25"
+    }
+  ]
+}
