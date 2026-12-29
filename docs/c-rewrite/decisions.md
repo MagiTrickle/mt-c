@@ -6097,3 +6097,65 @@ bytes per scanned rule at that point. A failed allocation keeps the
 smaller table. Tests force relocation, initialization and growth failures,
 and verify every ID before and after a bucket split. See
 [the rule type experiments](../../tools/bench/results/rule-types/README.md).
+
+## Manual configuration storage selection for large editable sets
+
+Keep the conffile location, JSON API and D-99 settings version. A package
+update first saves the live configuration. Automatically switching its
+format there would leave an older daemon unable to recover from a failed
+download or install. Existing files keep their format on every save and
+new paths start as plain YAML. Reject non-regular save targets, unknown
+binary versions and dangling configuration links instead of replacing
+a link, opening a FIFO or selecting fresh defaults.
+
+Use the router's own binary for an explicit offline conversion. Publish
+only a fully written temporary file, using a same-directory hard link to
+create a new name without replacing an existing target. This operation
+requires a filesystem that supports hard links. Regular daemon saves keep
+the atomic rename. Require supported, unique root and app sections for
+conversion and binary loads so a different build cannot silently drop a
+platform policy. Keep the historical runtime parser for ordinary YAML.
+The compact tables require unique route IDs across both owner types.
+
+Keep the settings, profiles, overrides, Hosts and all editable rows in
+one atomic generation. A separate mutable file per group would complicate
+recovery after an interrupted save and require a backup protocol across
+files. A single gzip stream of canonical YAML still requires full text
+parsing and expansion for each rule. The measurements in
+[rule type experiments](../../tools/bench/results/rule-types/README.md)
+compare equivalent configurations and alternative row encodings.
+
+### MTCFG1 file layout
+
+All integers are unsigned little-endian. IDs are the four bytes in display
+order. The outer marker is eight bytes, hex `89 4d 54 43 46 47 31 0a`.
+Exactly one gzip member follows. Verify the decoded length, complete gzip
+trailer, CRC and both decoded and physical EOF before overlay. A reader
+stages the table records incrementally, without trusting counts for
+preallocation. Never serialize pointers or native structure padding.
+
+1. The first u32 gives the byte length of a single UTF-8 YAML document
+   (1 to 8 MiB in bytes). The settings schema is 0.8.8. Both top-level
+   sequences are present. Each group and subscription has an explicit
+   ID and an empty rules sequence. No YAML aliases or inline routing
+   rules are allowed. Subscription overrides retain their existing
+   absent-versus-empty semantics.
+2. For each group in order, then each subscription in order, encode the
+   ASCII tag `G` or `S`, four owner ID bytes and a u32 row count. An
+   empty panel has the nine-byte header and no rows.
+3. Each row starts with four ID bytes and a flag byte. Bit 7 marks enabled
+   rows. Bit 6 marks a non-empty name and is only valid for groups.
+   Bits 0–5 encode the type in append-only order. Values 1 through 8 are
+   domain, namespace, wildcard, regex, subnet, subnet6, domain-list and
+   namespace-list. Value 0 carries a literal type. Other codes are invalid.
+4. Each row ends with its name if present, its literal type if code 0 and
+   the rule or complete cached subscription source. These fields are
+   NUL-terminated UTF-8, at most 1 MiB each including the terminator.
+
+The decoded 64 MiB cap includes all settings and tables. At most 2,000,000
+rows fit across all panels. Bound the minimum bytes for structs, vector
+slots and strings to three eighths of physical RAM and, on load, half of
+MemAvailable when known. This early rejection cannot predict allocator,
+matcher, simultaneous generations, transient HTTP buffers or kernel memory.
+Do not change the network subscription, HTTP or ipset limits. See
+[manual conversion and rollback](../config-storage.md).

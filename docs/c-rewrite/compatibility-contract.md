@@ -16,6 +16,7 @@ Source: `config/config.go`, `config/app.go`, `config.go`
 | Contract | Detail | Test | C-verify |
 |---|---|---|---|
 | File location | `<AppStateDir>/config.yaml` (platform table in `constant/path_*.go`) | Gap | IT |
+| Configuration storage | New files use plain YAML. Existing gzip YAML and MTCFG1 tables retain their format on save, including settings replacement and pre-update saves. Offline conversion never overwrites a destination. See [format and limits](decisions.md#mtcfg1-file-layout). | test_rule_store, test_yamlio, test_settings | CT |
 | configVersion gate | must have prefix `0.` else load fails (`ErrConfigUnsupportedVersion`); missing file = OK (defaults) | Gap | DIFF |
 | Saved configVersion (D-99, supersedes D-98) | every build writes the fixed YAML format version `MT_CONFIG_VERSION` (`0.8.8`), independent of application/package version. Existing `0.*` files remain supported; the load gate and fields are unchanged | YAML roundtrip/rejection, production HTTP/settings save tests, real emulator upgrade/restart | UT+CT |
 | Overlay semantics | every present `app.*` scalar overrides the default; absent = keep default (pointer fields) | Gap | DIFF |
