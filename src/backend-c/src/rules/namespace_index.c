@@ -35,6 +35,7 @@ struct mt_namespace_index {
     uint32_t runs;
     uint32_t min_length;
     uint32_t crc;
+    uint8_t lower[MT_NAMESPACE_PREFIX_BYTES], upper[MT_NAMESPACE_PREFIX_BYTES];
     bool compact;
     size_t storage;
     const uint8_t *payload;
@@ -165,7 +166,10 @@ static bool check_records(mt_namespace_index_t *index, previous_t *prev, size_t 
          * the previous stem. All other comparisons share prefix bytes. */
         if (i && compare(prev->key + prefix, prev->length - prefix, p, tail) >= 0) { return false; }
         if (!extend(prev, prefix, p, tail) || !prev->labels[prev->length]) { return false; }
-        if (prev->length < index->min_length) { index->min_length = (uint32_t)prev->length; }
+        if (prev->length < index->min_length) {
+            if (index->min_length > MAX_NAME) { memcpy(index->lower, prev->key, sizeof(index->lower)); }
+            index->min_length = (uint32_t)prev->length;
+        }
         p += tail;
     }
     *cursor = p;
@@ -195,9 +199,11 @@ static bool validate(mt_namespace_index_t *index, size_t size)
 {
     previous_t prev = {0};
     const uint8_t *p = index->payload, *end = p + size;
-    index->min_length = MAX_NAME;
+    index->min_length = MAX_NAME + 1;
     if (!index->compact) {
-        return check_records(index, &prev, 0, index->count, NULL, &p, end) && p == end;
+        if (!check_records(index, &prev, 0, index->count, NULL, &p, end)) { return false; }
+        memcpy(index->upper, prev.key, sizeof(index->upper));
+        return p == end;
     }
     for (uint32_t i = 0; i < index->runs; i++) {
         if (end - p < 5 || p[0] >= MAX_NAME || end - p < 5 + p[0]) { return false; }
@@ -230,6 +236,7 @@ static bool validate(mt_namespace_index_t *index, size_t size)
             if (!check_records(index, &prev, stem, count, table, &p, end)) { return false; }
         }
     }
+    memcpy(index->upper, prev.key, sizeof(index->upper));
     return p == end;
 }
 
@@ -481,6 +488,17 @@ static bool contains(const mt_namespace_index_t *index, const uint8_t *key, size
     const uint8_t *p = index->payload + index->offsets[run];
     uint32_t count = index->count - run * RESTART;
     return scan_run(p, count, key, len);
+}
+
+bool mt_namespace_index_in_range(const mt_namespace_index_t *index,
+                                const uint8_t prefix[MT_NAMESPACE_PREFIX_BYTES])
+{
+    /* Every candidate suffix starts with these bytes in reversed order.
+     * A short entry may be followed by extra query labels, so use only
+     * bytes common to the length of every key, including that entry. */
+    size_t n = index->min_length;
+    if (n > MT_NAMESPACE_PREFIX_BYTES) { n = MT_NAMESPACE_PREFIX_BYTES; }
+    return memcmp(prefix, index->lower, n) >= 0 && memcmp(prefix, index->upper, n) <= 0;
 }
 
 bool mt_namespace_index_match(const mt_namespace_index_t *index, const char *name)

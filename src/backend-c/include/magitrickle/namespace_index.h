@@ -5,6 +5,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "magitrickle/err.h"
 
@@ -23,6 +24,13 @@ mt_err_t mt_namespace_index_reload(const char *path, mt_namespace_index_t *previ
 mt_namespace_index_t *mt_namespace_index_retain(mt_namespace_index_t *index);
 void mt_namespace_index_release(mt_namespace_index_t *index);
 size_t mt_namespace_index_count(const mt_namespace_index_t *index);
+
+/* Exclude unrelated ranges before searching several lists. Pass the first
+ * bytes of the byte-reversed, lowercase query. A positive result still
+ * requires the full dot-boundary lookup. */
+enum { MT_NAMESPACE_PREFIX_BYTES = 8 };
+bool mt_namespace_index_in_range(const mt_namespace_index_t *index,
+                                const uint8_t prefix[MT_NAMESPACE_PREFIX_BYTES]);
 
 /* ASCII case-insensitive exact name or dot-boundary suffix. */
 bool mt_namespace_index_match(const mt_namespace_index_t *index, const char *name);

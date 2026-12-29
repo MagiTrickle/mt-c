@@ -268,6 +268,11 @@ TEST compact_pages_roundtrip_and_validation(void)
     ASSERT_FALSE(mt_namespace_index_match(idx, "d"));
     ASSERT_FALSE(mt_namespace_index_match(idx, "000.d"));
     mt_namespace_index_release(idx);
+    /* With no last partial page the upper bound comes from a reference. */
+    ASSERT_EQ(MT_OK, load_version(rows, last, 1536, true, &idx));
+    ASSERT(mt_namespace_index_in_range(idx, (const uint8_t *)"c.511.ww"));
+    ASSERT_FALSE(mt_namespace_index_in_range(idx, (const uint8_t *)"d.000.ww"));
+    mt_namespace_index_release(idx);
     ASSERT_EQ(MT_ERR_LIMIT, load_version(rows, pos, 100000001u, true, &idx));
     ASSERT_EQ(MT_ERR_PROTO, load_version(rows, pos - 1, 1537, true, &idx));
     ASSERT_EQ(MT_ERR_PROTO, load_version(rows, pos, 1536, true, &idx));
@@ -558,6 +563,36 @@ TEST namespace_snapshot_ownership_and_priority(void)
     PASS();
 }
 
+TEST namespace_list_range_and_priority(void)
+{
+    /* Two eight-byte names sharing a compact stem. The other list has
+     * single-label names, including a one-byte upper bound. */
+    const uint8_t rows[] = "\2aa\0\0\0\0\0\0\0\0" "\0\6" "000000" "\0\6" "999999";
+    const uint8_t short_rows[] = "\0\1b\0\1z";
+    mt_namespace_index_t *wide, *other;
+    ASSERT_EQ(MT_OK, load_version(rows, sizeof(rows) - 1, 2, true, &wide));
+    ASSERT_EQ(MT_OK, load_records(short_rows, sizeof(short_rows) - 1, 2, &other));
+    ASSERT_FALSE(mt_namespace_index_in_range(wide, (const uint8_t *)"aa00000-"));
+    ASSERT_FALSE(mt_namespace_index_in_range(wide, (const uint8_t *)"aa99999a"));
+    const mt_id_t first = {{1}}, second = {{2}}, third = {{3}};
+    mt_matcher_t *matcher = mt_matcher_new();
+    ASSERT(matcher);
+    ASSERT_EQ(MT_OK, mt_matcher_add_namespace_list(matcher, wide, first));
+    ASSERT_EQ(MT_OK, mt_matcher_add_namespace_list(matcher, other, second));
+    ASSERT_EQ(MT_OK, mt_matcher_add_namespace_list(matcher, wide, third));
+    mt_namespace_index_release(wide);
+    mt_namespace_index_release(other);
+    const char *names[] = {"000000AA", "abc.999999aA", "B", "abc.def.Z"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
+        const mt_id_t *id = mt_matcher_find_rule(matcher, names[i]);
+        ASSERT(id && mt_id_equal(i < 2 ? first : second, *id));
+    }
+    ASSERT_FALSE(mt_matcher_match(matcher, "555555aa"));
+    ASSERT_FALSE(mt_matcher_match(matcher, "abc999999aa"));
+    mt_matcher_free(matcher);
+    PASS();
+}
+
 TEST namespace_list_identifiers(void)
 {
     mt_rule_t rule = {.type = MT_RULE_NAMESPACE_LIST};
@@ -587,6 +622,7 @@ int main(int argc, char **argv)
     RUN_TEST(large_namespace_generations_remain_independent);
     RUN_TEST(reload_unchanged_files_without_duplicate_storage);
     RUN_TEST(namespace_snapshot_ownership_and_priority);
+    RUN_TEST(namespace_list_range_and_priority);
     RUN_TEST(namespace_list_identifiers);
     RUN_TEST(full_and_partial_runs);
     RUN_TEST(variable_prefixes);
