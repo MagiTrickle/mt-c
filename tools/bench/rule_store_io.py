@@ -23,7 +23,26 @@ def digest(path):
     return result.digest()
 
 
-def compare(directory, binaries, collection, shape, count, trials, reload_live=False):
+def compare_responses(bench, config, cases, env, collection, shape, count, trials):
+    """Use a fresh process per encoder so the first peak does not affect the second."""
+    fields = ("rows", "hits", "misses", "peak_kib", "response_peak_kib",
+              "response_prepare_ns", "response_ns", "response_bytes", "response_crc32")
+    expected = None
+    for pair in range(1, trials + 1):
+        for mode in (("buffer", "stream") if pair % 2 else ("stream", "buffer")):
+            raw = subprocess.check_output([bench, config, cases], env=dict(env, BENCH_RESPONSE=mode))
+            sample = json.loads(raw)
+            signature = tuple(sample[key] for key in ("hits", "misses", "response_bytes", "response_crc32"))
+            if sample["rows"] != count or not sample["response_bytes"]:
+                raise ValueError(f"missing rows or empty response from {mode}")
+            if expected is not None and expected != signature:
+                raise ValueError(f"lookup or response mismatch for {collection}/{shape} in pair {pair}")
+            expected = signature
+            yield dict(collection=collection, shape=shape, pair=pair, mode=mode,
+                       **{key: sample[key] for key in fields})
+
+
+def compare(directory, binaries, collection, shape, count, trials, reload_live=False, responses=False):
     root = Path(directory)
     bench = binaries / "bench-rule-types"
     daemon = binaries / "magitrickled-c"
@@ -37,6 +56,18 @@ def compare(directory, binaries, collection, shape, count, trials, reload_live=F
     def convert(mode, source, dest):
         subprocess.run([daemon, "--convert-config", mode, source, dest], check=True)
 
+    env = os.environ.copy()
+    for key in ("BENCH_GROUP_ROWS", "BENCH_RESPONSE", "BENCH_RULES_ONLY", "QUERY_REPEATS",
+                "BENCH_IO", "BENCH_EXPORT", "BENCH_RELOAD"):
+        env.pop(key, None)
+    if responses:
+        # The large fixture fits the compact bound but exceeds the gzip YAML limit.
+        config = root / "compact"
+        convert("compact", seed, config)
+        seed.unlink()
+        yield from compare_responses(bench, config, cases, env, collection, shape, count, trials)
+        return
+
     formats = ["yaml", "gzip", "compact"]
     convert("yaml", seed, root / "yaml")
     seed.unlink()
@@ -48,9 +79,6 @@ def compare(directory, binaries, collection, shape, count, trials, reload_live=F
             raise ValueError(f"{mode} changed the canonical configuration")
         seed.unlink()
 
-    env = os.environ.copy()
-    for key in ("BENCH_GROUP_ROWS", "BENCH_RESPONSE", "QUERY_REPEATS", "BENCH_IO", "BENCH_EXPORT", "BENCH_RELOAD"):
-        env.pop(key, None)
     fields = ("load_ns", "build_ns", "save_ns", "load_peak_kib", "peak_kib", "hits", "misses")
     if reload_live:
         env["BENCH_RELOAD"] = "1"
@@ -79,17 +107,23 @@ def main():
     parser.add_argument("--bin", type=Path, default=Path(__file__).resolve().parents[2] / "src/backend-c/build/host")
     parser.add_argument("--rows", type=int, default=100000)
     parser.add_argument("--trials", type=int, default=3)
-    parser.add_argument("--reload", action="store_true", help="reload the active model and recheck DNS IDs")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--reload", action="store_true", help="reload the active model and recheck DNS IDs")
+    mode.add_argument("--responses", action="store_true",
+                      help="compare buffered and streamed API bytes, CPU time and peak RSS on compact input")
+    parser.add_argument("--collection", choices=("group", "subscription"), help="default is both")
     parser.add_argument("--shapes", nargs="+", default=["no-namespace", "mixed", "domain"],
                         choices=[*rule_types.TYPES, *rule_types.MIXTURES])
     args = parser.parse_args()
-    if args.trials < 1 or not 0 < args.rows <= 100000 or args.rows % 100:
-        parser.error("use positive trials and a multiple of 100 up to 100000 rows")
+    limit = 2_000_000 if args.responses and args.collection == "group" else 100_000
+    if args.trials < 1 or not 0 < args.rows <= limit or args.rows % 100:
+        parser.error(f"use positive trials and a multiple of 100 up to {limit} rows")
     writer = None
     for shape in args.shapes:
-        for collection in ("group", "subscription"):
+        for collection in ([args.collection] if args.collection else ("group", "subscription")):
             with TemporaryDirectory() as directory:
-                for row in compare(directory, args.bin, collection, shape, args.rows, args.trials, args.reload):
+                for row in compare(directory, args.bin, collection, shape, args.rows, args.trials,
+                                   args.reload, args.responses):
                     if not writer:
                         writer = csv.DictWriter(sys.stdout, fieldnames=row, lineterminator="\n")
                         writer.writeheader()

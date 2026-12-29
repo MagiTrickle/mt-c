@@ -81,6 +81,7 @@ jobs:
           python3 -B ../../tools/bench/tests/test_rule_store.py
           python3 -B ../../tools/bench/rule_store_io.py --rows 1000 --trials 1 --shapes router no-namespace
           python3 -B ../../tools/bench/rule_store_io.py --rows 1000 --trials 1 --shapes router no-namespace --reload
+          python3 -B ../../tools/bench/rule_store_io.py --rows 1000 --trials 1 --shapes router no-namespace --responses
       - name: Check platform payload isolation
         if: matrix.task == 'build-test'
         run: |
