@@ -273,13 +273,6 @@ static int bound_socket(int type, uint16_t *port)
     if (bind(fd, (struct sockaddr *)&address, length) || getsockname(fd, (struct sockaddr *)&address, &length)) { close(fd); return -1; }
     *port = ntohs(address.sin_port); return fd;
 }
-static uint16_t unused_port(void)
-{
-    uint16_t port = 0;
-    int fd = bound_socket(SOCK_STREAM, &port);
-    if (fd >= 0) { close(fd); }
-    return port;
-}
 static bool port_is_available(int type, uint16_t port)
 {
     int fd = socket(AF_INET, type, 0);
@@ -287,6 +280,26 @@ static bool port_is_available(int type, uint16_t port)
     struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     bool available = bind(fd, (struct sockaddr *)&address, sizeof(address)) == 0;
     close(fd); return available;
+}
+
+/* A configured port must survive an admin-only startup, recovery and
+ * rollback. Ports returned by bind(0) can be taken by the mock admin
+ * listener or a client connection before the proxy is started. Keep
+ * the fixed ports below Linux's default ephemeral range, check both
+ * DNS transports and advance even when the previous port is idle. */
+static uint16_t unused_port(void)
+{
+    enum { first = 12000, count = 18000 };
+    static unsigned int cursor;
+    if (!cursor) { cursor = first + (unsigned int)getpid() % count; }
+    for (unsigned int i = 0; i < count; ++i) {
+        uint16_t port = (uint16_t)cursor;
+        if (++cursor == first + count) { cursor = first; }
+        if (port_is_available(SOCK_STREAM, port) && port_is_available(SOCK_DGRAM, port)) {
+            return port;
+        }
+    }
+    return 0;
 }
 
 typedef struct dns_stub {
@@ -504,6 +517,7 @@ static harness_t *harness_start_config(uint16_t upstream, bool enabled_group, bo
     app->http_web.auth.enabled = auth;
     mt_strset(&app->http_web.host.address, "127.0.0.1"); app->http_web.host.port = ephemeral ? 0 : unused_port();
     mt_strset(&app->dns_proxy.host.address, "127.0.0.1"); app->dns_proxy.host.port = ephemeral ? 0 : unused_port();
+    if (!ephemeral && (!app->http_web.host.port || !app->dns_proxy.host.port)) { goto fail; }
     /* A dormant proxy upstream must never prevent an NFQUEUE startup. */
     mt_strset(&app->dns_proxy.upstream.address, mode == MT_DNS_MODE_NFQUEUE ? "unresolvable.invalid" : "127.0.0.1");
     app->dns_proxy.upstream.port = upstream;
@@ -1484,6 +1498,7 @@ TEST http_dns_ports_auth_and_web_disable_take_effect(void)
 {
     dns_stub_t stub; ASSERT(stub_start(&stub, 12)); harness_t *h = harness_start(stub.port, false); ASSERT(h);
     uint16_t old_web = h->config.app.http_web.host.port, web = unused_port(), dns = unused_port();
+    ASSERT(web && dns && web != dns);
     cJSON *snapshot = NULL, *ack = NULL, *response = NULL;
     ASSERT_EQ(200, request(old_web, "GET", "/api/v1/system/settings", NULL, &snapshot));
     cJSON *settings = item(snapshot, "settings");
@@ -1651,7 +1666,7 @@ TEST initial_routing_failure_keeps_updates_reachable_and_allows_settings_retry(v
 
 TEST initial_routing_recovery_preserves_web_authentication(void)
 {
-    /* The mock admin listener binds first and can take a port chosen by unused_port(). */
+    /* This case only needs the dynamically assigned recovery web port. */
     harness_t *h = harness_start_config(53, false, true, MT_DNS_MODE_PROXY, true, true); ASSERT(h);
     uint16_t web = h->daemon.ports.http; ASSERT(web != 0);
     cJSON *response = NULL;
