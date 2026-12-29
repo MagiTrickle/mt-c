@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "magitrickle/app.h"
 #include "magitrickle/hosts_app.h"
@@ -1560,6 +1561,9 @@ static mt_err_t daemon_apply_settings(struct daemon *d, mt_config_t *cfg,
  * to the running configuration. The new file must be a separate path. */
 static int check_config(int argc, char **argv)
 {
+    /* Only the count summary belongs on stdout. List loading and other
+     * diagnostics may include timestamps that differ between checks. */
+    mt_log_set_fd(STDERR_FILENO);
     if (argc != 3) {
         fprintf(stderr, "Usage: %s --check-config FILE\n", argv[0]);
         return 2;
@@ -1586,6 +1590,7 @@ static int check_config(int argc, char **argv)
 
 static int convert_config(int argc, char **argv)
 {
+    mt_log_set_fd(STDERR_FILENO);
     mt_config_format_t format;
     if (argc == 5 && !strcmp(argv[2], "compact")) { format = MT_CONFIG_COMPACT; }
     else if (argc == 5 && !strcmp(argv[2], "yaml")) { format = MT_CONFIG_YAML; }
@@ -1606,9 +1611,20 @@ int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--check-config")) { return check_config(argc, argv); }
     if (argc > 1 && !strcmp(argv[1], "--convert-config")) { return convert_config(argc, argv); }
-    if (argc > 1 && !strcmp(argv[1], "--version")) { printf("%s\n", MT_VERSION); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "--version")) { printf("%s\n", MT_VERSION); return 0; }
     const char *path = MT_CONFIG_PATH;
-    if (argc > 2 && !strcmp(argv[1], "--config")) { path = argv[2]; }
+    if (argc == 3 && !strcmp(argv[1], "--config") && argv[2][0] && strncmp(argv[2], "--", 2)) {
+        path = argv[2];
+    } else if (argc > 1) {
+        /* A misspelled offline command must never start another daemon. */
+        bool help = argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"));
+        fprintf(help ? stdout : stderr,
+                "Usage: %s [--config FILE]\n"
+                "       %s --check-config FILE\n"
+                "       %s --convert-config compact|yaml|gzip INPUT NEW-FILE\n"
+                "       %s --version\n", argv[0], argv[0], argv[0], argv[0]);
+        return help ? 0 : 2;
+    }
     MT_INFO("starting MagiTrickle daemon (C) version=%s", MT_VERSION);
     mt_sub_fetch_global_init();
     mt_config_t cfg;

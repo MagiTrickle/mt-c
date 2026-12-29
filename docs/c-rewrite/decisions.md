@@ -6231,6 +6231,12 @@ new paths start as plain YAML. Reject non-regular save targets, unknown
 binary versions and dangling configuration links instead of replacing
 a link, opening a FIFO or selecting fresh defaults.
 
+Run the daemon only without arguments or with one explicit `--config FILE`.
+An incomplete or misspelled offline command must exit with a usage error
+before creating listeners or changing network state. Provide `--help` for
+discovery. Offline diagnostics go to stderr so checks of the source and
+the converted file can compare their stdout counts even with local lists.
+
 Use the router's own binary for an explicit offline conversion. Publish
 only a fully written temporary file, using a same-directory hard link to
 create a new name without replacing an existing target. This operation

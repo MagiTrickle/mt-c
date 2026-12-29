@@ -40,6 +40,7 @@ class RuleStoreTest(unittest.TestCase):
         proc = subprocess.run([BINARY, "--convert-config", mode, src, dest],
                               capture_output=True, timeout=30)
         self.assertEqual(proc.returncode, 0 if success else 1, proc.stderr)
+        self.assertEqual(proc.stdout, b"")
         if success:
             self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
         self.assertFalse(list(self.root.glob("*.tmp.*")))
@@ -217,12 +218,28 @@ class RuleStoreTest(unittest.TestCase):
             proc = check(self.input)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             count = int(data.startswith(MAGIC))
-            self.assertIn(f"groups=1 rules={count} subscriptions=1 cached_rules={count}".encode(),
-                          proc.stdout)
+            self.assertEqual(proc.stdout,
+                             f"OK groups=1 rules={count} subscriptions=1 cached_rules={count}\n".encode())
             self.assertEqual(self.input.read_bytes(), data)
         self.input.write_bytes(store(body())[:-1])
-        self.assertEqual(check(self.input).returncode, 1)
+        invalid = check(self.input)
+        self.assertEqual(invalid.returncode, 1)
+        self.assertEqual(invalid.stdout, b"")
         self.assertEqual(list(self.root.iterdir()), [self.input])
+
+    def test_invalid_offline_invocations_never_fall_back_to_startup(self):
+        for args in (("--check-conf", self.input), ("--config",), ("--config", ""),
+                     ("--config", "--check-config"), ("--config", self.input, "--check-config"),
+                     ("--convert-config", "compact", self.input), ("--version", self.input)):
+            with self.subTest(args=args):
+                proc = subprocess.run([BINARY, *args], capture_output=True, timeout=10)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertEqual(proc.stdout, b"")
+                self.assertIn(b"Usage:", proc.stderr)
+        proc = subprocess.run([BINARY, "--help"], capture_output=True, check=True, timeout=10)
+        for arg in (b"--config", b"--check-config", b"--convert-config", b"--version"):
+            self.assertIn(arg, proc.stdout)
+        self.assertFalse(list(self.root.iterdir()))
 
 
 if __name__ == "__main__":
