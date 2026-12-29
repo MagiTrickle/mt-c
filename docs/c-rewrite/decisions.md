@@ -5993,6 +5993,25 @@ Other deferred operations keep their existing deadlines. Timeout or peer
 disconnect detaches the reply without cancelling an accepted update.
 The timer runs on the loop and cannot preempt a synchronous apply or save.
 
+## Finite responses containing large rule arrays
+
+Hold immutable row references, freeze override bytes and copy only the
+metadata needed to encode local list references. Count the escaped JSON
+bytes before sending headers. The loop emits at most 32 KiB per writable
+event with the same Content-Length and object fields as a buffered
+response. A slow peer, an intervening group edit or a failed write must
+never leave references to mutable request data. Drop all retained state
+on completion, timeout or disconnect. Across clients, cap the vector
+reservations at one quarter of the large allocation budget. The per-request
+staging check can impose a lower limit.
+
+Compute the opaque preview revision over the same canonical JSON chunks
+that make up the snapshot. When applying a metadata-only import, match
+the current subscription by both ID and URL, parse the requested settings
+and restore the shared row cache with the requested overrides. An explicit
+empty rules array still clears the cache. Validate the source indices
+against both subscription arrays before committing anything.
+
 As specified by D-66, persist only successful changed automatic refreshes.
 An attempted change can set the changed flag even after a failed rebuild
 restores the previous rules. Do not rewrite the file in that case.
@@ -6235,3 +6254,13 @@ after an in-place change so a failed publication cannot certify a stale
 snapshot. Continue to apply kernel routes and refresh sets. Publish the
 new TTL after the transaction succeeds even when the snapshot is retained.
 These are runtime ownership changes. The MTCFG1 bytes and API stay the same.
+
+### Repeated saves
+
+Before replacing a compact file, compare the full candidate with the
+existing decompressed stream, including the metadata, complete rows and
+end-of-stream checks. Only skip a rewrite for a stable regular file owned
+by the current user with mode 0600 and one link. Verify file identity,
+size and timestamps again at the original path. Keep the file and
+directory syncs. A change near the end costs an extra read, but identical
+saves avoid rewriting a potentially large file on flash.
