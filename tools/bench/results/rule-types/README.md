@@ -636,6 +636,33 @@ syntax retains the cost of scanning all expressions. Processing many
 unrelated names sharing a long literal ending can also put them into
 one bucket. Measure the actual rules before choosing a capacity.
 
+### Regexes in Router Emulator
+
+[router-regex-tail.csv](router-regex-tail.csv) covers 50,000 rows under a
+40 MiB process address-space limit. These are matcher calls inside the
+guest. The proxy and kernel tables are outside this measurement. Each
+process checks the selected IDs against the fixture while measuring the
+same queries repeatedly. Rotate the three binaries over three rounds.
+Use 2 passes for the regex baseline and 500 for each indexed variant,
+20 and 400 for mixed, 24 and 450 for the set without namespaces.
+
+The table gives median QEMU process CPU microseconds per lookup between
+the query markers, including other activity in the guest. SSH buffering,
+clock granularity and host contention affect short intervals. Use the
+measurements to compare large differences within a model. They cannot
+predict hardware DNS latency.
+
+| Router | Fixture | Baseline | Fold | Adaptive |
+| --- | --- | ---: | ---: | ---: |
+| KN-3812 | Regex group | 164,118 | 55 | 16 |
+| KN-3812 | Regex subscription | 340,882 | 72 | 16 |
+| KN-3812 | Mixed group | 1,058 | 92 | 48 |
+| KN-3812 | Group without namespaces | 1,389 | 74 | 43 |
+| KN-1910 | Regex group | 681,765 | 341 | 86 |
+| KN-1910 | Regex subscription | 160,000 | 155 | 93 |
+| KN-1910 | Mixed group | 3,174 | 417 | 130 |
+| KN-1910 | Group without namespaces | 1,504 | 177 | 159 |
+
 ## Router Emulator measurements with editable rules
 
 KN-3812 runs AArch64 with 497,616 KiB of reported RAM. KN-1910 runs
