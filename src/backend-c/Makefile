@@ -367,7 +367,7 @@ $(BUILDDIR)/tests/test_keenetic_policy_addresses: private TEST_WRAP := getifaddr
 $(BUILDDIR)/tests/test_large_subscriptions: private TEST_WRAP := mt_random_bytes
 $(BUILDDIR)/tests/test_ipset_nl_commands: private TEST_WRAP := \
     mnl_socket_open mnl_socket_bind mnl_socket_close mnl_socket_sendto mnl_socket_recvfrom
-$(BUILDDIR)/tests/test_profiles_reload: private TEST_WRAP := mt_ipset_nl_real_new
+$(BUILDDIR)/tests/test_profiles_reload: private TEST_WRAP := mt_ipset_nl_real_new mt_staging_budget
 $(BUILDDIR)/tests/test_profile_routes: private TEST_WRAP := mnl_socket_sendto
 $(BUILDDIR)/tests/test_rtnl_responses: private TEST_WRAP := mnl_socket_sendto mnl_socket_recvfrom
 $(BUILDDIR)/tests/test_route_recovery: private TEST_WRAP := \

@@ -11,6 +11,10 @@
 mt_ipset_nl_t *__wrap_mt_ipset_nl_real_new(void);
 mt_ipset_nl_t *__wrap_mt_ipset_nl_real_new(void) { return NULL; }
 
+static size_t staging_budget = SIZE_MAX;
+size_t __wrap_mt_staging_budget(void);
+size_t __wrap_mt_staging_budget(void) { return staging_budget; }
+
 static const char *original =
     "configVersion: 0.8\nprofiles: [{id: old, name: Old, interfaces: [tun0, tun1]}]\n"
     "groups: [{id: aabbccdd, name: Group, profile: old, enable: false, priority: 731}]\n"
@@ -289,9 +293,68 @@ TEST guarded_reload_preserves_bindings_and_rolls_back_both_registries(void) {
 }
 #endif
 
+TEST compact_reload_under_pressure_requires_the_same_published_snapshot(void) {
+    const char *text = "configVersion: 0.8\ngroups:\n"
+        "- {id: aabbccdd, name: G, enable: true, interface: blackhole, priority: 300, rules: ["
+        "{id: '12345678', type: domain, rule: a.test, enable: true}]}\n";
+    char dir[] = "/tmp/mt-reuse-XXXXXX", path[128];
+    ASSERT(mkdtemp(dir));
+    snprintf(path, sizeof(path), "%s/config.yaml", dir);
+    mt_config_t cfg;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, mt_config_load_buffer(&cfg, text, strlen(text)));
+    ASSERT_EQ(MT_OK, mt_config_export_file(&cfg, "0.8", path, MT_CONFIG_COMPACT));
+    mt_cache_t *cache = mt_cache_create(0); ASSERT(cache);
+    mt_dns_pipeline_t *p = mt_dns_pipeline_create(cache, 0, NULL, NULL); ASSERT(p);
+    mt_app_deps_t deps = {.cfg = &cfg, .cache = cache, .pipeline = p};
+    mt_app_t *app = mt_app_create(&deps); ASSERT(app);
+    mt_rule_t *first = cfg.groups[0]->rules[0];
+    uint64_t original_generation = mt_dns_pipeline_snapshot_generation(p);
+    staging_budget = sizeof(first) - 1;
+    ASSERT_EQ(MT_ERR_LIMIT, mt_app_reload_config(app, path));
+    staging_budget = sizeof(first);
+    ASSERT_EQ(MT_OK, mt_app_reload_config(app, path));
+    ASSERT(first == cfg.groups[0]->rules[0]);
+    ASSERT_EQ(0u, first->extra_refs);
+    ASSERT_EQ(original_generation, mt_dns_pipeline_snapshot_generation(p));
+
+    /* Every row is identical, but changing priority changes the DNS result
+     * order. Preserve the entire active registry when a second matcher
+     * cannot be admitted. */
+    mt_config_t edit;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&edit));
+    ASSERT_EQ(MT_OK, mt_config_load_buffer(&edit, text, strlen(text)));
+    edit.groups[0]->priority = 500;
+    ASSERT_EQ(MT_OK, mt_config_save_file(&edit, "0.8", path));
+    ASSERT_EQ(MT_ERR_LIMIT, mt_app_reload_config(app, path));
+    ASSERT_EQ(300, cfg.groups[0]->priority);
+    ASSERT_EQ(0u, first->extra_refs);
+    ASSERT_EQ(original_generation, mt_dns_pipeline_snapshot_generation(p));
+    mt_id_t gid, rid;
+    ASSERT(mt_dns_pipeline_match_name(p, "a.test", &gid, &rid));
+    ASSERT(mt_id_equal(rid, first->id));
+    staging_budget = SIZE_MAX;
+    ASSERT_EQ(MT_OK, mt_app_reload_config(app, path));
+    ASSERT_EQ(500, cfg.groups[0]->priority);
+    ASSERT(first == cfg.groups[0]->rules[0]);
+    ASSERT(mt_dns_pipeline_snapshot_generation(p) != original_generation);
+    edit.groups[0]->rules[0]->enable = false;
+    ASSERT_EQ(MT_OK, mt_config_save_file(&edit, "0.8", path));
+    staging_budget = sizeof(first);
+    ASSERT_EQ(MT_ERR_LIMIT, mt_app_reload_config(app, path));
+    ASSERT(mt_dns_pipeline_match_name(p, "a.test", &gid, &rid));
+    staging_budget = SIZE_MAX;
+    ASSERT_EQ(MT_OK, mt_app_reload_config(app, path));
+    ASSERT(!mt_dns_pipeline_match_name(p, "a.test", &gid, &rid));
+    mt_config_clear(&edit); mt_app_destroy(app); mt_config_clear(&cfg);
+    mt_dns_pipeline_destroy(p); mt_cache_destroy(cache);
+    ASSERT_EQ(0, unlink(path)); ASSERT_EQ(0, rmdir(dir)); PASS();
+}
+
 GREATEST_MAIN_DEFS();
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
+    RUN_TEST(compact_reload_under_pressure_requires_the_same_published_snapshot);
     RUN_TEST(invalid_direct_routes_cannot_be_saved_or_applied);
     RUN_TEST(prepared_apply_keeps_original_objects_until_persistence_succeeds);
 #ifdef MT_ENTWARE_KN

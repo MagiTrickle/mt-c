@@ -956,7 +956,8 @@ static mt_err_t parse_store_header(void *opaque, const char *yaml, size_t len, m
  * every panel and the gzip trailer before overlaying any active fields.
  * API buffers always retain the text grammar. */
 static mt_err_t read_config(yaml_document_t *doc, rows_t *rows, FILE *file,
-                            const char *buf, size_t len, bool *native_only)
+                            const char *buf, size_t len, bool *native_only,
+                            const mt_config_t *active, bool *require_snapshot_reuse)
 {
     if (file) {
         int first = fgetc(file);
@@ -965,7 +966,8 @@ static mt_err_t read_config(yaml_document_t *doc, rows_t *rows, FILE *file,
         if (first == (unsigned char)MT_STORE_MAGIC[0]) {
             *native_only = true;
             store_header_t header = {.doc = doc, .rows = rows};
-            mt_err_t err = mt_store_read(file, parse_store_header, &header);
+            mt_err_t err = mt_store_read(file, parse_store_header, &header,
+                                         active, require_snapshot_reuse);
             if (err != MT_OK && header.parsed) {
                 yaml_document_delete(doc);
                 clear_rows(rows);
@@ -992,11 +994,12 @@ static bool supported_keys(yaml_document_t *doc, node_t *map, const char *const 
 }
 
 static mt_err_t load_yaml(mt_config_t *cfg, FILE *file, const char *buf, size_t len,
-                          const mt_config_t *active, bool native_only)
+                          const mt_config_t *active, bool native_only, bool *require_snapshot_reuse)
 {
     yaml_document_t doc = {0};
     rows_t rows = {0};
-    mt_err_t err = read_config(&doc, &rows, file, buf, len, &native_only);
+    mt_err_t err = read_config(&doc, &rows, file, buf, len, &native_only,
+                               active, require_snapshot_reuse);
     if (err != MT_OK) { return err; }
     mt_hosts_config_t *hosts = &rows.data.hosts;
     mt_id_set_t group_ids = {0};
@@ -1201,7 +1204,7 @@ mt_err_t mt_config_load_buffer_replacement(mt_config_t *cfg, const char *buf, si
                                          const mt_config_t *active)
 {
     if (cfg == active) { return MT_ERR_INVAL; }
-    return load_yaml(cfg, NULL, buf, len, active, false);
+    return load_yaml(cfg, NULL, buf, len, active, false, NULL);
 }
 
 mt_err_t mt_config_load_file(mt_config_t *cfg, const char *path)
@@ -1210,8 +1213,9 @@ mt_err_t mt_config_load_file(mt_config_t *cfg, const char *path)
 }
 
 static mt_err_t load_file(mt_config_t *cfg, const char *path, const mt_config_t *active,
-                           bool converting)
+                           bool converting, bool *require_snapshot_reuse)
 {
+    if (require_snapshot_reuse) { *require_snapshot_reuse = false; }
     if (cfg == active) { return MT_ERR_INVAL; }
     FILE *file = fopen(path, "rb");
     if (!file) {
@@ -1221,14 +1225,20 @@ static mt_err_t load_file(mt_config_t *cfg, const char *path, const mt_config_t 
         if (errno == ENOENT && lstat(path, &st) != 0 && errno == ENOENT) { return MT_ERR_NOENT; }
         return MT_ERR_IO;
     }
-    mt_err_t err = load_yaml(cfg, file, NULL, 0, active, converting);
+    mt_err_t err = load_yaml(cfg, file, NULL, 0, active, converting, require_snapshot_reuse);
     fclose(file);
     return err;
 }
 
 mt_err_t mt_config_load_replacement(mt_config_t *cfg, const char *path, const mt_config_t *active)
 {
-    return load_file(cfg, path, active, false);
+    return load_file(cfg, path, active, false, NULL);
+}
+
+mt_err_t mt_config_load_for_reload(mt_config_t *cfg, const char *path,
+                                   const mt_config_t *active, bool *require_snapshot_reuse)
+{
+    return load_file(cfg, path, active, false, require_snapshot_reuse);
 }
 
 mt_err_t mt_config_convert_file(const char *input, const char *version,
@@ -1237,7 +1247,7 @@ mt_err_t mt_config_convert_file(const char *input, const char *version,
     mt_config_t cfg;
     mt_err_t err = mt_config_init_defaults(&cfg);
     if (err != MT_OK) { return err; }
-    err = load_file(&cfg, input, NULL, true);
+    err = load_file(&cfg, input, NULL, true, NULL);
     if (err == MT_OK) { err = mt_config_export_file(&cfg, version, output, format); }
     mt_config_clear(&cfg);
     return err;

@@ -31,9 +31,14 @@ mt_err_t mt_config_load_buffer(mt_config_t *cfg, const char *buf, size_t len);
 
 /* Missing file == MT_ERR_NOENT. The caller decides whether to keep defaults. */
 mt_err_t mt_config_load_file(mt_config_t *cfg, const char *path);
-/* Load into a distinct candidate. Only verified, unchanged local list
- * storage can be retained from the still-live configuration. */
+/* Load into a distinct candidate. Verified, unchanged local lists and
+ * immutable compact rows can be retained from the active configuration. */
 mt_err_t mt_config_load_replacement(mt_config_t *cfg, const char *path, const mt_config_t *active);
+/* The app can also stage a candidate above the ordinary staging budget
+ * when it can keep the current matcher. If the flag is set, the caller
+ * must reject any apply that would build a second snapshot. */
+mt_err_t mt_config_load_for_reload(mt_config_t *cfg, const char *path,
+                                   const mt_config_t *active, bool *require_snapshot_reuse);
 mt_err_t mt_config_load_buffer_replacement(mt_config_t *cfg, const char *buf, size_t len,
                                          const mt_config_t *active);
 

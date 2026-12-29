@@ -1483,11 +1483,17 @@ mt_err_t mt_app_prepare_import(mt_app_t *app, mt_config_t *candidate, const char
     return mt_config_load_buffer_replacement(candidate, text, strlen(text), app->cfg);
 }
 
+static mt_err_t apply_config(mt_app_t *app, mt_config_t *candidate, const char *path,
+                             const char *version, bool require_snapshot_reuse);
+
 mt_err_t mt_app_reload_config(mt_app_t *app, const char *path) {
     mt_config_t next = {0};
+    bool require_snapshot_reuse = false;
     mt_err_t err = mt_app_config_clone(&next.app, &app->cfg->app);
     if (err == MT_OK) { err = mt_config_clone_profiles(&next, app->cfg); }
-    if (err == MT_OK) { err = mt_config_load_replacement(&next, path, app->cfg); }
+    if (err == MT_OK) {
+        err = mt_config_load_for_reload(&next, path, app->cfg, &require_snapshot_reuse);
+    }
     if (err == MT_OK && !next.hosts.present) {
         if (next.app.dns_proxy.mode == MT_DNS_MODE_NFQUEUE && mt_hosts_config_active(&app->cfg->hosts)) {
             err = MT_ERR_INVAL;
@@ -1502,7 +1508,7 @@ mt_err_t mt_app_reload_config(mt_app_t *app, const char *path) {
         }
     }
     if (err != MT_OK) { mt_config_clear(&next); return err; }
-    return mt_app_apply_config(app, &next, NULL, NULL);
+    return apply_config(app, &next, NULL, NULL, require_snapshot_reuse);
 }
 
 /* Keep the existing link, kernel sets and guard installed across a reload.
@@ -1530,6 +1536,11 @@ static bool keep_reload_route(const mt_ruleset_deps_t *deps, const mt_config_t *
 
 mt_err_t mt_app_apply_config(mt_app_t *app, mt_config_t *candidate,
                               const char *path, const char *version) {
+    return apply_config(app, candidate, path, version, false);
+}
+
+static mt_err_t apply_config(mt_app_t *app, mt_config_t *candidate, const char *path,
+                             const char *version, bool require_snapshot_reuse) {
     if (!app || !candidate || candidate == app->cfg || (path && !version)) { return MT_ERR_INVAL; }
     /* Ownership moves even on failure, so every caller has one cleanup rule. */
     mt_config_t next = *candidate;
@@ -1603,6 +1614,10 @@ mt_err_t mt_app_apply_config(mt_app_t *app, mt_config_t *candidate,
         if (!subs[i]) { err = MT_ERR_NOMEM; goto done; }
     }
     if (app->pipeline && !can_reuse_snapshot(app, &next)) {
+        if (require_snapshot_reuse) {
+            MT_ERROR("Compact reload exceeds the model budget for rebuilding the DNS snapshot");
+            err = MT_ERR_LIMIT; goto done;
+        }
         snapshot = mt_ruleset_snapshot_build(&next);
         if (!snapshot) { err = MT_ERR_NOMEM; goto done; }
     }

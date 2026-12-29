@@ -156,6 +156,22 @@ TEST reload_unchanged_files_without_duplicate_storage(void)
     ASSERT(old[1]->namespace_index != next[1]->namespace_index);
     ASSERT(mt_namespace_index_match(old[1]->namespace_index, "foo.com"));
     ASSERT_FALSE(mt_namespace_index_match(old[1]->namespace_index, "zoo.com"));
+    /* Compact records are immutable, but their list files can change even
+     * when the owner, position and every field are still identical. */
+    char compact[64];
+    snprintf(compact, sizeof(compact), "%s/config.mtc", dir);
+    ASSERT_EQ(MT_OK, mt_config_export_file(&active, "0.8", compact, MT_CONFIG_COMPACT));
+    mt_config_t reread;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&reread));
+    ASSERT_EQ(MT_OK, mt_config_load_replacement(&reread, compact, &active));
+    mt_rule_t **stored = reread.groups[0]->rules;
+    ASSERT(stored[0] != old[0] && stored[1] != old[1]);
+    ASSERT(stored[0]->namespace_index == old[0]->namespace_index);
+    ASSERT(stored[1]->namespace_index != old[1]->namespace_index);
+    ASSERT(mt_namespace_index_match(stored[1]->namespace_index, "zoo.com"));
+    ASSERT(mt_namespace_index_match(old[1]->namespace_index, "foo.com"));
+    mt_config_clear(&reread);
+    ASSERT_EQ(0, unlink(compact));
     mt_config_clear(&active);
     ASSERT(mt_namespace_index_match(next[0]->namespace_index, "foo.com"));
     ASSERT_FALSE(mt_namespace_index_match(next[1]->namespace_index, "foo.com"));

@@ -221,6 +221,78 @@ TEST compact_cache_detaches_only_changed_rows(void)
     PASS();
 }
 
+TEST compact_reload_only_retains_identical_records_in_the_same_panel(void)
+{
+    const char *text =
+        "configVersion: 0.8\n"
+        "groups:\n"
+        "- id: '11111111'\n  rules:\n"
+        "  - {id: '01010101', type: domain, rule: a.test, enable: true}\n"
+        "  - {id: '02020202', type: domain, rule: b.test, enable: true}\n"
+        "  - {id: '03030303', type: domain, rule: c.test, enable: true}\n"
+        "  - {id: '04040404', type: domain, rule: d.test, enable: true}\n"
+        "- id: '22222222'\n  rules: [{id: '05050505', type: domain, rule: e.test, enable: true}]\n"
+        "subscriptions:\n"
+        "- id: '33333333'\n  overrides: [{rule: 'DOMAIN,x.test', enable: false}]\n  rules:\n"
+        "  - {id: '06060606', type: domain, rule: 'DOMAIN,x.test', enable: false}\n"
+        "  - {id: '07070707', type: domain, rule: 'DOMAIN,y.test', enable: true}\n";
+    char dir[] = "/tmp/mt-share-XXXXXX", path[128];
+    ASSERT(mkdtemp(dir));
+    snprintf(path, sizeof(path), "%s/config.yaml", dir);
+    mt_config_t edit, active, next;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&edit));
+    ASSERT_EQ(MT_OK, mt_config_load_buffer(&edit, text, strlen(text)));
+    ASSERT_EQ(MT_OK, mt_config_export_file(&edit, "0.8", path, MT_CONFIG_COMPACT));
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&active));
+    ASSERT_EQ(MT_OK, mt_config_load_file(&active, path));
+    mt_rule_t **old = active.groups[0]->rules;
+    mt_sub_rule_t **cache = active.subscriptions[0]->rules;
+    const char *types[] = { "domain", "domain", "namespace", "domain" };
+    const char *names[] = { "", "changed", "", "" };
+    const char *rules[] = { "a.test", "b.test", "c.test", "D.test" };
+    for (size_t i = 1; i < 4; i++) {
+        mt_rule_t *entry = mt_rule_new_fields(names[i], types[i], rules[i]);
+        ASSERT(entry);
+        entry->id = old[i]->id; entry->enable = true;
+        mt_rule_free(edit.groups[0]->rules[i]);
+        edit.groups[0]->rules[i] = entry;
+    }
+    edit.groups[1]->id.b[0]++;
+    edit.subscriptions[0]->rules[1]->id.b[0]++;
+    ASSERT_EQ(MT_OK, mt_config_save_file(&edit, "0.8", path));
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&next));
+    ASSERT_EQ(MT_OK, mt_config_load_replacement(&next, path, &active));
+    ASSERT(old[0] == next.groups[0]->rules[0]);
+    ASSERT_EQ(1u, old[0]->extra_refs);
+    for (size_t i = 1; i < 4; i++) { ASSERT(old[i] != next.groups[0]->rules[i]); }
+    ASSERT(active.groups[1]->rules[0] != next.groups[1]->rules[0]);
+    ASSERT(cache[0] == next.subscriptions[0]->rules[0]);
+    ASSERT(!cache[0]->enable);
+    ASSERT(cache[1] != next.subscriptions[0]->rules[1]);
+    mt_config_clear(&next);
+    ASSERT_EQ(0u, old[0]->extra_refs);
+    ASSERT_EQ(0u, cache[0]->extra_refs);
+    struct stat st;
+    ASSERT_EQ(0, stat(path, &st));
+    ASSERT_EQ(0, truncate(path, st.st_size - 1));
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&next));
+    ASSERT_EQ(MT_ERR_PROTO, mt_config_load_replacement(&next, path, &active));
+    mt_config_clear(&next);
+    ASSERT_EQ(0u, old[0]->extra_refs);
+    ASSERT_EQ(0u, cache[0]->extra_refs);
+    ASSERT_EQ(MT_OK, mt_config_save_file(&edit, "0.8", path));
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&next));
+    ASSERT_EQ(MT_OK, mt_config_load_replacement(&next, path, &active));
+    mt_config_clear(&active);
+    ASSERT_STR_EQ("a.test", next.groups[0]->rules[0]->rule);
+    ASSERT_STR_EQ("DOMAIN,x.test", next.subscriptions[0]->rules[0]->rule);
+    mt_config_clear(&next);
+    mt_config_clear(&edit);
+    ASSERT_EQ(0, unlink(path));
+    ASSERT_EQ(0, rmdir(dir));
+    PASS();
+}
+
 TEST compact_large_fields_truncation_and_failed_save_preserve_original(void)
 {
     char dir[] = "/tmp/mt-store-XXXXXX", path[128];
@@ -284,6 +356,7 @@ int main(int argc, char **argv)
     GREATEST_MAIN_BEGIN();
     RUN_TEST(compact_retains_profiles_hosts_and_platform_settings);
     RUN_TEST(compact_cache_detaches_only_changed_rows);
+    RUN_TEST(compact_reload_only_retains_identical_records_in_the_same_panel);
     RUN_TEST(compact_roundtrip_preserves_order_ids_flags_and_override_semantics);
     RUN_TEST(compact_large_fields_truncation_and_failed_save_preserve_original);
     GREATEST_MAIN_END();

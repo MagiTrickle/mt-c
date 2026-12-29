@@ -180,7 +180,9 @@ mt_err_t mt_store_write(gzFile out, const mt_config_t *cfg, const void *yaml, si
 typedef struct {
     mt_file_input_t input;
     size_t pos, end;
-    model_budget_t model;
+    model_budget_t model, staging;
+    const mt_group_t *old_group;
+    const mt_subscription_t *old_sub;
     unsigned char data[8192];
     mt_bytebuf_t name, type, rule;
 } store_reader_t;
@@ -231,6 +233,32 @@ static mt_err_t get_text(store_reader_t *r, mt_bytebuf_t *b, const char **out)
     }
 }
 
+/* Position is only a hint. Check every persisted field before taking a
+ * reference. Local lists always get a fresh row so prepare_lists can verify
+ * their files without changing a row still in use by the active config. */
+static mt_rule_t *matching_rule(const mt_group_t *old, size_t i, const unsigned char *buf,
+                                const char *name, const char *type, const char *rule)
+{
+    if (!old || i >= old->n_rules) { return NULL; }
+    mt_rule_t *x = old->rules[i];
+    if (!x || !x->inline_fields || x->extra_refs == UINT16_MAX ||
+        x->enable != ((buf[4] & ENABLED) != 0) || memcmp(x->id.b, buf, 4) != 0 ||
+        strcmp(x->type, type) != 0 || strcmp(x->rule, rule) != 0 ||
+        strcmp(x->name, name) != 0 || mt_rule_is_local_list(type)) { return NULL; }
+    return x;
+}
+
+static mt_sub_rule_t *matching_cache(const mt_subscription_t *old, size_t i,
+                                     const unsigned char *buf, const char *type, const char *rule)
+{
+    if (!old || i >= old->n_rules) { return NULL; }
+    mt_sub_rule_t *x = old->rules[i];
+    if (!x || !x->inline_fields || x->extra_refs == UINT16_MAX ||
+        x->enable != ((buf[4] & ENABLED) != 0) || memcmp(x->id.b, buf, 4) != 0 ||
+        strcmp(x->type, type) != 0 || strcmp(x->rule, rule) != 0) { return NULL; }
+    return x;
+}
+
 static mt_err_t get_row(store_reader_t *r, mt_group_t *g, mt_subscription_t *s)
 {
     unsigned char buf[5];
@@ -242,24 +270,39 @@ static mt_err_t get_row(store_reader_t *r, mt_group_t *g, mt_subscription_t *s)
     if (buf[4] & HAS_NAME) { err = get_text(r, &r->name, &name); }
     if (err == MT_OK && !code) { err = get_text(r, &r->type, &type); }
     if (err == MT_OK) { err = get_text(r, &r->rule, &rule); }
-    if (err == MT_OK) {
-        size_t bytes = ((buf[4] & HAS_NAME) ? r->name.len : 0) +
-                       (code ? 0 : r->type.len) + r->rule.len;
-        err = charge(&r->model, bytes);
-    }
+    if (err != MT_OK) { return err; }
+    size_t bytes = ((buf[4] & HAS_NAME) ? r->name.len : 0) +
+                   (code ? 0 : r->type.len) + r->rule.len;
+    err = charge(&r->model, bytes);
     if (err != MT_OK) { return err; }
     if (g) {
-        mt_rule_t *row = mt_rule_new_fields(name, type, rule);
-        if (!row) { return MT_ERR_NOMEM; }
-        memcpy(row->id.b, buf, 4);
-        row->enable = (buf[4] & ENABLED) != 0;
+        mt_rule_t *row = matching_rule(r->old_group, g->n_rules, buf, name, type, rule);
+        if (row) {
+            row->extra_refs++;
+        } else {
+            err = charge(&r->staging, bytes + (r->old_group ? sizeof(*row) : 0));
+            if (err != MT_OK) { return err; }
+            row = mt_rule_new_fields(name, type, rule);
+            if (!row) { return MT_ERR_NOMEM; }
+            memcpy(row->id.b, buf, 4);
+            row->enable = (buf[4] & ENABLED) != 0;
+        }
         err = mt_group_add_rule(g, row);
         if (err != MT_OK) { mt_rule_free(row); }
     } else {
-        mt_sub_rule_t *row = mt_cached_rule_new(type, rule);
-        if (!row) { return MT_ERR_NOMEM; }
-        memcpy(row->id.b, buf, 4);
-        row->enable = (buf[4] & ENABLED) != 0;
+        /* Overrides applied after decoding may still detach a cache row.
+         * Keep its full cost in both budgets even when sharing it now. */
+        err = charge(&r->staging, bytes);
+        if (err != MT_OK) { return err; }
+        mt_sub_rule_t *row = matching_cache(r->old_sub, s->n_rules, buf, type, rule);
+        if (row) {
+            row->extra_refs++;
+        } else {
+            row = mt_cached_rule_new(type, rule);
+            if (!row) { return MT_ERR_NOMEM; }
+            memcpy(row->id.b, buf, 4);
+            row->enable = (buf[4] & ENABLED) != 0;
+        }
         err = mt_subscription_add_rule(s, row);
         if (err != MT_OK) { mt_sub_rule_free(row); }
     }
@@ -276,6 +319,14 @@ static mt_err_t get_panel(store_reader_t *r, mt_group_t *g, mt_subscription_t *s
     uint32_t count = load32(buf + 5);
     err = charge_panel(&r->model, g != NULL, count);
     if (err != MT_OK) { return err; }
+    /* A candidate always needs its own vector. When an active group
+     * matches, account for new objects individually as we read them. */
+    if (g && r->old_group) {
+        err = charge(&r->staging, count * sizeof(*g->rules));
+    } else {
+        err = charge_panel(&r->staging, g != NULL, count);
+    }
+    if (err != MT_OK) { return err; }
     /* Grow only on successfully read records. Counts are untrusted. */
     for (uint32_t i = 0; i < count; i++) {
         err = get_row(r, g, s);
@@ -284,7 +335,8 @@ static mt_err_t get_panel(store_reader_t *r, mt_group_t *g, mt_subscription_t *s
     return err;
 }
 
-static mt_err_t read_body(store_reader_t *r, mt_store_header_fn parse, void *ctx)
+static mt_err_t read_body(store_reader_t *r, mt_store_header_fn parse, void *ctx,
+                          const mt_config_t *active)
 {
     unsigned char buf[4];
     mt_err_t err = get_bytes(r, buf, sizeof(buf));
@@ -301,10 +353,14 @@ static mt_err_t read_body(store_reader_t *r, mt_store_header_fn parse, void *ctx
     if (err == MT_OK) { err = check_owners(cfg); }
     if (err != MT_OK) { return err; }
     for (size_t i = 0; i < cfg->n_groups; i++) {
+        const mt_group_t *old = active && i < active->n_groups ? active->groups[i] : NULL;
+        r->old_group = old && mt_id_equal(old->id, cfg->groups[i]->id) ? old : NULL;
         err = get_panel(r, cfg->groups[i], NULL);
         if (err != MT_OK) { return err; }
     }
     for (size_t i = 0; i < cfg->n_subscriptions; i++) {
+        const mt_subscription_t *old = active && i < active->n_subscriptions ? active->subscriptions[i] : NULL;
+        r->old_sub = old && mt_id_equal(old->id, cfg->subscriptions[i]->id) ? old : NULL;
         err = get_panel(r, NULL, cfg->subscriptions[i]);
         if (err != MT_OK) { return err; }
     }
@@ -314,7 +370,8 @@ static mt_err_t read_body(store_reader_t *r, mt_store_header_fn parse, void *ctx
     return r->pos == r->end ? MT_OK : MT_ERR_PROTO;
 }
 
-mt_err_t mt_store_read(FILE *file, mt_store_header_fn parse, void *ctx)
+mt_err_t mt_store_read(FILE *file, mt_store_header_fn parse, void *ctx,
+                       const mt_config_t *active, bool *require_snapshot_reuse)
 {
     unsigned char magic[sizeof(MT_STORE_MAGIC) - 1];
     if (fread(magic, 1, sizeof(magic), file) != sizeof(magic) ||
@@ -323,13 +380,19 @@ mt_err_t mt_store_read(FILE *file, mt_store_header_fn parse, void *ctx)
     }
     store_reader_t *r = calloc(1, sizeof(*r));
     if (!r) { return MT_ERR_NOMEM; }
-    r->model.remaining = mt_staging_budget();
+    size_t staging = mt_staging_budget();
+    size_t full = require_snapshot_reuse && active ? mt_large_budget() : staging;
+    r->model.remaining = full;
+    r->staging.remaining = staging;
     mt_bytebuf_init_bounded(&r->name, MAX_FIELD);
     mt_bytebuf_init_bounded(&r->type, MAX_FIELD);
     mt_bytebuf_init_bounded(&r->rule, MAX_FIELD);
     mt_err_t err = mt_file_input_begin(&r->input, file, MT_CONFIG_GZIP_LIMIT);
     if (err == MT_OK && !r->input.gzip) { err = MT_ERR_PROTO; }
-    if (err == MT_OK) { err = read_body(r, parse, ctx); }
+    if (err == MT_OK) { err = read_body(r, parse, ctx, active); }
+    if (err == MT_OK && require_snapshot_reuse) {
+        *require_snapshot_reuse = full - r->model.remaining > staging;
+    }
     mt_err_t finish = mt_file_input_finish(&r->input, err == MT_OK);
     mt_bytebuf_free(&r->name);
     mt_bytebuf_free(&r->type);

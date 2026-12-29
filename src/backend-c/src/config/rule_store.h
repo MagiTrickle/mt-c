@@ -15,7 +15,8 @@
  * The caller owns all panels, including on a later error. */
 typedef mt_err_t (*mt_store_header_fn)(void *ctx, const char *yaml, size_t length,
                                         mt_config_t **panels);
-mt_err_t mt_store_read(FILE *file, mt_store_header_fn parse, void *ctx);
+mt_err_t mt_store_read(FILE *file, mt_store_header_fn parse, void *ctx,
+                       const mt_config_t *active, bool *require_snapshot_reuse);
 mt_err_t mt_store_write(gzFile out, const mt_config_t *cfg, const void *yaml, size_t length);
 
 #endif
