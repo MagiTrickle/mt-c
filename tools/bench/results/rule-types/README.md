@@ -381,6 +381,45 @@ and `BENCH_RESPONSE=stream` directly on `bench-rule-types CONFIG CASES`
 to reproduce its 183,800,569-byte payload. HTTP request limits still
 apply to imports and edits. The WebUI must hold the decoded array.
 
+### DNS during preparation of large HTTP responses
+
+[host-http-latency.csv](host-http-latency.csv) uses the
+[loopback server and client](../../http-latency/README.md) from `82697a9`.
+Link the same benchmark code with each backend and run the client with
+`--trials 1 --interval-ms 5` on the same two-million-row `router` file.
+Run one variant at a time. Rotate the starting variant for each of three
+rounds. The baseline is `b18b9cb`, incremental is `82697a9` and cached
+is `2a98bb1`. In each fresh server the rules request is cold, the groups
+request includes that same array and the snapshot adds a revision pass.
+The full responses, array hashes and snapshot revisions matched across
+all 27 transfers. The CSV records preparation and body phases separately.
+
+The table gives medians from the three rounds. Time to first byte (TTFB)
+is wall time. First batch CPU time measures the first event loop turn.
+The final two columns count probes that both started and finished during
+preparation. A preparation shorter than the probe interval can finish
+without a single probe.
+
+| Backend | Route | TTFB (ms) | First batch CPU (ms) | DNS | Short GETs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Baseline | Rules | 980.4 | 334.84 | 0 | 0 |
+| Incremental | Rules | 599.7 | 0.15 | 64 | 71 |
+| Cached | Rules | 1,021.7 | 0.12 | 74 | 94 |
+| Baseline | Groups | 726.9 | 265.56 | 0 | 0 |
+| Incremental | Groups | 752.6 | 0.15 | 84 | 93 |
+| Cached | Groups | 2.1 | 0.28 | 0 | 0 |
+| Baseline | Snapshot | 1,440.3 | 927.41 | 0 | 0 |
+| Incremental | Snapshot | 3,893.3 | 0.12 | 288 | 331 |
+| Cached | Snapshot | 2,265.9 | 0.14 | 188 | 219 |
+
+The cached groups request took two event loop batches to its header,
+down from 3,908. Sending the 183,800,686-byte body still took a median
+2.61 seconds on loopback. Snapshot preparation still visits every byte
+for the revision. Host load varied substantially with concurrent QEMU
+tests. Shorter individual batches help other clients even when the full
+transfer takes longer. Median process high-water RSS was 226.0 MiB at
+baseline, 211.2 MiB incremental and 210.9 MiB cached.
+
 ### Sizes of alternative rule encodings
 
 Run the size comparison on the host with Python 3.12.14 and zlib 1.3.2.
