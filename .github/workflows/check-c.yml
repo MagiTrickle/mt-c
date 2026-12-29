@@ -76,7 +76,7 @@ jobs:
         if: matrix.task == 'build-test' && matrix.variant == 'generic'
         working-directory: src/backend-c
         run: |
-          make -j"$(nproc)" CFLAGS_EXTRA=-Werror bench_rule_types
+          make -j"$(nproc)" CFLAGS_EXTRA=-Werror bench_rule_types bench_rule_cache bench_large_rules
           python3 -B ../../tools/bench/tests/test_rule_types.py
           python3 -B ../../tools/bench/tests/test_rule_store.py
           python3 -B ../../tools/bench/rule_store_io.py --rows 1000 --trials 1 --shapes router no-namespace

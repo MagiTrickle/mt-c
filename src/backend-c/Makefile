@@ -460,6 +460,12 @@ bench_rule_types: $(BUILDDIR)/bench-rule-types
 $(BUILDDIR)/bench-rule-types: ../../tools/bench/rule-types.c $(LIB_OBJS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIB_OBJS) $(LDLIBS) $(DEP_LIBS)
 
+.PHONY: bench_rule_cache
+bench_rule_cache: $(BUILDDIR)/bench-rule-cache
+# Includes ruleset.c for its private projection helpers. Never touches kernel sets.
+$(BUILDDIR)/bench-rule-cache: ../../tools/bench/rule-cache.c $(LIB_OBJS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(filter-out $(BUILDDIR)/src/netfilter/ruleset.o,$(LIB_OBJS)) $(LDLIBS) $(DEP_LIBS)
+
 .PHONY: bench_namespace_list
 bench_namespace_list: $(BUILDDIR)/bench-namespace-list
 $(BUILDDIR)/bench-namespace-list: ../../tools/bench/namespace-list.c $(LIB_OBJS)

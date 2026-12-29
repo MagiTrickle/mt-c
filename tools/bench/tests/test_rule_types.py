@@ -150,6 +150,38 @@ class RuleTypes(unittest.TestCase):
                             self.assertEqual(saved.read_bytes(), restored.read_bytes())
                             compact.unlink()
 
+    def test_cached_routes_and_shifted_subscription_refresh(self):
+        binaries = BENCH.parents[1] / "src/backend-c/build/host"
+        projection = binaries / "bench-rule-cache"
+        parser = binaries / "bench-large-rules"
+        if not projection.is_file() or not parser.is_file():
+            self.skipTest("build bench_rule_cache and bench_large_rules first")
+        with tempfile.TemporaryDirectory() as work:
+            source, cases, feed, shifted = (Path(work) / name for name in ("in", "cases", "feed", "new"))
+            for shape in fixture.MIXTURES:
+                counts = fixture.quantities(shape, 5000)
+                cases.write_text(capture(fixture.cases, counts, 0))
+                for kind in ("group", "subscription"):
+                    with self.subTest(shape=shape, kind=kind):
+                        source.write_text(capture(fixture.config, kind, counts, 0))
+                        result = json.loads(subprocess.check_output([projection, source, cases, "indexed"]))
+                        self.assertEqual(result["rows"], 5000)
+                        self.assertEqual(result["static4"], counts["subnet"])
+                        self.assertEqual(result["static6"], counts["subnet6"])
+                        self.assertGreater(result["dynamic"], 0)
+                feed.write_text(capture(fixture.config, "feed", counts, 0))
+                shifted.write_text(capture(fixture.config, "feed", counts, 1))
+                for mode in ("plain", "packed"):
+                    for target in (feed, shifted):
+                        with self.subTest(shape=shape, mode=mode, file=target.name):
+                            sample = json.loads(subprocess.check_output([parser, "fetch", mode, feed, target]))
+                            kept = 5000 if target == feed else 5000 - len(counts)
+                            self.assertEqual(sample["old"], 5000)
+                            self.assertEqual(sample["rows"], 5000)
+                            self.assertEqual(sample["changed"], int(target != feed))
+                            self.assertEqual(sample["kept"], kept)
+                            self.assertEqual(sample["shared"], kept if mode == "packed" else 0)
+
     def test_in_memory_groups_match_the_full_file(self):
         binary = BENCH.parents[1] / "src/backend-c/build/host/bench-rule-types"
         if not binary.is_file():
