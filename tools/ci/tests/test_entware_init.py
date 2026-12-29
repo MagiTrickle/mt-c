@@ -51,6 +51,10 @@ printf '4242\\n'
 [ "$1" = magitrickled ] || exit 2
 printf 'stop\\n' >> "$ENTWARE_INIT_TEST_ROOT/actions"
 [ "${ENTWARE_INIT_STOP_FAIL:-0}" = 1 ] && exit 1
+if [ -n "$ENTWARE_INIT_STOP_AT" ]; then
+    touch "$ENTWARE_INIT_TEST_ROOT/stopping"
+    exit 0
+fi
 rm -f "$ENTWARE_INIT_TEST_ROOT/running"
 ''',
             "magitrickled": '''#!/bin/sh
@@ -108,6 +112,10 @@ if [ -d "$ENTWARE_INIT_TEST_ROOT/fdinfo" ]; then
         printf 'Name: magitrickled\\nVmRSS:\\t %s kB\\n' "$((now * 128))" > "$ENTWARE_INIT_TEST_ROOT/status"
     fi
 fi
+if [ -f "$ENTWARE_INIT_TEST_ROOT/stopping" ] &&
+   [ "$(cat "$clock")" -ge "$ENTWARE_INIT_STOP_AT" ]; then
+    rm -f "$ENTWARE_INIT_TEST_ROOT/running" "$ENTWARE_INIT_TEST_ROOT/stopping"
+fi
 if [ -S "$ENTWARE_INIT_TEST_ROOT/pending.sock" ] &&
    [ "$(cat "$clock")" -ge "$ENTWARE_INIT_BIND_AT" ]; then
     mv "$ENTWARE_INIT_TEST_ROOT/pending.sock" "$ENTWARE_INIT_TEST_ROOT/routing.sock"
@@ -146,6 +154,7 @@ exec /bin/sleep 0.02
         self.env = dict(os.environ, ENTWARE_INIT_TEST_ROOT=str(self.directory))
         self.env.pop("MT_KN_EGRESS_GUARD", None)
         self.env.pop("ENTWARE_INIT_STOP_FAIL", None)
+        self.env.pop("ENTWARE_INIT_STOP_AT", None)
         self.env.pop("ENTWARE_INIT_READY_AT", None)
         self.env.pop("ENTWARE_INIT_CLOCK_STEP", None)
         self.env.pop("ENTWARE_INIT_DAEMON_FAIL", None)
@@ -232,6 +241,26 @@ exec /bin/sleep 0.02
         self.assertTrue((self.directory / "running").exists())
         self.assertIn("failed", result.stdout)
         self.assertNotIn("already running", result.stdout)
+        self.assertIn("cannot signal", result.stdout)
+        self.assertEqual(301, int((self.directory / "clock").read_text()))
+
+    def test_restart_waits_for_large_daemon_cleanup_before_starting(self):
+        self.env["ENTWARE_INIT_STOP_AT"] = "342"
+        self.env["ENTWARE_INIT_CLOCK_STEP"] = "3"
+        result, actions = self.restart(running=True)
+        self.assertEqual(0, result.returncode, result.stdout)
+        self.assertEqual(["stop", "start", "probe"], actions)
+        self.assertGreaterEqual(int((self.directory / "clock").read_text()), 342)
+
+    def test_accepted_signal_still_has_a_bounded_shutdown_deadline(self):
+        self.env["ENTWARE_INIT_STOP_AT"] = "392"
+        self.env["ENTWARE_INIT_CLOCK_STEP"] = "15"
+        result, actions = self.restart(running=True)
+        self.assertEqual(255, result.returncode, result.stdout)
+        self.assertIn("shutdown timed out after 90s", result.stdout)
+        self.assertEqual(["stop"], actions)
+        self.assertEqual(391, int((self.directory / "clock").read_text()))
+        self.assertTrue((self.directory / "running").exists())
 
     def test_successful_restart_stops_before_starting(self):
         result, actions = self.restart(running=True)

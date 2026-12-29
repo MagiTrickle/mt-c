@@ -8,6 +8,7 @@ DESC="MagiTrickle Daemon"
 PATH=/opt/sbin:/opt/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 STARTUP_TIMEOUT=180
 READY_TIMEOUT=60
+SHUTDOWN_TIMEOUT=90
 SOCKET_PATH=/opt/var/run/magitrickle.sock
 
 ACTION=$1
@@ -202,21 +203,22 @@ start() {
 
 stop() {
   echo -e -n "$ansi_white Shutting down $PROC... $ansi_std"
-  killall $PROC 2>/dev/null
-  COUNTER=0
-  LIMIT=10
-  while [ -n "`pidof $PROC`" -a "$COUNTER" -le "$LIMIT" ]; do
-    sleep 1;
-    COUNTER=`expr $COUNTER + 1`
-  done
-
-  if [ -n "`pidof $PROC`" ]; then
-    echo -e "            $ansi_red failed. $ansi_std"
+  # Large rule sets can take tens of seconds to release after SIGTERM.
+  # Do not start a second process or force-kill the old one mid-cleanup.
+  if ! killall "$PROC" 2>/dev/null && pidof "$PROC" >/dev/null 2>&1; then
+    echo -e "            $ansi_red failed: cannot signal $PROC. $ansi_std"
     return 255
-  else
-    echo -e "            $ansi_green done. $ansi_std"
-    return 0
   fi
+  stop_deadline=$(( $(get_uptime) + SHUTDOWN_TIMEOUT ))
+  while pidof "$PROC" >/dev/null 2>&1; do
+    if [ "$(get_uptime)" -ge "$stop_deadline" ]; then
+      echo -e "            $ansi_red failed: shutdown timed out after ${SHUTDOWN_TIMEOUT}s. $ansi_std"
+      return 255
+    fi
+    sleep 1
+  done
+  echo -e "            $ansi_green done. $ansi_std"
+  return 0
 }
 
 check() {

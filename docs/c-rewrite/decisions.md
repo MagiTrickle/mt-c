@@ -5881,11 +5881,27 @@ The normal initial load deadline is 180 seconds after launch.
 On a busy KN-1910, reading 100,000 exact domains from gzip YAML took
 long enough that the socket appeared after about 203 seconds. The same
 PID then reported HTTP 204. Sample the file offset of the new daemon's
-default configuration on Linux, starting one minute after launch. An
-increase between two samples at least 30 seconds apart grants one extra
-180-second window, bounded at 360 seconds total. Only the descriptor
-of the actual config qualifies. Unavailable fdinfo, an idle process
-and repeated status checks cannot buy extra time.
+default configuration on Linux every 15 seconds. An increase between
+two samples extends the deadline to 360 seconds from launch. Only the
+descriptor of the actual config qualifies. Missing fdinfo, an idle
+process and repeated status checks cannot buy extra time.
+
+On a loaded KN-3812 with two million editable rules, the config descriptor
+closed between the old samples at 60 and 90 seconds. Building the index
+then continued for several minutes. After a confirmed read, sample RSS
+from 240 seconds at intervals of at least 45 seconds. An increase of at
+least 2 MiB from a baseline of at least 32 MiB grants one last window
+ending 720 seconds from launch. A stationary index or a process growing
+without evidence of reading the configuration receives no such extension.
+
+Shutdown also takes time on this workload. The old daemon logged 40.5
+seconds from receipt of SIGTERM to service shutdown in an emulated
+KN-3812 package upgrade. Eleven polling iterations returned failure
+before cleanup finished. Wait for process exit for up to 90 seconds of
+system uptime after sending SIGTERM. Never force a kill or launch a
+second daemon while the old one is present. A failed signal with a
+live process fails the restart immediately.
+
 An additional stress test delayed exec by 70 s on a busy KN-3812 emulator.
 One run exceeded 120 s before a response and a second run succeeded.
 The margin applies only while a new process loads its initial state.
