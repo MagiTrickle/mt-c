@@ -715,6 +715,49 @@ TEST dns_stub_retries_cross_protocol_port_collision_without_leaking_sockets(void
     PASS();
 }
 
+TEST compact_file_survives_http_replacement_and_save(void)
+{
+    harness_t *h = harness_start_ports(53, true, true, MT_DNS_MODE_PROXY);
+    ASSERT(h);
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s.new", h->path);
+    ASSERT_EQ(MT_OK, mt_config_convert_file(h->path, MT_CONFIG_VERSION, tmp, MT_CONFIG_COMPACT));
+    ASSERT_EQ(0, rename(tmp, h->path));
+    uint16_t web = h->daemon.ports.http;
+    cJSON *response = NULL;
+    ASSERT_EQ(200, request(web, "GET", "/api/v1/system/config/snapshot", NULL, &response));
+    ASSERT(cJSON_ReplaceItemInObjectCaseSensitive(item(item(response, "config"), "app"),
+                                                 "logLevel", cJSON_CreateString("warn")));
+    char *body = cJSON_PrintUnformatted(response);
+    cJSON_Delete(response);
+    ASSERT(body);
+    int applied = request(web, "POST", "/api/v1/system/config/apply", body, &response);
+    free(body);
+    cJSON_Delete(response);
+    int saved = request(web, "POST", "/api/v1/system/config/save", NULL, &response);
+    cJSON_Delete(response);
+    char magic[8];
+    FILE *file = fopen(h->path, "rb");
+    ASSERT(file);
+    size_t bytes = fread(magic, 1, sizeof(magic), file);
+    fclose(file);
+    mt_config_t restored = {0};
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&restored));
+    mt_err_t loaded = mt_config_load_file(&restored, h->path);
+    harness_stop(h);
+    ASSERT_EQ(200, applied);
+    ASSERT_EQ(200, saved);
+    ASSERT_EQ(sizeof(magic), bytes);
+    ASSERT_EQ(0, memcmp(magic, "\211MTCFG1\n", sizeof(magic)));
+    ASSERT_EQ(MT_OK, loaded);
+    ASSERT_STR_EQ("warn", restored.app.log_level);
+    ASSERT_EQ(1u, restored.n_groups);
+    ASSERT_EQ(1u, restored.groups[0]->n_rules);
+    ASSERT_STR_EQ("example.test", restored.groups[0]->rules[0]->rule);
+    mt_config_clear(&restored);
+    PASS();
+}
+
 TEST major_release_keeps_http_saved_configuration_reloadable(void)
 {
     /* Both the DNS proxy and the mock admin listener bind before the web
@@ -1891,6 +1934,7 @@ int main(int argc, char **argv)
     mt_sub_fetch_global_init();
     RUN_TEST(dns_stub_retries_cross_protocol_port_collision_without_leaking_sockets);
     RUN_TEST(major_release_keeps_http_saved_configuration_reloadable);
+    RUN_TEST(compact_file_survives_http_replacement_and_save);
     RUN_TEST(projection_is_strict_and_preserves_hidden_settings);
     RUN_TEST(dns_transport_projection_accepts_legacy_clients_without_resetting_mode);
     RUN_TEST(dns_transport_projection_rejects_invalid_fields);

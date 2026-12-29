@@ -1552,8 +1552,56 @@ static mt_err_t daemon_apply_settings(struct daemon *d, mt_config_t *cfg,
     return daemon_start_recovery(d, cfg, path, settings, cache, &previous_upstream, &previous_ports);
 }
 
+/* Offline operation. No sockets, DNS hooks, network fetches or changes
+ * to the running configuration. The new file must be a separate path. */
+static int check_config(int argc, char **argv)
+{
+    if (argc != 3) {
+        fprintf(stderr, "Usage: %s --check-config FILE\n", argv[0]);
+        return 2;
+    }
+    mt_config_t cfg;
+    mt_err_t err = mt_config_init_defaults(&cfg);
+    if (err == MT_OK) {
+        err = mt_config_load_file(&cfg, argv[2]);
+        if (err == MT_OK) {
+            size_t rows = 0, cached = 0;
+            for (size_t i = 0; i < cfg.n_groups; i++) { rows += cfg.groups[i]->n_rules; }
+            for (size_t i = 0; i < cfg.n_subscriptions; i++) { cached += cfg.subscriptions[i]->n_rules; }
+            printf("OK groups=%zu rules=%zu subscriptions=%zu cached_rules=%zu\n",
+                   cfg.n_groups, rows, cfg.n_subscriptions, cached);
+        }
+        mt_config_clear(&cfg);
+    }
+    if (err != MT_OK) {
+        fprintf(stderr, "Cannot load configuration: %s\n", mt_err_str(err));
+        return 1;
+    }
+    return 0;
+}
+
+static int convert_config(int argc, char **argv)
+{
+    mt_config_format_t format;
+    if (argc == 5 && !strcmp(argv[2], "compact")) { format = MT_CONFIG_COMPACT; }
+    else if (argc == 5 && !strcmp(argv[2], "yaml")) { format = MT_CONFIG_YAML; }
+    else if (argc == 5 && !strcmp(argv[2], "gzip")) { format = MT_CONFIG_GZIP; }
+    else {
+        fprintf(stderr, "Usage: %s --convert-config compact|yaml|gzip INPUT NEW-FILE\n", argv[0]);
+        return 2;
+    }
+    mt_err_t err = mt_config_convert_file(argv[3], MT_CONFIG_VERSION, argv[4], format);
+    if (err != MT_OK) {
+        fprintf(stderr, "Cannot convert configuration: %s\n", mt_err_str(err));
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "--check-config")) { return check_config(argc, argv); }
+    if (argc > 1 && !strcmp(argv[1], "--convert-config")) { return convert_config(argc, argv); }
     if (argc > 1 && !strcmp(argv[1], "--version")) { printf("%s\n", MT_VERSION); return 0; }
     const char *path = MT_CONFIG_PATH;
     if (argc > 2 && !strcmp(argv[1], "--config")) { path = argv[2]; }

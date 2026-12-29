@@ -1,0 +1,234 @@
+#include "greatest.h"
+
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <zlib.h>
+
+#include "magitrickle/version.h"
+#include "magitrickle/yamlio.h"
+
+static const char magic[] = "\211MTCFG1\n";
+
+static bool is_compact(const char *path)
+{
+    FILE *fp = fopen(path, "rb");
+    char buf[sizeof(magic) - 1];
+    if (!fp) { return false; }
+    bool valid = fread(buf, 1, sizeof(buf), fp) == sizeof(buf) && !memcmp(buf, magic, sizeof(buf));
+    return fclose(fp) == 0 && valid;
+}
+
+TEST compact_retains_profiles_hosts_and_platform_settings(void)
+{
+    static const char text[] =
+        "configVersion: 0.8\n"
+#ifdef MT_ENTWARE_KN
+        "app: {keeneticPolicy: {enabled: true, policyId: Policy0, mode: exclude}}\n"
+#endif
+        "profiles: [{id: vpn, name: VPN, interfaces: [tun0, tun1]}]\n"
+        "groups: [{id: abcd0001, profile: vpn, rules: []}]\n"
+        "subscriptions: [{id: abcd0002, profile: vpn, url: 'https://example.test/list'}]\n"
+        "hosts:\n"
+        "  groups:\n"
+        "  - id: abcd0003\n    name: Hosts\n"
+        "    rules: [{id: abcd0004, type: domain, rule: foo.test, address: 192.0.2.1}]\n"
+        "  subscriptions:\n"
+        "  - id: abcd0005\n    name: Sub\n    url: 'https://example.test/hosts'\n"
+        "    rules: [{id: abcd0006, rule: foo.test, address: '2001:db8::1'}]\n"
+        "    overrides: [{rule: hidden.test, address: '192.0.2.1', enable: false}]\n";
+    char dir[] = "/tmp/mt-store-XXXXXX", path[128], linkpath[128];
+    ASSERT(mkdtemp(dir));
+    snprintf(path, sizeof(path), "%s/config.yaml", dir);
+    snprintf(linkpath, sizeof(linkpath), "%s/link", dir);
+    mt_config_t cfg, reloaded;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, mt_config_load_buffer(&cfg, text, strlen(text)));
+    ASSERT_EQ(MT_OK, mt_config_export_file(&cfg, MT_CONFIG_VERSION, path, MT_CONFIG_COMPACT));
+    ASSERT_EQ(0, symlink(path, linkpath));
+    ASSERT_EQ(MT_ERR_INVAL, mt_config_save_file(&cfg, MT_CONFIG_VERSION, linkpath));
+    struct stat st;
+    ASSERT_EQ(0, lstat(linkpath, &st));
+    ASSERT(S_ISLNK(st.st_mode));
+    ASSERT(is_compact(path));
+    ASSERT_EQ(0, unlink(linkpath));
+    ASSERT_EQ(0, mkfifo(linkpath, 0600));
+    ASSERT_EQ(MT_ERR_INVAL, mt_config_save_file(&cfg, MT_CONFIG_VERSION, linkpath));
+    ASSERT_EQ(0, lstat(linkpath, &st));
+    ASSERT(S_ISFIFO(st.st_mode));
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&reloaded));
+    ASSERT_EQ(MT_OK, mt_config_load_file(&reloaded, path));
+    ASSERT_EQ(1u, reloaded.n_profiles);
+    ASSERT_STR_EQ("tun0", reloaded.groups[0]->iface);
+    ASSERT_STR_EQ("vpn", reloaded.subscriptions[0]->profile);
+#ifdef MT_ENTWARE_KN
+    ASSERT(reloaded.app.keenetic_policy.enabled);
+    ASSERT_STR_EQ("Policy0", reloaded.app.keenetic_policy.policy_id);
+    ASSERT_EQ(MT_KN_POLICY_EXCLUDE, reloaded.app.keenetic_policy.mode);
+#endif
+    char *a, *b;
+    size_t na, nb;
+    ASSERT_EQ(MT_OK, mt_config_save_buffer(&cfg, MT_CONFIG_VERSION, &a, &na));
+    ASSERT_EQ(MT_OK, mt_config_save_buffer(&reloaded, MT_CONFIG_VERSION, &b, &nb));
+    ASSERT(strstr(b, "hidden.test"));
+    ASSERT_EQ(na, nb);
+    ASSERT_EQ(0, memcmp(a, b, na));
+    free(a);
+    free(b);
+    mt_config_clear(&reloaded);
+    mt_config_clear(&cfg);
+    ASSERT_EQ(0, unlink(linkpath));
+    ASSERT_EQ(0, unlink(path));
+    ASSERT_EQ(0, rmdir(dir));
+    PASS();
+}
+
+TEST compact_roundtrip_preserves_order_ids_flags_and_override_semantics(void)
+{
+    static const char text[] =
+        "configVersion: 0.8\n"
+        "groups:\n"
+        "- id: aabbccdd\n  name: Group\n  enable: true\n  rules:\n"
+        "  - {id: 'ff00aa00', type: domain, rule: 'MiXeD.Example', enable: true}\n"
+        "  - {id: '01020304', type: regex, name: 'Ряд 🐈', rule: 'a\\.?b$'}\n"
+        "  - {id: '01020305', type: 'extended', rule: \"a\\nb\", enable: false}\n"
+        "  - {id: '01020306', type: '', rule: ''}\n"
+        "- {id: '99665544', name: Empty, rules: []}\n"
+        "subscriptions:\n"
+        "- id: '10101010'\n  overrides: [{rule: sub.test, enable: false}]\n"
+        "  rules: [{id: '12345678', type: domain, rule: sub.test, enable: true}]\n"
+        "- id: '20202020'\n  overrides: []\n"
+        "  rules: [{id: '00000000', type: regex, rule: second.test, enable: false}]\n"
+        "- id: '30303030'\n"
+        "  rules: [{id: '12345678', type: regex, rule: one.test, enable: false},"
+        " {id: '11111111', type: domain, rule: one.test, enable: true}]\n";
+    char dir[] = "/tmp/mt-store-XXXXXX", path[128];
+    ASSERT(mkdtemp(dir));
+    snprintf(path, sizeof(path), "%s/config.yaml", dir);
+    mt_config_t cfg, loaded;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, mt_config_load_buffer(&cfg, text, strlen(text)));
+    ASSERT_EQ(MT_OK, mt_config_export_file(&cfg, MT_CONFIG_VERSION, path, MT_CONFIG_COMPACT));
+    ASSERT(is_compact(path));
+    struct stat st;
+    ASSERT_EQ(0, stat(path, &st));
+    ASSERT_EQ(0600, st.st_mode & 0777);
+    ASSERT_EQ(MT_ERR_EXIST, mt_config_export_file(&cfg, MT_CONFIG_VERSION, path, MT_CONFIG_YAML));
+    ASSERT(is_compact(path));
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&loaded));
+    ASSERT_EQ(MT_OK, mt_config_load_replacement(&loaded, path, &cfg));
+    ASSERT_EQ(2u, loaded.n_groups);
+    ASSERT_EQ(3u, loaded.n_subscriptions);
+    ASSERT_EQ(4u, loaded.groups[0]->n_rules);
+    ASSERT_EQ(0u, loaded.groups[1]->n_rules);
+    ASSERT(!loaded.subscriptions[0]->rules[0]->enable);
+    ASSERT(loaded.subscriptions[1]->rules[0]->enable);
+    ASSERT_STR_EQ("namespace", loaded.subscriptions[1]->rules[0]->type);
+    ASSERT_EQ(2u, loaded.subscriptions[2]->n_rules);
+    ASSERT(!loaded.subscriptions[2]->rules[0]->enable);
+    ASSERT(!loaded.subscriptions[2]->rules[1]->enable);
+    ASSERT_STR_EQ("regex", loaded.subscriptions[2]->rules[1]->type);
+    ASSERT_EQ(0x11, loaded.subscriptions[2]->rules[1]->id.b[0]);
+    ASSERT_STR_EQ("Ряд 🐈", loaded.groups[0]->rules[1]->name);
+    ASSERT_STR_EQ("a\nb", loaded.groups[0]->rules[2]->rule);
+    ASSERT_STR_EQ("extended", loaded.groups[0]->rules[2]->type);
+    char *a, *b;
+    size_t na, nb;
+    /* A legacy cache without overrides materializes first-occurrence
+     * overrides on its first save. Compare the two reloaded states. */
+    ASSERT_EQ(MT_OK, mt_config_save_buffer(&cfg, MT_CONFIG_VERSION, &a, &na));
+    mt_config_clear(&cfg);
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, mt_config_load_buffer(&cfg, a, na));
+    free(a);
+    ASSERT_EQ(MT_OK, mt_config_save_buffer(&cfg, MT_CONFIG_VERSION, &a, &na));
+    ASSERT_EQ(MT_OK, mt_config_save_buffer(&loaded, MT_CONFIG_VERSION, &b, &nb));
+    ASSERT_EQ(na, nb);
+    ASSERT_EQ(0, memcmp(a, b, na));
+    free(a);
+    free(b);
+    loaded.groups[0]->enable = false;
+    ASSERT_EQ(MT_OK, mt_config_save_file(&loaded, MT_CONFIG_VERSION, path));
+    ASSERT(is_compact(path));
+    mt_config_clear(&loaded);
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&loaded));
+    ASSERT_EQ(MT_OK, mt_config_load_file(&loaded, path));
+    ASSERT(!loaded.groups[0]->enable);
+    mt_config_clear(&loaded);
+    mt_config_clear(&cfg);
+    ASSERT_EQ(0, unlink(path));
+    ASSERT_EQ(0, rmdir(dir));
+    PASS();
+}
+
+TEST compact_large_fields_truncation_and_failed_save_preserve_original(void)
+{
+    char dir[] = "/tmp/mt-store-XXXXXX", path[128];
+    ASSERT(mkdtemp(dir));
+    snprintf(path, sizeof(path), "%s/config.yaml", dir);
+    mt_config_t cfg, readback;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    mt_group_t *g = mt_group_new();
+    ASSERT(g);
+    ASSERT_EQ(MT_OK, mt_config_add_group(&cfg, g));
+    g->enable = true;
+    size_t len = 65536;
+    char *str = malloc(len + 1);
+    ASSERT(str);
+    memset(str, 'a', len);
+    str[len] = '\0';
+    mt_rule_t *r = mt_rule_new_fields(str, str, str);
+    ASSERT(r);
+    ASSERT_EQ(MT_OK, mt_group_add_rule(g, r));
+    cfg.app.http_web.host.port = 54321;
+    ASSERT_EQ(MT_OK, mt_config_export_file(&cfg, MT_CONFIG_VERSION, path, MT_CONFIG_COMPACT));
+    pid_t child = fork();
+    ASSERT(child >= 0);
+    if (!child) {
+        struct rlimit limit = {16, 16};
+        if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &limit)) { _exit(2); }
+        cfg.app.http_web.host.port = 55555;
+        _exit(mt_config_save_file(&cfg, MT_CONFIG_VERSION, path) == MT_OK ? 1 : 0);
+    }
+    int status;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&readback));
+    ASSERT_EQ(MT_OK, mt_config_load_file(&readback, path));
+    ASSERT_EQ(54321, readback.app.http_web.host.port);
+    mt_rule_t *row = readback.groups[0]->rules[0];
+    ASSERT_STR_EQ(str, row->name);
+    ASSERT_STR_EQ(str, row->type);
+    ASSERT_STR_EQ(str, row->rule);
+    mt_config_clear(&readback);
+    free(str);
+    struct stat st;
+    ASSERT_EQ(0, stat(path, &st));
+    ASSERT_EQ(0, truncate(path, st.st_size - 3));
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&readback));
+    ASSERT_EQ(MT_ERR_PROTO, mt_config_load_replacement(&readback, path, &cfg));
+    ASSERT_EQ(8080, readback.app.http_web.host.port);
+    ASSERT_EQ(0u, readback.n_groups);
+    ASSERT_EQ(54321, cfg.app.http_web.host.port);
+    mt_config_clear(&readback);
+    mt_config_clear(&cfg);
+    ASSERT_EQ(0, unlink(path));
+    ASSERT_EQ(0, rmdir(dir));
+    PASS();
+}
+
+GREATEST_MAIN_DEFS();
+
+int main(int argc, char **argv)
+{
+    GREATEST_MAIN_BEGIN();
+    RUN_TEST(compact_retains_profiles_hosts_and_platform_settings);
+    RUN_TEST(compact_roundtrip_preserves_order_ids_flags_and_override_semantics);
+    RUN_TEST(compact_large_fields_truncation_and_failed_save_preserve_original);
+    GREATEST_MAIN_END();
+}

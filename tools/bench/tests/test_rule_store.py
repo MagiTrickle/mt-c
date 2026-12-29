@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Exercise the installed CLI contract and corrupt compact inputs."""
+
+import gzip
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+import unittest
+
+
+BINARY = Path(__file__).resolve().parents[3] / "src/backend-c/build/host/magitrickled-c"
+MAGIC = b"\x89MTCFG1\n"
+HEADER = (b"configVersion: 0.8.8\ngroups:\n- id: '12345678'\n  rules: []\n"
+          b"subscriptions:\n- id: 'abcdef00'\n  overrides: []\n  rules: []\n")
+GROUP = b"G\x12\x34\x56\x78" + struct.pack("<I", 1)
+SUB = b"S\xab\xcd\xef\x00" + struct.pack("<I", 1)
+DOMAIN = b"\xaa\xbb\xcc\xdd\x81MiXeD.example\x00"
+SOURCE = b"\x99\xaa\xbb\xcc\x81DOMAIN,feed.example\x00"
+
+
+def body(header=HEADER, group=GROUP + DOMAIN, sub=SUB + SOURCE):
+    return struct.pack("<I", len(header)) + header + group + sub
+
+
+def store(raw):
+    return MAGIC + gzip.compress(raw, compresslevel=1, mtime=0)
+
+
+@unittest.skipUnless(BINARY.is_file(), "build magitrickled-c first")
+class RuleStoreTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.input = self.root / "in"
+        self.output = self.root / "out"
+
+    def convert(self, src, dest, mode, success=True):
+        proc = subprocess.run([BINARY, "--convert-config", mode, src, dest],
+                              capture_output=True, timeout=30)
+        self.assertEqual(proc.returncode, 0 if success else 1, proc.stderr)
+        if success:
+            self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(list(self.root.glob("*.tmp.*")))
+
+    def test_independently_encoded_record_and_conversion(self):
+        self.input.write_bytes(store(body()))
+        self.convert(self.input, self.output, "yaml")
+        data = self.output.read_bytes()
+        for marker in (b"MiXeD.example", b"DOMAIN,feed.example", b"aabbccdd", b"99aabbcc"):
+            self.assertIn(marker, data)
+        previous = self.output
+        for name, mode in (("packed", "compact"), ("compressed", "gzip"),
+                           ("packed2", "compact"), ("restored", "yaml")):
+            current = self.root / name
+            self.convert(previous, current, mode)
+            if mode == "compact":
+                blob = current.read_bytes()
+                self.assertTrue(blob.startswith(MAGIC))
+                raw = gzip.decompress(blob[len(MAGIC):])
+                length = struct.unpack_from("<I", raw)[0]
+                self.assertEqual(raw[4 + length:], GROUP + DOMAIN + SUB + SOURCE)
+            if mode == "gzip":
+                self.assertEqual(gzip.decompress(current.read_bytes()), data)
+            previous = current
+        self.assertEqual(previous.read_bytes(), data)
+
+    def test_never_replaces_input_or_existing_output(self):
+        original = store(body())
+        self.input.write_bytes(original)
+        self.convert(self.input, self.input, "yaml", False)
+        self.assertEqual(self.input.read_bytes(), original)
+        self.output.write_bytes(b"keep")
+        self.convert(self.input, self.output, "gzip", False)
+        self.assertEqual(self.output.read_bytes(), b"keep")
+        self.output.unlink()
+        self.output.symlink_to(self.input)
+        self.convert(self.input, self.output, "yaml", False)
+        self.assertTrue(self.output.is_symlink())
+        self.assertEqual(self.input.read_bytes(), original)
+
+    def test_rejects_ambiguous_subscription_tables_on_read_and_write(self):
+        duplicate = HEADER + HEADER.split(b"subscriptions:\n")[1]
+        for source, mode in ((duplicate, "compact"),
+                             (store(body(header=duplicate, sub=(SUB + SOURCE) * 2)), "yaml")):
+            self.input.write_bytes(source)
+            self.convert(self.input, self.output, mode, False)
+            self.assertFalse(self.output.exists())
+            self.assertEqual(self.input.read_bytes(), source)
+
+    def test_non_keenetic_converter_never_drops_policy(self):
+        # build/host is the generic target in this job.
+        config = HEADER + b"app: {keeneticPolicy: {enabled: true, policyId: Policy0, mode: exclude}}\n"
+        for source in (config, gzip.compress(config), store(body(header=config))):
+            self.input.write_bytes(source)
+            self.convert(self.input, self.output, "compact", False)
+            self.assertFalse(self.output.exists())
+
+    def test_exact_metadata_and_field_boundaries(self):
+        limit = 8 * 1024 * 1024
+        header = HEADER + b"#" + b" " * (limit - len(HEADER) - 1)
+        text = b"z" * (1024 * 1024 - 1)
+        self.input.write_bytes(store(body(header=header, group=GROUP + DOMAIN[:5] + text + b"\0")))
+        self.convert(self.input, self.output, "yaml")
+        self.assertIn(text, self.output.read_bytes())
+
+    def test_invalid_input_never_produces_output(self):
+        good = store(body())
+        invalid = {
+            "missing": None,
+            "short magic": MAGIC[:-1],
+            "future version": MAGIC.replace(b"1", b"2") + good[len(MAGIC):],
+            "empty": MAGIC,
+            "uncompressed": MAGIC + body(),
+            "bad crc": good[:-8] + bytes([good[-8] ^ 1]) + good[-7:],
+            "truncated gzip": good[:-1],
+            "trailing bytes": good + b"extra",
+            "second gzip": good + gzip.compress(b""),
+            "extra decoded data": store(body() + b"\x00"),
+            "extra decoded block": store(body() + b"x" * 8192),
+            "empty metadata": store(body(b"")),
+            "metadata too big": store(struct.pack("<I", 8 * 1024 * 1024 + 1)),
+            "short metadata": store(struct.pack("<I", 300) + HEADER),
+            "missing panels": store(body(b"configVersion: 0.8.8\n", b"", b"")),
+            "inline rules": store(body(HEADER.replace(b"[]", b"[{rule: x}]", 1))),
+            "second document": store(body(HEADER + b"---\n{}\n")),
+            "duplicate groups": store(body(HEADER + b"groups: []\n")),
+            "alias": store(body(HEADER + b"a: &a x\nb: *a\n")),
+            "wrong owner": store(body(group=b"G\x00" + GROUP[2:] + DOMAIN)),
+            "wrong order": store(body(group=SUB + SOURCE, sub=GROUP + DOMAIN)),
+            "unknown type code": store(body(group=GROUP + DOMAIN[:4] + b"\xbf" + DOMAIN[5:])),
+            "name in feed": store(body(sub=SUB + SOURCE[:4] + b"\xc1name\x00" + SOURCE[5:])),
+            "excessive count": store(body(group=GROUP[:5] + struct.pack("<I", 2_000_001))),
+            "cumulative count": store(body(sub=SUB[:5] + struct.pack("<I", 2_000_000))),
+            "duplicate rule ID": store(body(group=GROUP[:5] + struct.pack("<I", 2) + DOMAIN * 2)),
+            "long string": store(body(group=GROUP + DOMAIN[:5] + b"a" * (1024 * 1024) + b"\0")),
+            "short row": store(body(sub=SUB + SOURCE[:4])),
+            "missing terminator": store(body()[:-1]),
+            "unicode surrogate": store(body(group=GROUP + DOMAIN[:5] + b"\xed\xa0\x80\0")),
+            "overlong encoding": store(body(group=GROUP + DOMAIN[:5] + b"\xc0\x80\0")),
+            "unicode range": store(body(group=GROUP + DOMAIN[:5] + b"\xf4\x90\x80\x80\0")),
+            "truncated unicode": store(body(group=GROUP + DOMAIN[:5] + b"\xf0\x90\0")),
+        }
+        for name, blob in invalid.items():
+            with self.subTest(name):
+                if blob is not None:
+                    self.input.write_bytes(blob)
+                self.convert(self.input, self.output, "yaml", False)
+                self.assertFalse(self.output.exists())
+
+    def test_incomplete_cli_does_not_start_daemon(self):
+        for args in [[], ["compact"], ["yaml", self.input], ["unknown", self.input, self.output]]:
+            result = subprocess.run([BINARY, "--convert-config", *args], capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(b"Usage", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_check_only_reports_decoded_counts_and_never_writes(self):
+        def check(*args):
+            return subprocess.run([BINARY, "--check-config", *args], capture_output=True, timeout=10)
+
+        self.assertEqual(check().returncode, 2)
+        self.assertEqual(check(self.input).returncode, 1)
+        self.assertEqual(check(self.input, self.output).returncode, 2)
+        self.input.symlink_to(self.output)
+        self.assertEqual(check(self.input).returncode, 1)
+        self.input.unlink()
+        for data in (store(body()), HEADER, gzip.compress(HEADER)):
+            self.input.write_bytes(data)
+            proc = check(self.input)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            count = int(data.startswith(MAGIC))
+            self.assertIn(f"groups=1 rules={count} subscriptions=1 cached_rules={count}".encode(),
+                          proc.stdout)
+            self.assertEqual(self.input.read_bytes(), data)
+        self.input.write_bytes(store(body())[:-1])
+        self.assertEqual(check(self.input).returncode, 1)
+        self.assertEqual(list(self.root.iterdir()), [self.input])
+
+
+if __name__ == "__main__":
+    unittest.main()

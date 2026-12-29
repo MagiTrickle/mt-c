@@ -23,6 +23,7 @@ typedef struct {
     yaml_event_t event;
     rows_t *rows;
     int next_scalar;
+    bool header;
 } reader_t;
 
 static void clear_rows(rows_t *rows)
@@ -152,6 +153,12 @@ static mt_err_t read_rows(reader_t *r, scope_t scope, bool overrides)
     yaml_document_t row = {0};
     mt_err_t err;
     while ((err = next_event(r)) == MT_OK && r->event.type != YAML_SEQUENCE_END_EVENT) {
+        /* A compact header contains only empty routing-rule sequences.
+         * Overrides and host records remain ordinary settings. */
+        if (r->header && !overrides && (scope == SCOPE_GROUPS || scope == SCOPE_SUBS)) {
+            err = MT_ERR_PROTO;
+            break;
+        }
         bool mapping = r->event.type == YAML_MAPPING_START_EVENT;
         if (!r->next_scalar || !mapping) {
             yaml_document_delete(&row);
@@ -270,6 +277,10 @@ static mt_err_t read_document(reader_t *r, yaml_document_t *doc)
     err = read_node(r, doc, &root, r->event.type == YAML_MAPPING_START_EVENT ? SCOPE_ROOT : SCOPE_OTHER, 0);
     if (err == MT_OK) { err = next_event(r); }
     if (err == MT_OK && r->event.type != YAML_DOCUMENT_END_EVENT) { return MT_ERR_PROTO; }
+    if (err == MT_OK && r->header) {
+        err = next_event(r);
+        if (err == MT_OK && r->event.type != YAML_STREAM_END_EVENT) { return MT_ERR_PROTO; }
+    }
     return err;
 }
 
@@ -278,7 +289,8 @@ static int read_yaml_file(void *source, unsigned char *data, size_t len, size_t 
     return mt_file_input_read(source, data, len, got) == MT_OK;
 }
 
-static mt_err_t parse_yaml(yaml_document_t *doc, rows_t *rows, FILE *file, const char *buf, size_t len)
+static mt_err_t parse_yaml(yaml_document_t *doc, rows_t *rows, FILE *file,
+                           const char *buf, size_t len, bool header)
 {
     fpos_t start;
     bool stream = !file || fgetpos(file, &start) == 0;
@@ -296,7 +308,7 @@ static mt_err_t parse_yaml(yaml_document_t *doc, rows_t *rows, FILE *file, const
         rows->hosts_budget = 2000000;
         mt_err_t err;
         if (stream) {
-            reader_t r = {.parser = &parser, .rows = rows};
+            reader_t r = {.parser = &parser, .rows = rows, .header = header};
             err = yaml_document_initialize(doc, NULL, NULL, NULL, 1, 1)
                 ? read_document(&r, doc) : MT_ERR_NOMEM;
             yaml_event_delete(&r.event);
@@ -326,6 +338,7 @@ static mt_err_t parse_yaml(yaml_document_t *doc, rows_t *rows, FILE *file, const
         clear_rows(rows);
         if (file && ferror(file)) { return MT_ERR_IO; }
         if (err != MT_ERR_AGAIN) { return err; }
+        if (header) { return MT_ERR_PROTO; }
         if (file && fsetpos(file, &start)) { return MT_ERR_IO; }
         memset(rows, 0, sizeof(*rows));
         stream = false;

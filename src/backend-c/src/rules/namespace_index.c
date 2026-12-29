@@ -50,18 +50,8 @@ static atomic_size_t live_bytes;
 
 static size_t index_budget(void)
 {
-    /* The format allows two generations up to 64 MiB apiece. Even the
-     * first could displace the OS on small routers. Reserve at least 5/8
-     * of physical RAM for the kernel, other services and regular rules. */
-#ifdef _SC_PHYS_PAGES
-    long pages = sysconf(_SC_PHYS_PAGES);
-    long bytes = sysconf(_SC_PAGESIZE);
-    if (pages > 0 && bytes > 0 && (uint64_t)pages <= UINT64_MAX / (uint64_t)bytes) {
-        uint64_t cap = (uint64_t)pages * (uint64_t)bytes / 8 * 3;
-        if (cap < INDEX_BUDGET) { return (size_t)cap; }
-    }
-#endif
-    return INDEX_BUDGET;
+    size_t cap = mt_large_budget();
+    return cap < INDEX_BUDGET ? cap : INDEX_BUDGET;
 }
 
 static bool reserve_storage(size_t size)

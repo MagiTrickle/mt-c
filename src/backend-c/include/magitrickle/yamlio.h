@@ -25,7 +25,7 @@
  * modified — mirroring Go's LoadConfig, callers treat it as poisoned. */
 mt_err_t mt_config_load_buffer(mt_config_t *cfg, const char *buf, size_t len);
 
-/* The limit applies symmetrically to the decoded YAML on gzip load/save.
+/* The limit applies symmetrically to the decoded gzip stream (text or compact).
  * New files and plain YAML retain their original format. */
 #define MT_CONFIG_GZIP_LIMIT ((size_t)64 * 1024 * 1024)
 
@@ -45,7 +45,18 @@ mt_err_t mt_config_save_buffer(const mt_config_t *cfg, const char *version,
 /* Same field traversal as YAML, directly into a caller-owned JSON tree. */
 mt_err_t mt_config_save_json(const mt_config_t *cfg, const char *version, cJSON **out);
 
-/* Atomic write to path (0600), preserving gzip when already in use. */
+typedef enum {
+    MT_CONFIG_YAML, MT_CONFIG_GZIP, MT_CONFIG_COMPACT
+} mt_config_format_t;
+
+/* Offline conversion writes a new 0600 file. Never replace an existing
+ * destination, even when it names the input or appears during conversion. */
+mt_err_t mt_config_export_file(const mt_config_t *cfg, const char *version,
+                               const char *path, mt_config_format_t format);
+mt_err_t mt_config_convert_file(const char *input, const char *version,
+                                const char *output, mt_config_format_t format);
+
+/* Atomic write to path (0600), preserving the existing on-disk format. */
 mt_err_t mt_config_save_file(const mt_config_t *cfg, const char *version,
                              const char *path);
 
