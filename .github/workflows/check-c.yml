@@ -77,6 +77,11 @@ jobs:
         working-directory: src/backend-c
         run: |
           make -j"$(nproc)" CFLAGS_EXTRA=-Werror bench_rule_types bench_rule_cache bench_large_rules
+          python3 -B ../../tools/test_compile_cidr.py
+          printf '%s\n' 192.0.2.0/25 192.0.2.128/25 192.0.2.7 2001:db8::/64 2001:db8:0:1::/64 |
+            python3 -B ../../tools/compile_cidr.py - "$RUNNER_TEMP/prefixes.txt"
+          build/host/bench-large-rules fetch packed "$RUNNER_TEMP/prefixes.txt" "$RUNNER_TEMP/prefixes.txt" |
+            python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["old"]==r["rows"]==r["kept"]==3 and not r["changed"]'
           python3 -B ../../tools/bench/tests/test_rule_types.py
           python3 -B ../../tools/bench/tests/test_rule_store.py
           python3 -B ../../tools/bench/rule_store_io.py --rows 1000 --trials 1 --shapes router no-namespace

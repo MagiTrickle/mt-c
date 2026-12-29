@@ -621,6 +621,45 @@ For example, two million editable rows at the no-namespace ratio would
 require 200,000 IPv4 and 100,000 IPv6 networks in one group. The
 in-memory test cannot demonstrate that those kernel sets would fit.
 
+### Preprocessing adjacent networks
+
+[host-cidr.csv](host-cidr.csv) isolates the 300,000 permanent networks
+from the two-million-row `no-namespace` fixture. The generator emits
+contiguous IPv4 /29s and IPv6 /64s. For one policy, the union of those
+addresses fits in 6 + 6 prefixes. Advancing both ranges by one row changes
+their alignment and yields 23 + 22. Both runs checked each family's first
+and last addresses, continuity, and the number of unique source prefixes.
+Importing the result twice retained every ID and shared every row. Input
+bytes include the type labels only in the second run.
+
+Run at the repository root with fresh output paths.
+
+```sh
+make -C src/backend-c bench_large_rules
+for first in 0 1; do
+  PYTHONPATH=tools/bench python3 - "$first" > "networks-$first.txt" <<'PY'
+import sys, rule_types as rt
+first = int(sys.argv[1])
+counts = rt.quantities('no-namespace', 2000000)
+for kind in ('subnet', 'subnet6'):
+    for i in range(first, first + counts[kind]):
+        print((rt.TYPES[kind] + ',' if first else '') + rt.pattern(kind, i))
+PY
+  file="compiled-$first.txt"
+  python3 tools/compile_cidr.py "networks-$first.txt" "$file"
+  wc -c "networks-$first.txt" "$file"
+  src/backend-c/build/host/bench-large-rules fetch packed "$file" "$file"
+done
+```
+
+The [offline compiler](../../../../docs/ruleset-import.md#preparing-a-cidr-subscription)
+produces a new subscription. It changes individual identities and cannot
+carry over overrides. It keeps IPv4 /32 and IPv6 /128 keys distinct. A
+separate fixture of 65,536 IPv4 hosts and 34,464 IPv6 hosts retained
+100,000 rows. Increasing the IPv4 set to 65,537 or feeding 50,000 IPv4 and
+50,001 IPv6 hosts failed without publishing output. Allow additional space
+for DNS answers in live sets.
+
 ## Combining exact names with editable rules
 
 This fixture uses no namespace or namespace-list rules. It combines

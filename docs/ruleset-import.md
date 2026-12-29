@@ -132,6 +132,40 @@ YAML/JSON, MRS/SRS or nested rule providers. `GEOIP`, `GEOSITE`, process rules,
 ASN rules and logical rules are skipped, not approximated or executed.
 See [mihomo-rule-coverage.md](mihomo-rule-coverage.md).
 
+## Preparing a CIDR subscription
+
+If a provider lists many adjacent subnets with the same routing policy,
+combine them on a computer before serving a **new** subscription.
+Use Python 3.8+ with `sqlite3` and a filesystem that supports hard links.
+The temporary sort index uses disk space in the output directory. No
+Python or SQLite installation is needed on the router.
+
+```sh
+python3 tools/compile_cidr.py networks.txt feed.txt
+```
+
+Use `-` for standard input. Supply either one address or CIDR per line, or
+typed lines such as `IP-CIDR,192.0.2.0/25` and `IP-CIDR6,2001:db8::/64`.
+Empty lines and whole-line comments starting with `#`, `;` or `//` are
+ignored. Mixed formats, host bits in a network address, modifiers, extra
+fields and unknown types cause an error. The command never overwrites a file.
+
+For example, `192.0.2.0/25` and `192.0.2.128/25` become
+`IP-CIDR,192.0.2.0/24`. Gaps are preserved. The tool retains every distinct
+`/32` and `/128`, even inside a network, since timed DNS updates can touch
+those keys. A default route takes two `/1` entries in the kernel.
+
+Serve the resulting text at your own subscription URL and regenerate it
+when the source changes. Keep policies in separate files. Use only active
+entries with no individual overrides. Aggregation changes the source keys
+and order, so existing rule IDs and exceptions cannot be transferred.
+Keep the original list for edits. Check the resulting policy before use.
+
+The output must fit 100,000 subscription rows and 65,536 entries per
+address family. Other rules and dynamic DNS entries in the same set also
+need capacity. Leave room for these when sizing the feed. Scattered
+addresses may give no reduction at all.
+
 ## Tests
 
 C regression tests cover the typed parser, literal-dot keywords, case folding,
