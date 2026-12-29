@@ -104,6 +104,31 @@ The group and subscription YAML took 2,290,566 and 2,251,887 bytes
 respectively. The opt-in gzip setting keeps those other fields and
 allows recovery with a standard decompressor.
 
+### Other compression choices
+
+[Host compression measurements](compression.csv) compare complete files in
+bytes. For the 100k scatter group, Zstandard level 1 took 1,545,128 bytes
+and gzip level 1 took 2,290,566. For the real domain index Zstandard
+level 1 took 4,859,141 bytes and the compiler's gzip level 6 took 4,502,062.
+Zstandard level 9 reduced this to 4,109,392. Savings depend on the input
+and the compression settings. Both clean router installations already had
+zlib-ng 2.3.3. Neither included libzstd or liblzma. The Entware feed listed
+libzstd 1.5.7-1 packages of 302,390 bytes on AArch64 and 356,915 on MIPSel.
+These are download sizes. A different codec would also require its own
+decoder memory and installed space. Only gzip is supported in this change.
+
+To reproduce on a computer, use the four complete YAML fixtures from
+`codec-check.py` and the decoded `--compact` files for the 1M real, 2M
+diverse, 2M scatter and 100M shared sets. Keep the 20-byte header. For
+each input compare the following outputs and verify that each decompresses
+to the input bytes. Measurements used Python 3.12.14 and zlib 1.3.2.
+
+- Use `gzip.compress(data, compresslevel=level, mtime=0)` at levels 1, 6, 9.
+- Pipe the input to `zstd -q --single-thread -c -1` and repeat with
+  `-3` and `-9` using Zstandard 1.5.7. Use stdin without a size hint.
+- Use `lzma.compress(data, preset=level)` at levels 0 and 1 with
+  liblzma 5.8.1 and the default XZ container.
+
 ## Staging only the changed ranges
 
 [File measurements](parts.csv) cover three consecutive windows of two
@@ -226,6 +251,19 @@ Compile once with default options and once with `--compact`. Run
 two must match both indexes. For the other two the answers must agree,
 since some prefixed names are themselves valid entries. The compact
 compiler removes 46,984 names already covered by a parent in the same list.
+
+[Controlled deletions](corpus-updates.csv) use the same million source
+lines. Compile the original with `--compact --parts 8`. Prepare two new
+inputs with `awk 'NR != 1000'` and `awk 'NR % 1000 != 0'` on the extracted
+file in its original order. Compile each with `--compact --previous`
+pointing to the original build directory. This is a simulation of edits
+to real names. It does not measure the daily change rate of the feed.
+
+Removing line 1,000 changed one file of 558,680 bytes. Removing every
+thousandth line changed all eight files. The latter update needed another
+4,502,483 bytes in files and 7,745,352 bytes in indexes. A small edit count
+can therefore require space for an entire second generation. Use the
+compiler's `To stage` result for the actual update.
 
 ## DNS and reload checks in Router Emulator
 
