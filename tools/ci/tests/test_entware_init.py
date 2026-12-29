@@ -96,6 +96,10 @@ exec "$@"
             "sleep": '''#!/bin/sh
 clock="$ENTWARE_INIT_TEST_ROOT/clock"
 printf '%s\\n' "$(( $(cat "$clock") + ${ENTWARE_INIT_CLOCK_STEP:-1} ))" > "$clock"
+if [ -S "$ENTWARE_INIT_TEST_ROOT/pending.sock" ] &&
+   [ "$(cat "$clock")" -ge "$ENTWARE_INIT_BIND_AT" ]; then
+    mv "$ENTWARE_INIT_TEST_ROOT/pending.sock" "$ENTWARE_INIT_TEST_ROOT/routing.sock"
+fi
 # The regression reproducer can stop the daemon while the former detached
 # boot worker sleeps, then release its next iteration without a timing race.
 if [ "${ENTWARE_INIT_HOLD_RETRY_SLEEP:-0}" = 1 ] && [ "$1" = 5 ]; then
@@ -418,6 +422,31 @@ exec /bin/sleep 0.02
         self.assertIn("routing readiness timed out after 60s", result.stdout)
         self.assertEqual(1, actions.count("start"))
         self.assertEqual(436, int((self.directory / "clock").read_text()))
+
+    def test_socket_at_last_startup_poll_gets_time_to_answer(self):
+        self.socket_path.rename(self.directory / "pending.sock")
+        self.env["ENTWARE_INIT_CLOCK_STEP"] = "15"
+        self.env["ENTWARE_INIT_BIND_AT"] = "481"
+        self.env["ENTWARE_INIT_SOCKET_AT"] = "496"
+        self.env["ENTWARE_INIT_READY_AT"] = "511"
+        result, actions = self.restart(running=False)
+        self.assertEqual(0, result.returncode, result.stdout)
+        self.assertEqual(1, actions.count("start"))
+        self.assertEqual(3, actions.count("probe"))
+        self.assertEqual(511, int((self.directory / "clock").read_text()))
+
+    def test_first_response_after_fresh_bind_cannot_reset_routing_deadline(self):
+        self.socket_path.rename(self.directory / "pending.sock")
+        self.env["ENTWARE_INIT_CLOCK_STEP"] = "15"
+        self.env["ENTWARE_INIT_BIND_AT"] = "466"
+        self.env["ENTWARE_INIT_SOCKET_AT"] = "496"
+        self.env["ENTWARE_INIT_READY_AT"] = "1000"
+        result, actions = self.restart(running=False)
+        self.assertEqual(255, result.returncode, result.stdout)
+        self.assertIn("routing readiness timed out after 60s", result.stdout)
+        self.assertEqual(1, actions.count("start"))
+        self.assertEqual(4, actions.count("probe"))
+        self.assertEqual(526, int((self.directory / "clock").read_text()))
 
     def test_missing_socket_has_a_bounded_startup_wait_without_socat(self):
         self.socket_path.unlink()

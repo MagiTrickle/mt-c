@@ -425,9 +425,10 @@ Source: root Makefile, `files/**`, CI workflow.
 - Entware init: rc.func wrapper `S99magitrickle` (PROCS=magitrickled);
   postinst restarts service. `_kn` adds ndm netfilter.d hook (socat).
   The self-contained `_kn` init starts the daemon once at any uptime.
-  A new process has up to 180 s to answer the first netfilter status query.
-  After the first response, or from the start for an existing process,
-  the script waits up to 60 s for HTTP 204. A process exit or a timeout
+  A new process has up to 180 s to bind its status socket or answer a
+  query on a path already present at launch. A newly observed bind or
+  the first response starts one 60 s wait for HTTP 204. An existing
+  process gets just the 60 s wait. A process exit or a timeout
   fails the operation. See "Keenetic startup without uptime retry loop"
   and "Keenetic startup with large local lists" in decisions.md.
 - OpenWrt init: procd, respawn, uci `magitrickle.main.enabled` gate,

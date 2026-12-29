@@ -5877,13 +5877,18 @@ the status API. In the KN-1910 emulator a two-million-name list delayed
 the first usable socket beyond the previous 60 s deadline. The daemon
 continued to start successfully after the package script reported failure.
 
-Allow a newly launched process up to 180 s to produce a first response.
+Allow a newly launched process up to 180 s for initial loading.
 An additional stress test delayed exec by 70 s on a busy KN-3812 emulator.
 One run exceeded 120 s before a response and a second run succeeded.
 The margin applies only while a new process loads its initial state.
-Skip socat while the socket is absent. Start the 60 s routing deadline
-once on receipt of a response. An existing process gets just the 60 s
-deadline. Repeated pending responses never extend it. Only HTTP 204
+Skip socat while the socket is absent. A second KN-1910 run loaded
+100,000 editable mixed rules. It logged the socket about 176 s after
+process startup but timed out before the client received a reply.
+A socket that appeared after an observed absence now starts the 60 s
+routing wait even on the last startup poll. A pre-existing socket
+could be stale, so wait for a response in that case. Neither a late
+503 nor a second bind starts another wait. An existing process gets
+just the 60 s deadline. Repeated pending responses never extend it. Only HTTP 204
 indicates readiness. Legacy HTTP 200, process exit and both timeouts
 remain failures that propagate through postinst. The script still launches
 once and leaves a running daemon to finish recovery on its own.
