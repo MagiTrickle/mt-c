@@ -1,4 +1,4 @@
-#define _GNU_SOURCE
+#define _GNU_SOURCE /* NOLINT(bugprone-reserved-identifier) for MAP_ANONYMOUS */
 #include "magitrickle/large_alloc.h"
 
 #include <inttypes.h>

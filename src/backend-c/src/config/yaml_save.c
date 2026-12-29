@@ -739,7 +739,7 @@ static mt_err_t config_format(const char *path, mt_config_format_t *format)
     mt_err_t err = n < 0 ? mt_err_from_errno(errno) : MT_OK;
     close(fd);
     if (n > 0 && magic[0] == (unsigned char)MT_STORE_MAGIC[0]) {
-        if ((size_t)n != sizeof(magic) || memcmp(magic, MT_STORE_MAGIC, sizeof(magic))) {
+        if ((size_t)n != sizeof(magic) || memcmp(magic, MT_STORE_MAGIC, sizeof(magic)) != 0) {
             return MT_ERR_PROTO;
         }
         *format = MT_CONFIG_COMPACT;
