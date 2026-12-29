@@ -34,6 +34,19 @@ start_routing_deadline() {
   deadline=$(( $1 + READY_TIMEOUT ))
 }
 
+# Some Keenetic kernels omit /proc/PID/io. Sample the actual config
+# descriptor instead. Missing fdinfo or a concurrent close gets no credit.
+config_read_position() {
+  for fd in "/proc/$routing_pid/fd/"*; do
+    [ "$fd" -ef /opt/var/lib/magitrickle/config.yaml ] || continue
+    { read -r label offset rest < "/proc/$routing_pid/fdinfo/${fd##*/}"; } 2>/dev/null || continue
+    [ "$label" = pos: ] || continue
+    case "$offset" in ''|*[!0-9]*) continue ;; esac
+    printf '%s\n' "$offset"
+    break
+  done
+}
+
 wait_for_routing() {
   routing_pid=$1
   routing_request='{"action":"status"}'
@@ -42,7 +55,10 @@ wait_for_routing() {
   saw_missing_socket=no
   if [ -n "$routing_pid" ]; then
     waiting_for_api=yes
-    deadline=$(( $(get_uptime) + STARTUP_TIMEOUT ))
+    started=$(get_uptime)
+    deadline=$((started + STARTUP_TIMEOUT))
+    sample_at=$((started + 60))
+    previous_position=
     routing_failure="daemon startup timed out after ${STARTUP_TIMEOUT}s without a routing API response"
   else
     start_routing_deadline "$(get_uptime)"
@@ -53,6 +69,18 @@ wait_for_routing() {
     # time to enter the event loop. An existing socket may be stale.
     if [ "$waiting_for_api" = yes ] && [ "$saw_missing_socket" = yes ] && [ -S "$SOCKET_PATH" ]; then
       start_routing_deadline "$now"
+    elif [ "$waiting_for_api" = yes ] && [ "$now" -ge "$sample_at" ] && [ "$now" -lt "$deadline" ]; then
+      # Allow one extra startup window only after two samples show
+      # forward progress. This cannot extend the HTTP readiness wait.
+      position=$(config_read_position)
+      if [ -n "$previous_position" ] && [ -n "$position" ] && [ "$position" -gt "$previous_position" ]; then
+        deadline=$((started + 2 * STARTUP_TIMEOUT))
+        sample_at=$deadline
+        routing_failure="daemon startup timed out after $((2 * STARTUP_TIMEOUT))s without a routing API response"
+      else
+        previous_position=$position
+        sample_at=$((now + 30))
+      fi
     fi
     [ "$now" -lt "$deadline" ] || return 1
     if [ -n "$routing_pid" ]; then

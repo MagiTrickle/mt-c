@@ -429,8 +429,11 @@ Source: root Makefile, `files/**`, CI workflow.
 - Entware init: rc.func wrapper `S99magitrickle` (PROCS=magitrickled);
   postinst restarts service. `_kn` adds ndm netfilter.d hook (socat).
   The self-contained `_kn` init starts the daemon once at any uptime.
-  A new process has up to 180 s to bind its status socket or answer a
-  query on a path already present at launch. A newly observed bind or
+  A new process normally has 180 s to bind the status socket or respond
+  on an existing path. If two samples of the open configuration file
+  show an increasing read position, one extension allows a maximum of
+  360 s from launch. Missing or stationary descriptors leave the normal
+  timeout unchanged. A newly observed bind or
   the first response starts one 60 s wait for HTTP 204. An existing
   process gets just the 60 s wait. A process exit or a timeout
   fails the operation. See "Keenetic startup without uptime retry loop"

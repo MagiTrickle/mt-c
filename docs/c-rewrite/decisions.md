@@ -5877,7 +5877,15 @@ the status API. In the KN-1910 emulator a two-million-name list delayed
 the first usable socket beyond the previous 60 s deadline. The daemon
 continued to start successfully after the package script reported failure.
 
-Allow a newly launched process up to 180 s for initial loading.
+The normal initial load deadline is 180 seconds after launch.
+On a busy KN-1910, reading 100,000 exact domains from gzip YAML took
+long enough that the socket appeared after about 203 seconds. The same
+PID then reported HTTP 204. Sample the file offset of the new daemon's
+default configuration on Linux, starting one minute after launch. An
+increase between two samples at least 30 seconds apart grants one extra
+180-second window, bounded at 360 seconds total. Only the descriptor
+of the actual config qualifies. Unavailable fdinfo, an idle process
+and repeated status checks cannot buy extra time.
 An additional stress test delayed exec by 70 s on a busy KN-3812 emulator.
 One run exceeded 120 s before a response and a second run succeeded.
 The margin applies only while a new process loads its initial state.

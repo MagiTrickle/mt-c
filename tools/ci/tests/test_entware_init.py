@@ -96,6 +96,11 @@ exec "$@"
             "sleep": '''#!/bin/sh
 clock="$ENTWARE_INIT_TEST_ROOT/clock"
 printf '%s\\n' "$(( $(cat "$clock") + ${ENTWARE_INIT_CLOCK_STEP:-1} ))" > "$clock"
+if [ -d "$ENTWARE_INIT_TEST_ROOT/fdinfo" ]; then
+    pos=1024
+    if [ -f "$ENTWARE_INIT_TEST_ROOT/advance" ]; then pos=$(( $(cat "$clock") * 1024 )); fi
+    printf 'pos: %s\\nflags: 0\\n' "$pos" > "$ENTWARE_INIT_TEST_ROOT/fdinfo/8"
+fi
 if [ -S "$ENTWARE_INIT_TEST_ROOT/pending.sock" ] &&
    [ "$(cat "$clock")" -ge "$ENTWARE_INIT_BIND_AT" ]; then
     mv "$ENTWARE_INIT_TEST_ROOT/pending.sock" "$ENTWARE_INIT_TEST_ROOT/routing.sock"
@@ -447,6 +452,56 @@ exec /bin/sleep 0.02
         self.assertEqual(1, actions.count("start"))
         self.assertEqual(4, actions.count("probe"))
         self.assertEqual(526, int((self.directory / "clock").read_text()))
+
+    def mock_config_read(self, *, moving=True, config=True):
+        # The init process normally reads fdinfo for its own child's config.
+        # Drive those reads from the test clock, without relying on scheduling.
+        (self.directory / "fd").mkdir()
+        (self.directory / "fdinfo").mkdir()
+        conf = self.directory / "config.yaml"
+        conf.touch()
+        (self.directory / "fd" / "8").symlink_to(conf if config else self.directory / "clock")
+        if moving:
+            (self.directory / "advance").touch()
+        self.script.write_text(self.script.read_text()
+                               .replace("/proc/$routing_pid/fd", str(self.directory / "fd"))
+                               .replace("/opt/var/lib/magitrickle/config.yaml", str(conf)))
+        self.env["ENTWARE_INIT_CLOCK_STEP"] = "15"
+
+    def test_large_config_read_gets_time_to_finish_then_awaits_http_204(self):
+        self.mock_config_read()
+        self.socket_path.rename(self.directory / "pending.sock")
+        self.env["ENTWARE_INIT_BIND_AT"] = "511"
+        self.env["ENTWARE_INIT_READY_AT"] = "541"
+        result, actions = self.restart(running=False)
+        self.assertEqual(0, result.returncode, result.stdout)
+        self.assertEqual(["start", "probe", "probe", "probe"], actions)
+        self.assertEqual(541, int((self.directory / "clock").read_text()))
+
+    def test_reading_config_does_not_allow_an_unbounded_start(self):
+        self.mock_config_read()
+        self.socket_path.unlink()
+        result, actions = self.restart(running=False)
+        self.assertEqual(255, result.returncode, result.stdout)
+        self.assertIn("startup timed out after 360s", result.stdout)
+        self.assertEqual(["start"], actions)
+        self.assertEqual(661, int((self.directory / "clock").read_text()))
+
+    def test_stalled_config_read_keeps_normal_deadline(self):
+        self.mock_config_read(moving=False)
+        self.socket_path.unlink()
+        result, actions = self.restart(running=False)
+        self.assertEqual(255, result.returncode, result.stdout)
+        self.assertEqual(["start"], actions)
+        self.assertEqual(481, int((self.directory / "clock").read_text()))
+
+    def test_reading_unrelated_file_does_not_extend_startup(self):
+        self.mock_config_read(config=False)
+        self.socket_path.unlink()
+        result, actions = self.restart(running=False)
+        self.assertEqual(255, result.returncode, result.stdout)
+        self.assertEqual(["start"], actions)
+        self.assertEqual(481, int((self.directory / "clock").read_text()))
 
     def test_missing_socket_has_a_bounded_startup_wait_without_socat(self):
         self.socket_path.unlink()
