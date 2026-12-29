@@ -45,6 +45,37 @@ class RuleStoreTest(unittest.TestCase):
             self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
         self.assertFalse(list(self.root.glob("*.tmp.*")))
 
+    def test_explicit_sibling_check_and_export(self):
+        marker = self.root / "config.yaml"
+        data = self.root / "config.mtc"
+        ref = b"@config.mtc\n"
+        saved = store(body())
+
+        def check(success):
+            result = subprocess.run([BINARY, "--check-config", "config.yaml"], cwd=self.root,
+                                    timeout=10, capture_output=True)
+            self.assertEqual(result.returncode, 0 if success else 1, result.stderr)
+            return result.stdout
+
+        marker.write_bytes(ref)
+        check(False)
+        data.write_bytes(saved)
+        self.assertIn(b"groups=1 rules=1 subscriptions=1 cached_rules=1", check(True))
+        self.convert(marker, marker, "yaml", success=False)
+        self.convert(marker, data, "yaml", success=False)
+        self.convert(marker, self.output, "yaml")
+        self.assertIn(b"MiXeD.example", self.output.read_bytes())
+        self.assertEqual(marker.read_bytes(), ref)
+        self.assertEqual(data.read_bytes(), saved)
+        data.write_bytes(saved[:-1])
+        check(False)
+        self.convert(marker, self.input, "yaml", success=False)
+        self.assertFalse(self.input.exists())
+        # A stale or damaged sibling cannot affect a standalone configuration.
+        self.output.replace(marker)
+        self.assertIn(b"groups=1 rules=1 subscriptions=1 cached_rules=1", check(True))
+        self.assertEqual(data.read_bytes(), saved[:-1])
+
     def test_independently_encoded_record_and_conversion(self):
         self.input.write_bytes(store(body()))
         self.convert(self.input, self.output, "yaml")

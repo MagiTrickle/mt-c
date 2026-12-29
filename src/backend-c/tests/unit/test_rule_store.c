@@ -550,6 +550,104 @@ TEST large_id_check_covers_zero_repeated_halves_and_bucket_boundaries(void)
     PASS();
 }
 
+static bool put_text(const char *path, const char *text)
+{
+    FILE *out = fopen(path, "wb");
+    if (!out) { return false; }
+    bool ok = fputs(text, out) >= 0;
+    return fclose(out) == 0 && ok;
+}
+
+TEST separate_compact_file_preserves_the_package_conffile(void)
+{
+    char dir[] = "/tmp/mt-store-XXXXXX", marker[128], data[128], copy[128];
+    ASSERT(mkdtemp(dir));
+    snprintf(marker, sizeof(marker), "%s/config.yaml", dir);
+    snprintf(data, sizeof(data), "%s/config.mtc", dir);
+    snprintf(copy, sizeof(copy), "%s/export.yaml", dir);
+    const char *ref = "@config.mtc\n";
+    mt_config_t cfg, loaded;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&loaded));
+    cfg.app.http_web.host.port = 12345;
+    ASSERT_EQ(MT_OK, mt_config_export_file(&cfg, MT_CONFIG_VERSION, data, MT_CONFIG_COMPACT));
+    ASSERT(put_text(marker, ref));
+    struct stat original, before, after;
+    ASSERT_EQ(0, stat(marker, &original));
+    ASSERT_EQ(0, stat(data, &before));
+    ASSERT_EQ(MT_OK, mt_config_load_file(&loaded, marker));
+    ASSERT_EQ(12345, loaded.app.http_web.host.port);
+    ASSERT_EQ(MT_OK, mt_config_save_file(&cfg, MT_CONFIG_VERSION, marker));
+    ASSERT_EQ(0, stat(data, &after));
+    ASSERT_EQ(before.st_ino, after.st_ino);
+    cfg.app.http_web.host.port = 54321;
+    ASSERT_EQ(MT_OK, mt_config_save_file(&cfg, MT_CONFIG_VERSION, marker));
+    ASSERT_EQ(0, stat(data, &after));
+    ASSERT(before.st_ino != after.st_ino);
+    ASSERT(is_compact(data));
+    ASSERT_EQ(MT_OK, mt_config_load_for_reload(&loaded, marker, &cfg, NULL));
+    ASSERT_EQ(54321, loaded.app.http_web.host.port);
+    ASSERT_EQ(MT_ERR_EXIST, mt_config_export_file(&cfg, MT_CONFIG_VERSION, marker, MT_CONFIG_YAML));
+    ASSERT_EQ(MT_OK, mt_config_convert_file(marker, MT_CONFIG_VERSION, copy, MT_CONFIG_YAML));
+    ASSERT_EQ(MT_OK, mt_config_load_file(&loaded, copy));
+    ASSERT_EQ(54321, loaded.app.http_web.host.port);
+    ASSERT_EQ(0, stat(marker, &after));
+    ASSERT_EQ(original.st_ino, after.st_ino);
+    ASSERT_EQ((off_t)strlen(ref), after.st_size);
+    ASSERT_EQ(0, unlink(copy));
+    ASSERT_EQ(0, unlink(data));
+    ASSERT_EQ(0, unlink(marker));
+    ASSERT_EQ(0, rmdir(dir));
+    mt_config_clear(&loaded);
+    mt_config_clear(&cfg);
+    PASS();
+}
+
+TEST separate_compact_file_has_one_fixed_regular_target(void)
+{
+    char dir[] = "/tmp/mt-store-XXXXXX", marker[128], data[128], other[128];
+    ASSERT(mkdtemp(dir));
+    snprintf(marker, sizeof(marker), "%s/config.yaml", dir);
+    snprintf(data, sizeof(data), "%s/config.mtc", dir);
+    snprintf(other, sizeof(other), "%s/other", dir);
+    const char *ref = "@config.mtc\n";
+    mt_config_t cfg;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    cfg.app.http_web.host.port = 45678;
+    ASSERT(put_text(marker, ref));
+    ASSERT(mt_config_load_buffer(&cfg, ref, strlen(ref)) != MT_OK);
+    ASSERT_EQ(MT_OK, mt_config_export_file(&cfg, MT_CONFIG_VERSION, other, MT_CONFIG_COMPACT));
+    for (int i = 0; i < 5; i++) {
+        if (i == 1) { ASSERT(put_text(data, "groups: []\n")); }
+        if (i == 2) { ASSERT(put_text(data, ref)); }
+        if (i == 3) { ASSERT_EQ(0, symlink(other, data)); }
+        if (i == 4) { ASSERT_EQ(0, mkfifo(data, 0600)); }
+        mt_err_t err = mt_config_load_file(&cfg, marker);
+        ASSERT(err != MT_OK && err != MT_ERR_NOENT);
+        ASSERT(mt_config_save_file(&cfg, MT_CONFIG_VERSION, marker) != MT_OK);
+        ASSERT_EQ(45678, cfg.app.http_web.host.port);
+        if (i) { ASSERT_EQ(0, unlink(data)); }
+    }
+    ASSERT_EQ(0, rename(other, data));
+    const char *invalid[] = {"@other\n", "@../config.mtc\n", "@config.mtc", "@config.mtc\nextra"};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        ASSERT(put_text(marker, invalid[i]));
+        ASSERT(mt_config_load_file(&cfg, marker) != MT_OK);
+        ASSERT(mt_config_save_file(&cfg, MT_CONFIG_VERSION, marker) != MT_OK);
+    }
+    ASSERT(put_text(other, ref));
+    ASSERT(mt_config_load_file(&cfg, other) != MT_OK);
+    ASSERT_EQ(0, unlink(marker));
+    ASSERT_EQ(0, symlink(other, marker));
+    ASSERT(mt_config_load_file(&cfg, marker) != MT_OK);
+    ASSERT_EQ(0, unlink(marker));
+    ASSERT_EQ(0, unlink(other));
+    ASSERT_EQ(0, unlink(data));
+    ASSERT_EQ(0, rmdir(dir));
+    mt_config_clear(&cfg);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -564,5 +662,7 @@ int main(int argc, char **argv)
     RUN_TEST(compact_save_compares_the_entire_decoded_stream_before_writing);
     RUN_TEST(checkpoint_services_io_without_exposing_a_partial_file);
     RUN_TEST(compact_noop_and_existing_export_do_not_need_free_space);
+    RUN_TEST(separate_compact_file_preserves_the_package_conffile);
+    RUN_TEST(separate_compact_file_has_one_fixed_regular_target);
     GREATEST_MAIN_END();
 }

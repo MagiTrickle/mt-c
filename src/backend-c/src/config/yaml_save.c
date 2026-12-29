@@ -748,7 +748,7 @@ typedef struct {
 
 /* Storage is an on-disk choice. A save through any API, including a
  * complete settings replacement, must retain it. Never open a FIFO here. */
-static mt_err_t config_format(const char *path, mt_config_format_t *format, int *body)
+static mt_err_t config_format(char *path, mt_config_format_t *format, int *body)
 {
     *format = MT_CONFIG_YAML;
     struct stat st;
@@ -760,7 +760,16 @@ static mt_err_t config_format(const char *path, mt_config_format_t *format, int 
     ssize_t n;
     do { n = read(fd, magic, sizeof(magic)); } while (n < 0 && errno == EINTR);
     mt_err_t err = n < 0 ? mt_err_from_errno(errno) : MT_OK;
-    if (n > 0 && magic[0] == (unsigned char)MT_STORE_MAGIC[0]) {
+    if (n > 0 && magic[0] == '@') {
+        int target = -1;
+        err = mt_store_open_sibling(fd, path, &target);
+        close(fd);
+        if (err != MT_OK) { return err; }
+        if (lseek(target, (off_t)sizeof(magic), SEEK_SET) < 0) { close(target); return MT_ERR_IO; }
+        *body = target;
+        *format = MT_CONFIG_COMPACT;
+        return MT_OK;
+    } else if (n > 0 && magic[0] == (unsigned char)MT_STORE_MAGIC[0]) {
         if ((size_t)n != sizeof(magic) || memcmp(magic, MT_STORE_MAGIC, sizeof(magic)) != 0) {
             err = MT_ERR_PROTO;
         } else {
@@ -895,10 +904,15 @@ static mt_err_t save_file(const mt_config_t *cfg, const char *version, const cha
     if (!path) { return MT_ERR_INVAL; }
     mt_err_t err = mt_profiles_validate(cfg, NULL, 0);
     if (err != MT_OK) { return err; }
+    char dir_buf[4096];
+    size_t length = strlen(path);
+    if (length >= sizeof(dir_buf)) { return MT_ERR_INVAL; }
+    memcpy(dir_buf, path, length + 1);
     int body = -1;
     if (!create_only) {
-        err = config_format(path, &format, &body);
+        err = config_format(dir_buf, &format, &body);
         if (err != MT_OK) { return err; }
+        path = dir_buf;
     } else {
         if (format != MT_CONFIG_YAML && format != MT_CONFIG_GZIP && format != MT_CONFIG_COMPACT) {
             return MT_ERR_INVAL;
@@ -925,8 +939,6 @@ static mt_err_t save_file(const mt_config_t *cfg, const char *version, const cha
     if (err != MT_OK) { return err; }
 
     /* fsync the directory so the rename is durable */
-    char dir_buf[4096];
-    snprintf(dir_buf, sizeof(dir_buf), "%s", path);
     const char *dir = dirname(dir_buf);
     int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd >= 0) {

@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <yaml.h>
 
 #include "magitrickle/file_input.h"
@@ -1223,6 +1224,20 @@ static mt_err_t load_file(mt_config_t *cfg, const char *path, const mt_config_t 
          * installation with defaults. Only a genuinely absent file may. */
         struct stat st;
         if (errno == ENOENT && lstat(path, &st) != 0 && errno == ENOENT) { return MT_ERR_NOENT; }
+        return MT_ERR_IO;
+    }
+    int first = fgetc(file);
+    if (first == '@') {
+        char *target = strdup(path);
+        int fd = -1;
+        mt_err_t err = target ? mt_store_open_sibling(fileno(file), target, &fd) : MT_ERR_NOMEM;
+        free(target);
+        fclose(file);
+        if (err != MT_OK) { return err; }
+        file = fdopen(fd, "rb");
+        if (!file) { close(fd); return MT_ERR_IO; }
+    } else if (ferror(file) || (first != EOF && ungetc(first, file) == EOF)) {
+        fclose(file);
         return MT_ERR_IO;
     }
     mt_err_t err = load_yaml(cfg, file, NULL, 0, active, offline, require_snapshot_reuse);

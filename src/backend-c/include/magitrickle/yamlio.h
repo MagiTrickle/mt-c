@@ -29,7 +29,8 @@ mt_err_t mt_config_load_buffer(mt_config_t *cfg, const char *buf, size_t len);
  * New files and plain YAML retain their original format. */
 #define MT_CONFIG_GZIP_LIMIT ((size_t)64 * 1024 * 1024)
 
-/* Missing file == MT_ERR_NOENT. The caller decides whether to keep defaults. */
+/* MT_ERR_NOENT is reserved for an absent top-level file. A config.yaml
+ * marker with a missing or invalid config.mtc must never trigger defaults. */
 mt_err_t mt_config_load_file(mt_config_t *cfg, const char *path);
 /* Offline checks and conversion must consume exactly one document and
  * reject ambiguous collections and unsupported platform settings. */

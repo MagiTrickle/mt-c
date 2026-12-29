@@ -39,7 +39,9 @@ start_routing_deadline() {
 # descriptor instead. Missing fdinfo or a concurrent close gets no credit.
 config_read_position() {
   for fd in "/proc/$routing_pid/fd/"*; do
-    [ "$fd" -ef /opt/var/lib/magitrickle/config.yaml ] || continue
+    # A compact configuration can live next to the package's short marker.
+    [ "$fd" -ef /opt/var/lib/magitrickle/config.yaml ] ||
+      [ "$fd" -ef /opt/var/lib/magitrickle/config.mtc ] || continue
     { read -r label offset rest < "/proc/$routing_pid/fdinfo/${fd##*/}"; } 2>/dev/null || continue
     [ "$label" = pos: ] || continue
     case "$offset" in ''|*[!0-9]*) continue ;; esac

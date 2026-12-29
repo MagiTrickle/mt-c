@@ -12,6 +12,11 @@
 #define MT_STORE_MAGIC "\211MTCFG1\n"
 #define MT_STORE_META_LIMIT ((size_t)8 * 1024 * 1024)
 
+/* The exact package conffile marker selects one regular sibling. path
+ * is a writable copy of the original name and is shortened in place.
+ * On success, the caller owns the data fd, positioned at byte zero. */
+mt_err_t mt_store_open_sibling(int marker, char *path, int *data);
+
 /* Parse the settings and create empty panels with the IDs from the header.
  * The caller owns all panels, including on a later error. */
 typedef mt_err_t (*mt_store_header_fn)(void *ctx, const char *yaml, size_t length,

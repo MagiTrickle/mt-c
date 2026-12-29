@@ -3,9 +3,13 @@
 #include "rule_store.h"
 #include "rows.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "magitrickle/bytebuf.h"
 #include "magitrickle/file_input.h"
@@ -20,6 +24,45 @@ enum {
 
 _Static_assert(MT_ROW_TYPES <= TYPE_MASK + 1, "rule type code overflow");
 _Static_assert(sizeof(((mt_id_t *)0)->b) == 4, "the storage format uses four-byte IDs");
+
+static bool starts_with(int fd, const char *expected, size_t length)
+{
+    char buf[16];
+    if (length > sizeof(buf)) { return false; }
+    ssize_t n;
+    do { n = pread(fd, buf, length, 0); } while (n < 0 && errno == EINTR);
+    return n >= 0 && (size_t)n == length && memcmp(buf, expected, length) == 0;
+}
+
+/* opkg backs up every modified conffile during an upgrade. An explicit
+ * @config.mtc line lets it copy just the marker. Neither network input
+ * nor bytes in the marker can supply a path. Do not follow a second
+ * marker or treat missing data as a fresh installation. */
+mt_err_t mt_store_open_sibling(int marker, char *path, int *data)
+{
+    static const char ref[] = "@config.mtc\n";
+    static const char name[] = "config.mtc";
+    _Static_assert(sizeof(name) <= sizeof("config.yaml"), "replacement must fit");
+    char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    struct stat st, opened;
+    if (strcmp(base, "config.yaml") != 0 || lstat(path, &st) != 0 || !S_ISREG(st.st_mode) ||
+        fstat(marker, &opened) != 0 || st.st_dev != opened.st_dev || st.st_ino != opened.st_ino ||
+        opened.st_size != (off_t)(sizeof(ref) - 1) || !starts_with(marker, ref, sizeof(ref) - 1)) {
+        return MT_ERR_PROTO;
+    }
+    memcpy(base, name, sizeof(name));
+    if (lstat(path, &st) < 0 || !S_ISREG(st.st_mode)) { return MT_ERR_IO; }
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) { return MT_ERR_IO; }
+    if (fstat(fd, &opened) != 0 || st.st_dev != opened.st_dev || st.st_ino != opened.st_ino ||
+        !starts_with(fd, MT_STORE_MAGIC, sizeof(MT_STORE_MAGIC) - 1)) {
+        close(fd);
+        return MT_ERR_PROTO;
+    }
+    *data = fd;
+    return MT_OK;
+}
 
 static void store32(unsigned char *p, uint32_t n)
 {
@@ -220,7 +263,7 @@ static bool matches_bytes(store_reader_t *r, const unsigned char *data, size_t l
         if (refill(r) != MT_OK) { return false; }
         size_t n = r->end - r->pos;
         if (n > len) { n = len; }
-        if (!n || memcmp(r->data + r->pos, data, n)) { return false; }
+        if (!n || memcmp(r->data + r->pos, data, n) != 0) { return false; }
         r->pos += n;
         data += n;
         len -= n;

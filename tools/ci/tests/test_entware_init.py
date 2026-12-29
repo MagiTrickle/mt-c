@@ -548,24 +548,38 @@ exec /bin/sleep 0.02
         self.assertEqual(4, actions.count("probe"))
         self.assertEqual(526, int((self.directory / "clock").read_text()))
 
-    def mock_config_read(self, *, moving=True, config=True):
+    def mock_config_read(self, *, moving=True, config=True, separate=False):
         # The init process normally reads fdinfo for its own child's config.
         # Drive those reads from the test clock, without relying on scheduling.
         (self.directory / "fd").mkdir()
         (self.directory / "fdinfo").mkdir()
         conf = self.directory / "config.yaml"
-        conf.touch()
-        (self.directory / "fd" / "8").symlink_to(conf if config else self.directory / "clock")
+        compact = self.directory / "config.mtc"
+        if separate:
+            conf.write_text("@config.mtc\n")
+            compact.touch()
+        else:
+            conf.touch()
+        state = compact if separate else conf
+        (self.directory / "fd" / "8").symlink_to(state if config else self.directory / "clock")
         if moving:
             (self.directory / "advance").touch()
         self.script.write_text(self.script.read_text()
                                .replace("/proc/$routing_pid/fd", str(self.directory / "fd"))
                                .replace("/proc/$routing_pid/status", str(self.directory / "status"))
-                               .replace("/opt/var/lib/magitrickle/config.yaml", str(conf)))
+                               .replace("/opt/var/lib/magitrickle/config.yaml", str(conf))
+                               .replace("/opt/var/lib/magitrickle/config.mtc", str(compact)))
         self.env["ENTWARE_INIT_CLOCK_STEP"] = "15"
 
     def test_large_config_read_gets_time_to_finish_then_awaits_http_204(self):
         self.mock_config_read()
+        self.assert_large_read_reaches_ready()
+
+    def test_separate_compact_read_gets_the_same_startup_budget(self):
+        self.mock_config_read(separate=True)
+        self.assert_large_read_reaches_ready()
+
+    def assert_large_read_reaches_ready(self):
         self.socket_path.rename(self.directory / "pending.sock")
         self.env["ENTWARE_INIT_BIND_AT"] = "511"
         self.env["ENTWARE_INIT_READY_AT"] = "541"
