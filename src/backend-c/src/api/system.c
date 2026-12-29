@@ -167,7 +167,7 @@ static bool settings_fields_supported(const cJSON *existing, const cJSON *reques
  * and URL. An explicit empty array means reset. The web client therefore
  * sends a small metadata-only request even with very large subscriptions. */
 static bool inherit_cached_subscriptions(mt_app_t *app, cJSON *candidate, const cJSON *current,
-                                        const mt_subscription_t **sources) {
+                                        const mt_subscription_t **sources, size_t count) {
     /* Older clients know only routing. Omitting this newer section must not
      * delete independent domain addresses while importing their settings. */
     if (!cJSON_GetObjectItemCaseSensitive(candidate, "hosts")) {
@@ -181,12 +181,12 @@ static bool inherit_cached_subscriptions(mt_app_t *app, cJSON *candidate, const 
     }
     cJSON *next = cJSON_GetObjectItemCaseSensitive(candidate, "subscriptions");
     const cJSON *before = cJSON_GetObjectItemCaseSensitive(current, "subscriptions");
-    if (!cJSON_IsArray(next) || !cJSON_IsArray(before)) return false;
+    if (!cJSON_IsArray(next) || !cJSON_IsArray(before)) { return false; }
     cJSON *entry = NULL;
     size_t index = 0;
     cJSON_ArrayForEach(entry, next) {
+        if (!sources || index >= count || !cJSON_IsObject(entry)) { return false; }
         size_t slot = index++;
-        if (!cJSON_IsObject(entry)) return false;
         /* Unlike legacy config.yaml, a complete portable request describes the
          * target exceptions. Omission from older WebUIs means an empty list;
          * it must never infer old edits from an inherited effective cache. */
@@ -196,7 +196,7 @@ static bool inherit_cached_subscriptions(mt_app_t *app, cJSON *candidate, const 
                 cJSON_Delete(overrides); return false;
             }
         }
-        if (cJSON_GetObjectItemCaseSensitive(entry, "rules")) continue;
+        if (cJSON_GetObjectItemCaseSensitive(entry, "rules")) { continue; }
         const cJSON *id = cJSON_GetObjectItemCaseSensitive(entry, "id");
         const cJSON *url = cJSON_GetObjectItemCaseSensitive(entry, "url");
         const cJSON *match = NULL;
@@ -220,9 +220,9 @@ static bool inherit_cached_subscriptions(mt_app_t *app, cJSON *candidate, const 
         const cJSON *last = cJSON_GetObjectItemCaseSensitive(match, "last_update");
         cJSON_DeleteItemFromObjectCaseSensitive(entry, "last_update");
         if (!cJSON_AddNumberToObject(entry, "last_update",
-                cJSON_IsNumber(last) ? last->valuedouble : 0)) return false;
+                cJSON_IsNumber(last) ? last->valuedouble : 0)) { return false; }
     }
-    return true;
+    return index == count;
 }
 
 static mt_err_t restore_import_caches(mt_config_t *candidate, const mt_subscription_t *const *sources,
@@ -232,7 +232,8 @@ static mt_err_t restore_import_caches(mt_config_t *candidate, const mt_subscript
         const mt_subscription_t *old = sources[i];
         if (!old) { continue; }
         mt_subscription_t *next = candidate->subscriptions[i];
-        if (!mt_id_equal(next->id, old->id) || strcmp(next->url, old->url ? old->url : "")) {
+        if (!mt_id_equal(next->id, old->id) || !next->url ||
+            strcmp(next->url, old->url ? old->url : "")) {
             return MT_ERR_INVAL;
         }
         mt_err_t err = mt_subscription_share_rules(next, old);
@@ -365,7 +366,7 @@ static void handle_config_apply(mt_http_req_t *req, mt_http_res_t *res, void *ud
         cJSON_Delete(previous); cJSON_Delete(request);
         mt_http_res_write_error(res, 500, "out of memory"); return;
     }
-    if (!inherit_cached_subscriptions(ctx->app, config, previous, sources)) {
+    if (!inherit_cached_subscriptions(ctx->app, config, previous, sources, count)) {
         free(sources); cJSON_Delete(previous); cJSON_Delete(request);
         mt_http_res_write_error(res, 500, "failed to preserve subscription caches");
         return;
