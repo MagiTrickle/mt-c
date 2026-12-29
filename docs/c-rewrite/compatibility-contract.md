@@ -446,8 +446,9 @@ Source: root Makefile, `files/**`, CI workflow.
   A new process normally has 180 s to bind the status socket or respond
   on an existing path. If two samples of the open configuration file
   show an increasing read position, the deadline moves to 360 s from
-  launch. After that evidence of reading, sustained memory growth
-  while building a large index can move it to 720 s from launch.
+  launch. After that evidence of reading, two new samples taken from
+  240 s onward can move it to 720 s from launch if the configuration
+  offset still advances or a large index is growing in memory.
   Missing or stationary descriptors leave the normal timeout unchanged.
   A newly observed bind or
   the first response starts one 60 s wait for HTTP 204. An existing

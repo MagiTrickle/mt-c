@@ -5888,11 +5888,15 @@ process and repeated status checks cannot buy extra time.
 
 On a loaded KN-3812 with two million editable rules, the config descriptor
 closed between the old samples at 60 and 90 seconds. Building the index
-then continued for several minutes. After a confirmed read, sample RSS
-from 240 seconds at intervals of at least 45 seconds. An increase of at
-least 2 MiB from a baseline of at least 32 MiB grants one last window
-ending 720 seconds from launch. A stationary index or a process growing
-without evidence of reading the configuration receives no such extension.
+then continued for several minutes. On a loaded KN-1910, 100,000 wildcard
+rules from gzip YAML reached the API after roughly 609 seconds with RSS
+around 16 MiB. After a confirmed read, discard the earlier offset and
+sample both RSS and file position from 240 seconds at intervals of at
+least 45 seconds. Two fresh samples showing further reads of that file
+or RSS growth of at least 2 MiB from a baseline of at least 32 MiB grant
+one last window ending 720 seconds from launch. An early read followed
+by a stall or growth without evidence of reading the configuration does
+not qualify.
 
 Shutdown also takes time on this workload. The old daemon logged 40.5
 seconds from receipt of SIGTERM to service shutdown in an emulated

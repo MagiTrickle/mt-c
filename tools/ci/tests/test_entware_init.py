@@ -106,10 +106,13 @@ exec "$@"
 clock="$ENTWARE_INIT_TEST_ROOT/clock"
 printf '%s\\n' "$(( $(cat "$clock") + ${ENTWARE_INIT_CLOCK_STEP:-1} ))" > "$clock"
 if [ -d "$ENTWARE_INIT_TEST_ROOT/fdinfo" ]; then
-    pos=1024
-    if [ -f "$ENTWARE_INIT_TEST_ROOT/advance" ]; then pos=$(( $(cat "$clock") * 1024 )); fi
-    printf 'pos: %s\\nflags: 0\\n' "$pos" > "$ENTWARE_INIT_TEST_ROOT/fdinfo/8"
     now=$(cat "$clock")
+    pos=1024
+    if [ -f "$ENTWARE_INIT_TEST_ROOT/advance" ]; then
+        until_clock=${ENTWARE_INIT_STALL_AT:-9999}
+        pos=$(( (now < until_clock ? now : until_clock) * 1024 ))
+    fi
+    printf 'pos: %s\\nflags: 0\\n' "$pos" > "$ENTWARE_INIT_TEST_ROOT/fdinfo/8"
     if [ "$now" -ge "${ENTWARE_INIT_CLOSE_CONFIG_AT:-9999}" ]; then
         rm -f "$ENTWARE_INIT_TEST_ROOT/fd/8"
     fi
@@ -594,6 +597,7 @@ exec /bin/sleep 0.02
 
     def test_index_growth_cannot_extend_routing_deadline(self):
         self.mock_config_read()
+        self.env["ENTWARE_INIT_CLOSE_CONFIG_AT"] = "421"
         self.socket_path.rename(self.directory / "pending.sock")
         self.env["ENTWARE_INIT_INDEX_GROWING"] = "1"
         self.env["ENTWARE_INIT_BIND_AT"] = "871"
@@ -605,6 +609,7 @@ exec /bin/sleep 0.02
 
     def test_index_growth_has_a_hard_limit(self):
         self.mock_config_read()
+        self.env["ENTWARE_INIT_CLOSE_CONFIG_AT"] = "421"
         self.env["ENTWARE_INIT_INDEX_GROWING"] = "1"
         self.socket_path.unlink()
         result, actions = self.restart(running=False)
@@ -613,8 +618,29 @@ exec /bin/sleep 0.02
         self.assertEqual(["start"], actions)
         self.assertEqual(1021, int((self.directory / "clock").read_text()))
 
+    def test_continued_config_read_can_outlast_initial_extension(self):
+        self.mock_config_read()
+        self.socket_path.rename(self.directory / "pending.sock")
+        self.env["ENTWARE_INIT_CLOSE_CONFIG_AT"] = "706"
+        self.env["ENTWARE_INIT_BIND_AT"] = "916"
+        self.env["ENTWARE_INIT_READY_AT"] = "946"
+        result, actions = self.restart(running=False)
+        self.assertEqual(0, result.returncode, result.stdout)
+        self.assertEqual(["start", "probe", "probe", "probe"], actions)
+        self.assertEqual(946, int((self.directory / "clock").read_text()))
+
     def test_reading_config_does_not_allow_an_unbounded_start(self):
         self.mock_config_read()
+        self.socket_path.unlink()
+        result, actions = self.restart(running=False)
+        self.assertEqual(255, result.returncode, result.stdout)
+        self.assertIn("startup timed out after 720s", result.stdout)
+        self.assertEqual(["start"], actions)
+        self.assertEqual(1021, int((self.directory / "clock").read_text()))
+
+    def test_config_that_stopped_moving_before_late_samples_gets_only_one_extension(self):
+        self.mock_config_read()
+        self.env["ENTWARE_INIT_STALL_AT"] = "481"
         self.socket_path.unlink()
         result, actions = self.restart(running=False)
         self.assertEqual(255, result.returncode, result.stdout)

@@ -85,23 +85,31 @@ wait_for_routing() {
     if [ "$waiting_for_api" = yes ] && [ "$saw_missing_socket" = yes ] && [ -S "$SOCKET_PATH" ]; then
       start_routing_deadline "$now"
     elif [ "$waiting_for_api" = yes ] && [ "$now" -ge "$sample_at" ] && [ "$now" -lt "$deadline" ]; then
+      position=$(config_read_position)
+      advanced=no
+      if [ -n "$previous_position" ] && [ -n "$position" ] && [ "$position" -gt "$previous_position" ]; then
+        advanced=yes
+      fi
+      previous_position=$position
       if [ "$reading" = yes ]; then
-        position=$(config_read_position)
-        if [ -n "$previous_position" ] && [ -n "$position" ] && [ "$position" -gt "$previous_position" ]; then
+        if [ "$advanced" = yes ]; then
           deadline=$((started + 2 * STARTUP_TIMEOUT))
           reading=no
+          # The final window requires two fresh samples after 240s.
+          previous_position=
           sample_at=$((started + STARTUP_TIMEOUT + 60))
           routing_failure="daemon startup timed out after $((2 * STARTUP_TIMEOUT))s without a routing API response"
         else
-          previous_position=$position
           sample_at=$((now + 15))
         fi
       else
-        # Only a confirmed config read followed by sustained growth past
-        # 32 MiB earns the last window. Never renew the routing deadline.
+        # A small MIPS router may still be parsing YAML well below 32 MiB.
+        # Accept another advancing read or a growing large index.
         rss=$(startup_rss_kib) || rss=
-        if [ -n "$previous_rss" ] && [ -n "$rss" ] && [ "$previous_rss" -ge 32768 ] &&
-           [ "$rss" -ge "$((previous_rss + 2048))" ]; then
+        if [ "$advanced" = yes ] || {
+          [ -n "$previous_rss" ] && [ -n "$rss" ] && [ "$previous_rss" -ge 32768 ] &&
+          [ "$rss" -ge "$((previous_rss + 2048))" ]
+        }; then
           deadline=$((started + 4 * STARTUP_TIMEOUT))
           sample_at=$deadline
           routing_failure="daemon startup timed out after $((4 * STARTUP_TIMEOUT))s without a routing API response"
