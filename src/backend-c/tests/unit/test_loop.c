@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -306,6 +308,31 @@ TEST parent_can_retire_a_ready_child_in_its_own_batch(void)
     PASS();
 }
 
+TEST child_descriptor_exhaustion_leaves_parent_usable(void)
+{
+    pid_t pid = fork();
+    ASSERT(pid >= 0);
+    if (pid == 0) {
+        struct rlimit saved;
+        mt_loop_t *parent = NULL, *child = NULL;
+        if (mt_loop_create(&parent) != MT_OK || getrlimit(RLIMIT_NOFILE, &saved)) { _exit(1); }
+        struct rlimit limit = saved;
+        limit.rlim_cur = 0;
+        if (setrlimit(RLIMIT_NOFILE, &limit)) { _exit(2); }
+        mt_err_t err = mt_loop_create_child(parent, &child);
+        if (setrlimit(RLIMIT_NOFILE, &saved)) { _exit(3); }
+        if (err != MT_ERR_SYS || child) { _exit(4); }
+        if (mt_loop_create_child(parent, &child) != MT_OK) { _exit(5); }
+        mt_loop_destroy(child);
+        mt_loop_destroy(parent);
+        _exit(0);
+    }
+    int status;
+    ASSERT_EQ(pid, waitpid(pid, &status, 0));
+    ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -320,5 +347,6 @@ int main(int argc, char **argv)
     RUN_TEST(child_poll_is_one_isolated_nonrecursive_batch);
     RUN_TEST(parent_dispatches_child_timer_and_shares_stop);
     RUN_TEST(parent_can_retire_a_ready_child_in_its_own_batch);
+    RUN_TEST(child_descriptor_exhaustion_leaves_parent_usable);
     GREATEST_MAIN_END();
 }

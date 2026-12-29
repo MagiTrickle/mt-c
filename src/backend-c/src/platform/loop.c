@@ -202,7 +202,9 @@ mt_err_t mt_loop_create(mt_loop_t **out)
 fail_errno: {
         mt_err_t e = mt_err_from_errno(errno);
         mt_loop_destroy(loop);
-        return e;
+        /* A failed constructor never publishes a loop, even if the
+         * failed descriptor operation did not supply a usable errno. */
+        return e == MT_OK ? MT_ERR_SYS : e;
     }
 }
 
