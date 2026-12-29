@@ -14,17 +14,21 @@ TYPES = {
     "regex": "DOMAIN-REGEX",
     "subnet": "IP-CIDR",
     "subnet6": "IP-CIDR6",
+    "glob": "DOMAIN-WILDCARD",
 }
 # Interleave types, so a group isn't seven independent runs.
-MIX = dict(zip(TYPES, (50, 25, 10, 5, 1, 6, 3)))
+MIXTURES = {
+    "mixed": dict(domain=50, namespace=25, wildcard=10, keyword=5, regex=1, subnet=6, subnet6=3),
+    "no-namespace": dict(domain=60, wildcard=12, keyword=10, regex=1, subnet=10, subnet6=5, glob=2),
+}
 TEMPLATE = Path(__file__).parent / "results/namespace-list-2m/guest.yaml"
 
 
 def quantities(shape, count):
-    if shape == "mixed":
+    if shape in MIXTURES:
         if count % 100:
             raise ValueError("use a multiple of 100 for the mixed fixture")
-        return {key: count // 100 * pct for key, pct in MIX.items()}
+        return {key: count // 100 * pct for key, pct in MIXTURES[shape].items()}
     return {shape: count}
 
 
@@ -49,14 +53,17 @@ def pattern(kind, i):
     domain = base(kind, i)
     if kind == "wildcard":
         return "*." + domain
+    if kind == "glob":
+        return "sv?-*." + domain
     if kind == "regex":
         return "^svc[0-9]+[.]" + domain.replace(".", "[.]") + "$"
     return domain
 
 
 def rules(counts, first):
-    steps = MIX if len(counts) > 1 else {next(iter(counts)): 1}
-    for block in range(sum(counts.values()) // sum(steps.values())):
+    blocks = sum(counts.values()) // 100 if len(counts) > 1 else sum(counts.values())
+    steps = {kind: count // blocks for kind, count in counts.items()}
+    for block in range(blocks):
         for kind, step in steps.items():
             for i in range(first + block * step, first + (block + 1) * step):
                 yield kind, i
@@ -83,7 +90,7 @@ def config(mode, counts, first):
             value = source
         elif kind == "keyword":
             value = f"*{value}*"
-        label = "wildcard" if kind == "keyword" else kind
+        label = "wildcard" if kind in ("keyword", "glob") else kind
         print(f"      - {{id: '{identifier(kind, i)}', type: {label}, rule: '{value}', enable: true}}")
 
 
@@ -99,6 +106,8 @@ def dns_examples(kind, i):
     if kind == "keyword":
         token = pattern(kind, i)
         return ["ab" + token + "cd.test"], [token[:-1] + "z.test"]
+    if kind == "glob":
+        return ["svc-." + name, "sv1-a.b." + name], ["sv-." + name, "sv12-a." + name]
     if kind == "regex":
         return ["svc42." + name], ["svc." + name, "svc42." + name + ".invalid"]
     raise ValueError(kind)
@@ -130,7 +139,7 @@ def cases(counts, first):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["group", "subscription", "feed", "cases"])
-    parser.add_argument("shape", choices=[*TYPES, "mixed"])
+    parser.add_argument("shape", choices=[*TYPES, *MIXTURES])
     parser.add_argument("count", type=int)
     parser.add_argument("--first", type=int, choices=[0, 1], default=0)
     args = parser.parse_args()

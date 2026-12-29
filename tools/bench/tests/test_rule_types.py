@@ -26,7 +26,7 @@ def capture(fn, *args):
 
 class RuleTypes(unittest.TestCase):
     def test_windows(self):
-        for shape in (*fixture.TYPES, "mixed"):
+        for shape in (*fixture.TYPES, *fixture.MIXTURES):
             with self.subTest(shape=shape):
                 sizes = fixture.quantities(shape, 1000)
                 windows = []
@@ -51,8 +51,11 @@ class RuleTypes(unittest.TestCase):
                             self.assertEqual(host.version, int(family))
                             self.assertEqual(any(host in net for net in networks), want == "1")
                 self.assertEqual(len(windows[0] - windows[1]), len(sizes))
-        with self.assertRaises(ValueError):
-            fixture.quantities("mixed", 101)
+        for shape, mix in fixture.MIXTURES.items():
+            self.assertEqual(sum(mix.values()), 100)
+            with self.assertRaises(ValueError):
+                fixture.quantities(shape, 101)
+        self.assertNotIn("namespace", fixture.quantities("no-namespace", 100000))
 
     def test_roundtrip(self):
         binary = BENCH.parents[1] / "src/backend-c/build/host/bench-rule-types"
@@ -60,7 +63,7 @@ class RuleTypes(unittest.TestCase):
             self.skipTest("build bench_rule_types first")
         with tempfile.TemporaryDirectory() as work:
             source, cases, saved, packed = (Path(work) / name for name in ("in", "cases", "out", "gzip"))
-            for shape in (*fixture.TYPES, "mixed"):
+            for shape in (*fixture.TYPES, *fixture.MIXTURES):
                 counts = fixture.quantities(shape, 1000)
                 for first in (0, 1):
                     cases.write_text(capture(fixture.cases, counts, first))

@@ -5,8 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <zlib.h>
 
 #include "magitrickle/rulesnap.h"
+#include "magitrickle/rules_json.h"
 #include "magitrickle/yamlio.h"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "failed at line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
@@ -35,6 +37,14 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: %s CONFIG CASES [SAVE_PATH]\n", argv[0]);
         return 2;
     }
+    unsigned repetitions = 1;
+    const char *repeat = getenv("QUERY_REPEATS");
+    if (repeat) {
+        char *end;
+        unsigned long value = strtoul(repeat, &end, 10);
+        CHECK(!*end && value > 0 && value <= 1000000);
+        repetitions = (unsigned)value;
+    }
     mt_config_t cfg;
     CHECK(mt_config_init_defaults(&cfg) == MT_OK);
     uint64_t t = cpu_ns();
@@ -54,12 +64,16 @@ int main(int argc, char **argv)
     unsigned hits = 0, misses = 0;
     uint64_t hit_ns = 0, miss_ns = 0;
     char line[512];
+    if (repeat) { fprintf(stderr, "begin queries\n"); }
     while (fgets(line, sizeof(line), cases)) {
         char expected[MT_ID_STR_LEN], name[254], extra;
         if (!strncmp(line, "4 ", 2) || !strncmp(line, "6 ", 2)) { continue; }
         CHECK(sscanf(line, "%8s %253s %c", expected, name, &extra) == 2);
+        const mt_id_t *id = NULL;
         t = cpu_ns();
-        const mt_id_t *id = mt_matcher_find_rule(matcher, name);
+        for (unsigned i = 0; i < repetitions; i++) {
+            id = mt_matcher_find_rule(matcher, name);
+        }
         uint64_t elapsed = cpu_ns() - t;
         char actual[MT_ID_STR_LEN] = "-";
         if (id) {
@@ -75,14 +89,39 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+    if (repeat) { fprintf(stderr, "end queries\n"); }
     CHECK(feof(cases) && fclose(cases) == 0 && misses);
     long peak = peak_kib();
+    size_t bytes = 0;
+    unsigned long checksum = 0;
+    uint64_t encode = 0;
+    long response_peak = 0;
+    /* Keep the active snapshot alive during the same synchronous encoding
+     * as the HTTP API. The kernel tables and transport are excluded. */
+    if (getenv("BENCH_RESPONSE")) {
+        t = cpu_ns();
+        cJSON *out = cfg.n_groups ? mt_group_json(cfg.groups[0], true)
+                                  : mt_subscription_sync_json(cfg.subscriptions[0]);
+        CHECK(out);
+        char *payload = mt_json_dump(out);
+        CHECK(payload);
+        cJSON_Delete(out);
+        encode = cpu_ns() - t;
+        bytes = strlen(payload);
+        CHECK(bytes <= UINT32_MAX);
+        checksum = crc32(0, (const Bytef *)payload, (uInt)bytes);
+        response_peak = peak_kib();
+        cJSON_free(payload);
+    }
     mt_ruleset_snapshot_free(snap);
     if (argc == 4) { CHECK(mt_config_save_file(&cfg, "0.8.8", argv[3]) == MT_OK); }
-    printf("{\"rows\":%zu,\"load_ns\":%" PRIu64 ",\"build_ns\":%" PRIu64
+    printf("{\"repetitions\":%u,\"rows\":%zu,\"load_ns\":%" PRIu64 ",\"build_ns\":%" PRIu64
            ",\"load_peak_kib\":%ld,\"peak_kib\":%ld,\"hits\":%u,\"misses\":%u,"
-           "\"hit_ns\":%" PRIu64 ",\"miss_ns\":%" PRIu64 "}\n",
-           rows, load, build, loaded, peak, hits, misses, hit_ns, miss_ns);
+           "\"hit_ns\":%" PRIu64 ",\"miss_ns\":%" PRIu64 ","
+           "\"response_bytes\":%zu,\"response_crc32\":%lu,\"response_ns\":%" PRIu64
+           ",\"response_peak_kib\":%ld}\n",
+           repetitions, rows, load, build, loaded, peak, hits, misses, hit_ns, miss_ns,
+           bytes, checksum, encode, response_peak);
     mt_config_clear(&cfg);
     return 0;
 }

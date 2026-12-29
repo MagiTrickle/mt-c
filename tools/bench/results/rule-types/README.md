@@ -5,19 +5,20 @@ API and configures a blackhole route. The subscription source is loopback.
 No public sites are queried. All fixtures use ordinary per-row IDs and no
 compiled lists.
 
-| Fixture | Group rule | Typed subscription | Share in mixed |
-| --- | --- | --- | ---: |
-| domain | exact host | DOMAIN | 50% |
-| namespace | host and subdomains | DOMAIN-SUFFIX | 25% |
-| wildcard | `*.host` | DOMAIN-WILDCARD | 10% |
-| keyword | `*literal*` | DOMAIN-KEYWORD | 5% |
-| regex | anchored PCRE2 pattern | DOMAIN-REGEX | 1% |
-| subnet | IPv4 /29 | IP-CIDR | 6% |
-| subnet6 | IPv6 /64 | IP-CIDR6 | 3% |
+| Fixture | Group rule | Typed subscription | mixed | no-namespace |
+| --- | --- | --- | ---: | ---: |
+| domain | exact host | DOMAIN | 50% | 60% |
+| namespace | host and subdomains | DOMAIN-SUFFIX | 25% | 0% |
+| wildcard | `*.host` | DOMAIN-WILDCARD | 10% | 12% |
+| keyword | `*literal*` | DOMAIN-KEYWORD | 5% | 10% |
+| regex | anchored PCRE2 pattern | DOMAIN-REGEX | 1% | 1% |
+| subnet | IPv4 /29 | IP-CIDR | 6% | 10% |
+| subnet6 | IPv6 /64 | IP-CIDR6 | 3% | 5% |
+| glob | `sv?-*.host` | DOMAIN-WILDCARD | 0% | 2% |
 
-The ratios are one synthetic workload. The generator repeats this mix
-every 100 rows. A single-type fixture uses 100% of the indicated pattern.
-Use a multiple of 100 for mixed groups. Adding `--first 1` to each command
+The ratios are synthetic. The generator repeats each mix every 100
+rows. A single-type fixture uses 100% of the indicated pattern. Use a
+multiple of 100 for mixed groups. Adding `--first 1` to each command
 removes the first rule of each kind and appends a different one of the
 same kind. The remaining sources keep their IDs. Subscriptions fetched
 from the HTTP source receive IDs from the daemon.
@@ -58,6 +59,15 @@ load and again after lookups, before any optional save. Neither measurement
 includes the kernel sets, routing, simultaneous reload or an HTTP response.
 Static networks bypass the DNS matcher. The five unrelated DNS probes for
 a pure subnet fixture only verify that property.
+
+Set `QUERY_REPEATS=N` to test each name N times in succession before
+moving to the next name. Divide `hit_ns` or `miss_ns` by its count and
+the number of repetitions to obtain a per-query mean. Markers on standard
+error delimit the query loop. Set `BENCH_RESPONSE=1` for one complete
+group GET or manual subscription sync JSON response. This includes the
+active matcher and the final string. The byte count, CRC32 and additional
+high-water measurement describe the encoded response before the transport.
+The load and query peaks exclude that optional step.
 
 ## Router checks
 
