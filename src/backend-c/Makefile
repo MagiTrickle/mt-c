@@ -111,7 +111,7 @@ CORE_SRCS := \
     src/crypto/base64.c \
     src/crypto/crypt.c
 
-# Config/rules/subscriptions: need libyaml + libpcre2-8 (host + feed
+# Config/rules/subscriptions: need libyaml + libpcre2-8 + zlib (host + feed
 # sysroots; the cross skeleton target builds core only until Phase 8
 # toolchain descriptors provide the dep sysroots).
 CONFIG_SRCS := \
@@ -247,7 +247,7 @@ FUZZ_BINS := $(FUZZ_SRCS:tests/fuzz/%.c=$(BUILDDIR)/fuzz/%)
 # cross smoke build).
 #
 # A CROSS_COMPILE build with no SYSROOT normally has nowhere to find those
-# 5 libs for the target arch, so it stays core-only, exactly as before
+# 6 libs for the target arch, so it stays core-only, exactly as before
 # Phase 8. Feed SDKs already configure the compiler sysroot and expose
 # dependency headers/libs through their target flags; they opt into the
 # full daemon with WITH_DEPS=1 instead of adding a second --sysroot.

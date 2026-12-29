@@ -133,7 +133,7 @@ its absence is not evidence that an SDK or package architecture is missing.
 See D-96 for the correction to the earlier discovery policy.
 
 OpenWrt dependency recipes are installed and compiled explicitly (`yaml`,
-`pcre2`, `libmnl`, `curl`). cJSON remains an in-tree SDK package pinned to its
+`pcre2`, `libmnl`, `zlib`, `curl`). cJSON remains an in-tree SDK package pinned to its
 source tag and linked privately; the other feed libraries remain shared.
 No host-glibc binary is substituted for an SDK build. Each package must pass
 its package metadata and ELF checks before it is uploaded. Release and manual

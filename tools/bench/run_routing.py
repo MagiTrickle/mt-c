@@ -49,8 +49,9 @@ def git(*args):
 def build(tree, binary, journal):
     """Use each tree's own sources, even for files that share an interface."""
     sources = list(SOURCES)
-    if (tree / "src/rules/namespace_index.c").exists():
-        sources.append("src/rules/namespace_index.c")
+    for path in ("src/rules/namespace_index.c", "src/util/file_input.c", "src/platform/large_alloc.c"):
+        if (tree / path).exists():
+            sources.append(path)
     flags = FLAGS.copy()
     if journal:
         flags.append("-DHAVE_JOURNAL_MATCH")
@@ -74,6 +75,8 @@ def build(tree, binary, journal):
     for path in sorted(inputs):
         digest.update(path.encode() + b"\0" + hashlib.sha256((tree / path).read_bytes()).digest())
     base = ["gcc", *flags, str(HARNESS), *adapters, *sources, "-lpcre2-8", "-lcjson", "-lpthread", "-lm"]
+    if "src/util/file_input.c" in sources:
+        base.append("-lz")
     subprocess.run([*base, "-o", binary], check=True, cwd=tree)
     wrap = ["-Wl,--wrap=" + f for f in ("malloc", "calloc", "realloc", "strdup")]
     subprocess.run([*base, "-DCOUNT_ALLOCATIONS", *wrap, "-o", str(binary) + "-count"],

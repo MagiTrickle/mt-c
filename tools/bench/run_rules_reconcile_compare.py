@@ -39,8 +39,10 @@ RULESET = "src/backend-c/src/netfilter/ruleset.c"
 HARNESS = "tools/bench/rules_reconcile_bench.c"
 COMMON_SOURCES = (
     "src/backend-c/src/rules/namespace_index.c",
+    "src/backend-c/src/util/file_input.c", "src/backend-c/src/platform/large_alloc.c",
     "src/backend-c/src/rules/match.c", "src/backend-c/src/rules/wildcard.c",
     "src/backend-c/src/dns_cache/cache.c", "src/backend-c/src/config/models.c",
+    "src/backend-c/src/subscriptions/runtime.c", "src/backend-c/src/subscriptions/subparse.c",
     "src/backend-c/src/util/lookup.c", "src/backend-c/src/util/err.c",
     "src/backend-c/src/logging/log.c",
 )
@@ -66,7 +68,7 @@ def build_binaries(directory):
     common = ["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow",
               "-Wformat=2", "-Wundef", "-Wstrict-prototypes", "-Wmissing-prototypes", "-Werror",
               "-D_POSIX_C_SOURCE=200809L", "-ffunction-sections", "-fdata-sections", "-Isrc/backend-c/include",
-              HARNESS, *COMMON_SOURCES, "-Wl,--gc-sections", "-lpcre2-8"]
+              HARNESS, *COMMON_SOURCES, "-Wl,--gc-sections", "-lpcre2-8", "-lz"]
     commands, binaries = {}, {}
     for variant in ("baseline", "candidate"):
         binary = directory / ("rules-reconcile-" + variant)

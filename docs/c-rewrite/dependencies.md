@@ -159,6 +159,7 @@ Sanitizers: host builds only.
 | Dep | Link | Entware | OpenWrt | Reason |
 |---|---|---|---|---|
 | libyaml | dyn | ✓ | ✓ | config |
+| zlib | dyn | ✓ | ✓ | gzip configuration and local domain lists |
 | cJSON | dyn (or vendor) | ✓ | ✓ | API JSON |
 | PCRE2 (8-bit) | dyn | ✓ | ✓ | regex rules |
 | libcurl (+feed TLS) | dyn | ✓ | ✓ | subscriptions https |
