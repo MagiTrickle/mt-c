@@ -87,6 +87,17 @@ jobs:
           python3 -B ../../tools/bench/rule_store_io.py --rows 1000 --trials 1 --shapes router no-namespace
           python3 -B ../../tools/bench/rule_store_io.py --rows 1000 --trials 1 --shapes router no-namespace --reload
           python3 -B ../../tools/bench/rule_store_io.py --rows 1000 --trials 1 --shapes router no-namespace --responses
+      - name: Check HTTP responses while serving DNS
+        if: matrix.task == 'build-test' && matrix.variant == 'generic'
+        working-directory: src/backend-c
+        run: |
+          make -j"$(nproc)" -f Makefile -f ../../tools/bench/http-latency/bench.mk CFLAGS_EXTRA=-Werror bench_http_latency
+          work=$(mktemp -d "$RUNNER_TEMP/router-http-XXXXXX")
+          python3 -B ../../tools/bench/rule_types.py group router 100 > "$work/seed"
+          python3 -B ../../tools/bench/rule_types.py cases router 10000 > "$work/cases"
+          BENCH_EXPORT=compact BENCH_GROUP_ROWS=10000 build/host/bench-rule-types "$work/seed" "$work/cases" "$work/router.mtc"
+          python3 -B ../../tools/bench/http-latency/bench.py "$work/router.mtc" --rows 10000 --trials 1 > "$work/timing.csv"
+          python3 -c 'import csv,sys; a=list(csv.DictReader(sys.stdin)); assert len(a)==6 and all(int(r["batches"])>1 for r in a if r["phase"]=="prep")' < "$work/timing.csv"
       - name: Check platform payload isolation
         if: matrix.task == 'build-test'
         run: |
