@@ -728,6 +728,41 @@ the writable event. A unit test exercises that order deterministically.
 The last run also preserved the PID, inode and configuration digest.
 An open connection can still have long pauses between heartbeats.
 
+### Concurrent requests on the running daemon
+
+[router-http-2m.csv](router-http-2m.csv) uses the same live group on KN-3812.
+Download `groups/12345678/rules`, `groups?with_rules=true` and
+`system/config/snapshot` under `/api/v1/` over separate connections.
+Stream the JSON into an independent array hash, verify each exact
+Content-Length, compute the revision over the serialized inner config
+and check the remaining fields. Read 32 KiB of one additional rules
+response and close the connection. Check that the daemon PID, group
+metadata and configuration digest survive.
+
+The three runs returned identical arrays of 183,800,559 bytes and the
+same snapshot revision `f20456768a6bad61`. A snapshot is slightly larger
+on the Keenetic than on the generic host. The CSV gives total wall time
+to the final client read, before waiting on concurrent probes. RSS
+measurements are process samples. VmHWM includes earlier operations.
+
+* After the first 32 KiB, request group metadata and run 69 DNS queries.
+  On `5fd02f0` the first snapshot delivered the expected revision but
+  DNS question 3 over TCP timed out. The table uses the successful retry.
+* Where available, `prepare_small_gets` counts metadata requests started
+  while waiting for headers, with a one-second delay between probes.
+  The last one may complete after the headers. On `8e80a0e` the snapshot
+  probe took 20.59 seconds. On `82697a9` there were 52 such probes
+  with a maximum of 6.47 seconds before or across the header boundary.
+* On `82697a9` also launch a separate 69-question UDP and TCP probe one
+  second after starting each download. Check all answers and kernel set
+  memberships. All three probes passed. Only the snapshot probe returned
+  over SSH before the HTTP headers arrived. The DNS query duration
+  excludes process startup, SSH and the subsequent ipset checks.
+* The snapshot header itself took 86 seconds in the last run. Both
+  scheduling and hashing can delay the first byte. Use the
+  [paired host runs](#dns-during-preparation-of-large-http-responses)
+  to separate event loop batch length from whole-request latency.
+
 ### Signed WebUI updates and manual storage selection
 
 [router-web-storage.csv](router-web-storage.csv) records two disposable
