@@ -6034,6 +6034,18 @@ on completion, timeout or disconnect. Across clients, cap the vector
 reservations at one quarter of the large allocation budget. The per-request
 staging check can impose a lower limit.
 
+Measuring the entire body and computing the revision can each take many
+turns on embedded CPUs. Copy metadata and retain the rows before yielding.
+Measure up to 512 records or about 64 KiB per turn (a single row is
+indivisible), then visit at most 64 KiB per turn for the revision. Both
+passes precede the first response header. An accepted deferred response
+can enter the same preparation phase. An incomplete step must advance a
+finite cursor, after which it gets a fresh idle timer. If another handler
+delayed the loop past that timer, check for writability before abandoning
+preparation. A generated body likewise gets one write attempt and expires
+if the socket is still blocked. Keep the import's revision check synchronous
+with its transaction so another request cannot slip between them.
+
 Compute the opaque preview revision over the same canonical JSON chunks
 that make up the snapshot. When applying a metadata-only import, match
 the current subscription by both ID and URL, parse the requested settings

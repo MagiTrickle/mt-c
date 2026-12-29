@@ -23,14 +23,18 @@ typedef struct row_array {
     row_ref_t *refs;
     char *overrides;
     size_t bytes, count, index;
-    bool group, emitted;
+    bool group;
     const char *suffix;
     size_t suffix_len;
 } row_array_t;
 
 struct mt_rows_output {
     row_array_t *first, *last, *current;
-    size_t budget, rows_length, longest;
+    size_t budget, rows_length, longest, metadata_len;
+    /* Separate from a->index, which only counts released references. */
+    size_t cursor;
+    int status;
+    bool measured;
     char *metadata, *scratch;
     const char *piece;
     size_t left;
@@ -207,14 +211,9 @@ bool mt_rows_add(mt_rows_output_t **slot, cJSON *obj, mt_rule_t *const *group,
     if (!n || (group == NULL) == (sub == NULL) || n > SIZE_MAX / sizeof(row_ref_t)) { return false; }
     row_array_t *a = new_array(slot, n * sizeof(row_ref_t), false);
     if (!a) { return false; }
-    mt_rows_output_t *out = *slot;
     a->group = group != NULL;
     for (size_t i = 0; i < n; i++) {
         if (!retain(a, group ? group[i] : NULL, sub ? sub[i] : NULL)) { return false; }
-        size_t len = encode(a, i, NULL, SIZE_MAX);
-        if (len >= SIZE_MAX - out->rows_length) { return false; }
-        out->rows_length += len;
-        if (len > out->longest) { out->longest = len; }
     }
     return mt_json_add_static(obj, "rules", cJSON_CreateRaw(ARRAY_MARK));
 }
@@ -251,9 +250,11 @@ bool mt_rows_add_overrides(mt_rows_output_t **slot, cJSON *obj, const mt_subscri
     return mt_json_add_static(obj, "overrides", cJSON_CreateRaw(ARRAY_MARK));
 }
 
-bool mt_rows_prepare(mt_rows_output_t *out, const cJSON *body, size_t *length)
+/* Builders may have borrowed strings. Bind all placeholders and copy the
+ * rest of the document before the first return to the event loop. */
+static bool freeze_metadata(mt_rows_output_t *out, const cJSON *body)
 {
-    if (!body || !out->first || out->metadata || out->longest > out->budget) { return false; }
+    if (!body || !out->first || out->metadata) { return false; }
     out->metadata = mt_json_dump(body);
     if (!out->metadata) { return false; }
     char *mark = strchr(out->metadata, ARRAY_MARK[0]);
@@ -267,45 +268,107 @@ bool mt_rows_prepare(mt_rows_output_t *out, const cJSON *body, size_t *length)
         mark = strchr(mark + 1, ARRAY_MARK[0]);
         a->suffix_len = mark ? (size_t)(mark - a->suffix) : strlen(a->suffix);
     }
-    size_t meta = strlen(out->metadata);
-    if (mark || meta > SIZE_MAX - out->rows_length) { return false; }
-    if (out->longest && !out->scratch) {
-        out->scratch = malloc(out->longest);
-        if (!out->scratch) { return false; }
-    }
+    out->metadata_len = strlen(out->metadata);
+    if (mark || out->metadata_len > SIZE_MAX - out->rows_length) { return false; }
     out->current = out->first;
-    *length = meta + out->rows_length;
+    out->cursor = 0;
     return true;
 }
 
-bool mt_rows_visit(mt_rows_output_t *out, const cJSON *body, mt_rows_visit_fn visit, void *ud)
+/* Give the resolver a turn while computing Content-Length and the
+ * snapshot revision, even before the first HTTP header can be sent. */
+enum { PREPARE_BYTES = 64 * 1024, PREPARE_ROWS = 512 };
+
+static mt_err_t measure_step(mt_rows_output_t *out)
+{
+    if (out->measured) { return MT_OK; }
+    size_t start = out->rows_length;
+    for (size_t i = 0; out->current; i++) {
+        if (i == PREPARE_ROWS || out->rows_length - start >= PREPARE_BYTES) { return MT_ERR_AGAIN; }
+        row_array_t *a = out->current;
+        if (out->cursor < a->count) {
+            size_t n = encode(a, out->cursor++, NULL, SIZE_MAX);
+            if (n > out->budget || n >= SIZE_MAX - out->rows_length) { return MT_ERR_NOMEM; }
+            out->rows_length += n;
+            if (n > out->longest) { out->longest = n; }
+        }
+        if (out->cursor == a->count) {
+            out->current = a->next;
+            out->cursor = 0;
+        }
+    }
+    if (out->metadata_len > SIZE_MAX - out->rows_length) { return MT_ERR_NOMEM; }
+    if (out->longest) {
+        out->scratch = malloc(out->longest);
+        if (!out->scratch) { return MT_ERR_NOMEM; }
+    }
+    out->measured = true;
+    out->current = out->first;
+    return MT_OK;
+}
+
+bool mt_rows_prepare(mt_rows_output_t *out, const cJSON *body, size_t *length)
+{
+    if (!freeze_metadata(out, body)) { return false; }
+    mt_err_t err;
+    do { err = measure_step(out); } while (err == MT_ERR_AGAIN);
+    if (err != MT_OK) { return false; }
+    *length = out->metadata_len + out->rows_length;
+    return true;
+}
+
+/* Both the revision and the wire body must see exactly the same bytes.
+ * Only the wire pass releases rows as they are encoded. */
+static bool next_piece(mt_rows_output_t *out, bool consume)
+{
+    row_array_t *a = out->current;
+    if (a->overrides && !out->cursor) {
+        out->piece = a->overrides;
+        out->left = a->bytes;
+        out->cursor = 1;
+    } else if (out->cursor < a->count) {
+        size_t n = encode(a, out->cursor++, out->scratch, out->longest);
+        if (n == SIZE_MAX) { return false; }
+        if (consume) { release_one(a); }
+        out->piece = out->scratch;
+        out->left = n;
+    } else {
+        out->piece = a->suffix;
+        out->left = a->suffix_len;
+        out->current = a->next;
+        out->cursor = 0;
+        if (consume) { drop_array(out); }
+    }
+    return true;
+}
+
+mt_err_t mt_rows_visit_step(mt_rows_output_t *out, const cJSON *body, mt_rows_visit_fn visit, void *ud)
 {
     if (!out) {
         char *data = mt_json_dump(body);
-        if (!data) { return false; }
+        if (!data) { return MT_ERR_NOMEM; }
         visit(ud, data, strlen(data));
         cJSON_free(data);
-        return true;
+        return MT_OK;
     }
-    size_t length;
-    if (!mt_rows_prepare(out, body, &length)) { return false; }
-    visit(ud, out->piece, out->left);
-    for (row_array_t *a = out->first; a; a = a->next) {
-        if (a->overrides) { visit(ud, a->overrides, a->bytes); }
-        for (size_t i = 0; i < a->count; i++) {
-            size_t n = encode(a, i, out->scratch, out->longest);
-            if (n == SIZE_MAX) { return false; }
-            visit(ud, out->scratch, n);
-        }
-        visit(ud, a->suffix, a->suffix_len);
+    if (!out->metadata && !freeze_metadata(out, body)) { return MT_ERR_NOMEM; }
+    mt_err_t err = measure_step(out);
+    if (err != MT_OK) { return err; }
+    size_t remaining = PREPARE_BYTES;
+    while (out->left || out->current) {
+        if (!remaining) { return MT_ERR_AGAIN; }
+        if (!out->left && !next_piece(out, false)) { return MT_ERR_NOMEM; }
+        size_t n = out->left < remaining ? out->left : remaining;
+        visit(ud, out->piece, n);
+        out->piece += n;
+        out->left -= n;
+        remaining -= n;
     }
-    /* The HTTP response will add its envelope before preparing again. */
+    /* Retain the measured row lengths for the outer envelope. */
     cJSON_free(out->metadata);
     out->metadata = NULL;
     out->piece = NULL;
-    out->left = 0;
-    out->current = NULL;
-    return true;
+    return MT_OK;
 }
 
 size_t mt_rows_next(void *ud, uint8_t *dst, size_t capacity)
@@ -322,33 +385,29 @@ size_t mt_rows_next(void *ud, uint8_t *dst, size_t capacity)
             out->left -= n;
             continue;
         }
-        row_array_t *a = out->current;
-        if (!a) { break; }
-        if (a->overrides && !a->emitted) {
-            out->piece = a->overrides;
-            out->left = a->bytes;
-            a->emitted = true;
-        } else if (a->index < a->count) {
-            size_t n = encode(a, a->index, out->scratch, out->longest);
-            if (n == SIZE_MAX) { return 0; }
-            release_one(a);
-            out->piece = out->scratch;
-            out->left = n;
-        } else {
-            out->piece = a->suffix;
-            out->left = a->suffix_len;
-            out->current = a->next;
-            drop_array(out);
-        }
+        if (!out->current) { break; }
+        if (!next_piece(out, true)) { return 0; }
     }
     return used;
+}
+
+static bool prepare_response(void *ud, mt_http_res_t *res)
+{
+    mt_rows_output_t *out = ud;
+    mt_err_t err = measure_step(out);
+    if (err == MT_ERR_AGAIN) { return false; }
+    if (err != MT_OK) { mt_rows_release(out); }
+    else if (mt_http_res_write_generated(res, out->status, "application/json; charset=utf-8",
+                                         out->metadata_len + out->rows_length,
+                                         mt_rows_next, mt_rows_release, out)) { return true; }
+    mt_http_res_write_error(res, 500, "failed to encode response");
+    return true;
 }
 
 void mt_rows_send(mt_http_res_t *res, mt_http_deferred_t *pending, int status,
                   cJSON *body, mt_rows_output_t *out)
 {
-    size_t length;
-    if (!out || !mt_rows_prepare(out, body, &length)) {
+    if (!out || !freeze_metadata(out, body)) {
         if (out) {
             mt_rows_release(out);
             cJSON_Delete(body);
@@ -359,10 +418,7 @@ void mt_rows_send(mt_http_res_t *res, mt_http_deferred_t *pending, int status,
         return;
     }
     cJSON_Delete(body);
-    const char *type = "application/json; charset=utf-8";
-    if (pending) {
-        mt_http_deferred_generated(pending, status, type, length, mt_rows_next, mt_rows_release, out);
-    } else if (!mt_http_res_write_generated(res, status, type, length, mt_rows_next, mt_rows_release, out)) {
-        mt_http_res_write_error(res, 500, "failed to encode response");
-    }
+    out->status = status;
+    if (out->measured && !pending) { (void)prepare_response(out, res); }
+    else { mt_http_res_prepare(res, pending, prepare_response, mt_rows_release, out); }
 }

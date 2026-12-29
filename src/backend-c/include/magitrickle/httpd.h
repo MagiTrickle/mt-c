@@ -137,6 +137,17 @@ void mt_http_res_write(mt_http_res_t *res, int status, const char *content_type,
  * must not use data after this call, even for an empty or discarded body. */
 void mt_http_res_write_owned(mt_http_res_t *res, int status, const char *content_type,
                              uint8_t *data, size_t len);
+typedef void (*mt_http_generate_free_fn)(void *ud);
+/* Supply either a handler response or a pending deferral on the loop thread.
+ * Always consumes pending and ud. The request is released before the first
+ * step, so ud must own its inputs. Each turn, make bounded progress and return
+ * false without modifying res, or finish a finite response (including errors
+ * or generated bodies) and return true, taking ownership of ud. Until then
+ * cancel, if supplied, runs exactly once on replacement, failure, disconnect
+ * or teardown. Each completed step resets the idle deadline. */
+typedef bool (*mt_http_prepare_fn)(void *ud, mt_http_res_t *res);
+void mt_http_res_prepare(mt_http_res_t *res, mt_http_deferred_t *pending,
+                         mt_http_prepare_fn step, mt_http_generate_free_fn cancel, void *ud);
 /* A finite response with a known Content-Length. On the loop thread next
  * writes 1..capacity bytes at a time, up to total bytes in all. It may run
  * after the handler returns, so ud must own everything it needs. Returning
@@ -147,15 +158,9 @@ void mt_http_res_write_owned(mt_http_res_t *res, int status, const char *content
  * replacement, disconnect or teardown. False means setup failed and res
  * is unchanged. Use mt_http_res_on_sent for actual write completion. */
 typedef size_t (*mt_http_generate_fn)(void *ud, uint8_t *dst, size_t capacity);
-typedef void (*mt_http_generate_free_fn)(void *ud);
 bool mt_http_res_write_generated(mt_http_res_t *res, int status, const char *content_type,
                                  size_t total, mt_http_generate_fn next,
                                  mt_http_generate_free_fn release, void *ud);
-/* Complete a deferral on the loop thread. Consumes pending and ud even
- * after disconnect or server teardown. A setup failure produces a 500. */
-void mt_http_deferred_generated(mt_http_deferred_t *pending, int status, const char *content_type,
-                                size_t total, mt_http_generate_fn next,
-                                mt_http_generate_free_fn release, void *ud);
 /* Consumes the JSON tree synchronously. NULL or an encoding failure
  * produces a 500 response and returns false. */
 bool mt_http_res_write_json(mt_http_res_t *res, int status, cJSON *obj);

@@ -195,7 +195,7 @@ TEST late_fetch_completion_after_deadline_is_safe(void)
 enum generate_result { COMPLETE, TOO_SHORT, TOO_LONG };
 typedef struct generator_probe {
     enum generate_result result;
-    int fills, releases, completions;
+    int fills, releases, completions, steps;
     bool sent;
 } generator_probe_t;
 
@@ -290,7 +290,11 @@ TEST generated_response_yields_and_rejects_length_mismatches(void)
         char buf[MT_HTTPD_GENERATE_BYTES + 256];
         ssize_t n = recv(pair[1], buf, sizeof(buf), 0);
         ASSERT(n > (ssize_t)MT_HTTPD_GENERATE_BYTES);
-        on_conn_writable(loop, pair[0], EPOLLOUT, c);
+        if (result == COMPLETE) {
+            /* A blocked event loop may deliver a timer before EPOLLOUT. */
+            ASSERT_EQ(MT_OK, mt_loop_del_timer(loop, c->idle_timer_id));
+            on_idle_timeout(loop, c);
+        } else { on_conn_writable(loop, pair[0], EPOLLOUT, c); }
         ASSERT_EQ(2, p.fills);
         ASSERT_EQ(1, p.releases);
         ASSERT_EQ(1, p.completions);
@@ -438,9 +442,19 @@ TEST empty_generated_bodies_release_without_filling(void)
     PASS();
 }
 
+static bool prepare_generator(void *ud, mt_http_res_t *res)
+{
+    generator_probe_t *p = ud;
+    if (!p->steps++) { return false; }
+    if (!mt_http_res_write_generated(res, 202, "text/plain", 3, fill_body, release_body, p)) {
+        mt_http_res_write_error(res, 500, "failed to encode response");
+    }
+    return true;
+}
+
 TEST deferred_generator_after_fetch(void)
 {
-    enum { READY, NO_BUFFER, PEER_GONE, SERVER_GONE };
+    enum { READY, NO_STATE, NO_BUFFER, EXPIRED, PEER_GONE, SERVER_GONE };
     for (int mode = READY; mode <= SERVER_GONE; ++mode) {
         mt_loop_t *loop;
         mt_httpd_t *server;
@@ -464,12 +478,39 @@ TEST deferred_generator_after_fetch(void)
             ASSERT(!pending->conn);
         }
         generator_probe_t p = {0};
-        fail_next_malloc = mode == NO_BUFFER;
-        mt_http_deferred_generated(pending, 202, "text/plain", 3, fill_body, release_body, &p);
+        fail_next_malloc = mode == NO_STATE;
+        mt_http_res_prepare(NULL, pending, prepare_generator, release_body, &p);
+        ASSERT(!fail_next_malloc);
+        ASSERT_EQ(0, p.steps);
+        if (mode == READY || mode == NO_BUFFER || mode == EXPIRED) {
+            ASSERT(server->conns == c && !c->pending && c->preparing);
+            int prior = c->idle_timer_id;
+            ASSERT(prior);
+            if (mode == READY) {
+                ASSERT_EQ(MT_OK, mt_loop_del_timer(loop, prior));
+                on_idle_timeout(loop, c);
+            } else { on_conn_readable(loop, pair[0], EPOLLOUT, c); }
+            ASSERT_EQ(1, p.steps);
+            ASSERT_EQ(0, p.releases);
+            ASSERT(c->idle_timer_id && c->idle_timer_id != prior);
+            ASSERT_EQ(MT_HTTPD_IDLE_TIMEOUT_MS, last_timeout);
+            if (mode == EXPIRED) {
+                char pad[4096] = {0};
+                while (send(pair[0], pad, sizeof(pad), MSG_NOSIGNAL) > 0) {}
+                ASSERT(errno == EAGAIN || errno == EWOULDBLOCK);
+                ASSERT_EQ(MT_OK, mt_loop_del_timer(loop, c->idle_timer_id));
+                on_idle_timeout(loop, c);
+                ASSERT(!server->conns);
+            } else {
+                fail_next_malloc = mode == NO_BUFFER;
+                on_conn_readable(loop, pair[0], EPOLLOUT, c);
+                ASSERT_EQ(2, p.steps);
+            }
+        }
         ASSERT(!fail_next_malloc);
         ASSERT_EQ(mode == READY, p.fills);
         ASSERT_EQ(1, p.releases);
-        if (mode == READY || mode == NO_BUFFER) {
+        if (mode == READY || mode == NO_BUFFER || mode == NO_STATE) {
             ASSERT(server->conns == c && !c->pending);
             char buf[512] = {0};
             ASSERT(recv(pair[1], buf, sizeof(buf) - 1, 0) > 0);
@@ -478,7 +519,8 @@ TEST deferred_generator_after_fetch(void)
                 ASSERT(strstr(buf, "\r\n\r\nxxx"));
             } else {
                 ASSERT(strstr(buf, "500 Internal Server Error"));
-                ASSERT(strstr(buf, "{\"error\":\"failed to encode response\"}"));
+                ASSERT(strstr(buf, mode == NO_STATE ? "{\"error\":\"out of memory\"}" :
+                                                       "{\"error\":\"failed to encode response\"}"));
             }
         }
         if (mode != PEER_GONE) { close(pair[1]); }

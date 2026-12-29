@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,6 +58,12 @@ typedef struct body_generator {
     size_t remaining; /* not yet generated, excludes bytes awaiting send */
 } body_generator_t;
 
+typedef struct response_preparation {
+    mt_http_prepare_fn step;
+    mt_http_generate_free_fn cancel;
+    void *ud;
+} response_preparation_t;
+
 struct mt_http_res {
     mt_http_deferred_t *deferred;
     bool waits_for_fetch;
@@ -66,6 +73,7 @@ struct mt_http_res {
     uint8_t *body;
     size_t body_len;
     body_generator_t generator;
+    response_preparation_t prepare;
     bool responded;
     bool streaming;
     mt_http_sent_fn on_sent;
@@ -102,6 +110,7 @@ struct mt_httpd {
 
 struct mt_http_conn {
     mt_http_deferred_t *pending;
+    mt_http_res_t *preparing;
     mt_http_stream_t *stream;
     mt_httpd_t *server;
     mt_http_conn_t *next;
@@ -236,6 +245,9 @@ static void release_generator(body_generator_t *g) {
 }
 
 static void discard_response_body(mt_http_res_t *res) {
+    response_preparation_t job = res->prepare;
+    res->prepare = (response_preparation_t){0};
+    if (job.cancel) { job.cancel(job.ud); }
     release_generator(&res->generator);
     free(res->body);
     res->body = NULL;
@@ -373,13 +385,18 @@ static route_t *match_route(mt_httpd_t *h, const char *method, const char *path,
 static void stream_cleanup(mt_http_conn_t *c);
 
 static void conn_destroy(mt_http_conn_t *c) {
+    /* A completion callback may dispose of the outstanding deferral. */
+    if (c->pending) { c->pending->conn = NULL; c->pending = NULL; }
     if (c->on_sent) {
         mt_http_sent_fn callback = c->on_sent;
         c->on_sent = NULL;
         callback(c->on_sent_ud, false);
     }
     stream_cleanup(c);
-    if (c->pending) { c->pending->conn = NULL; c->pending = NULL; }
+    if (c->preparing) {
+        discard_response_body(c->preparing);
+        free(c->preparing);
+    }
     if (c->idle_timer_id) { mt_loop_del_timer(c->server->loop, c->idle_timer_id); }
     mt_loop_del_fd(c->server->loop, c->fd);
     close(c->fd);
@@ -402,10 +419,26 @@ static void conn_close(mt_http_conn_t *c) {
     conn_destroy(c);
 }
 
+static void prepare_response(mt_http_conn_t *c);
+static void start_write(mt_http_conn_t *c, bool first);
+
 static void on_idle_timeout(mt_loop_t *loop, void *ud) {
     (void)loop;
     mt_http_conn_t *c = ud;
     c->idle_timer_id = 0;
+    /* Another handler can block the loop in a long configuration save.
+     * An overdue timer may run before a ready socket. Give an active
+     * encoder one chance to progress, still closing on backpressure. */
+    if (c->preparing) {
+        struct pollfd pfd = {.fd = c->fd, .events = POLLOUT};
+        if (poll(&pfd, 1, 0) > 0 && pfd.revents == POLLOUT) {
+            prepare_response(c);
+            return;
+        }
+    } else if (c->generator.next) {
+        start_write(c, false);
+        return;
+    }
     conn_close(c);
 }
 
@@ -493,8 +526,8 @@ static void start_write(mt_http_conn_t *c, bool first) {
          * large reply. Renew the write deadline only on socket progress. */
         if (first || c->wbuf_sent != before) {
             reset_idle_timer(c);
-            if (!c->idle_timer_id) { conn_close(c); return; }
         }
+        if (!c->idle_timer_id) { conn_close(c); return; }
         if (drained) {
             /* The next turn reuses wbody without repeating the header. */
             c->wbuf_len = c->wbody_len = c->wbuf_sent = 0;
@@ -560,8 +593,29 @@ static const char *reason_phrase(int status) {
 /* Consume res->body even on failure. The connection now owns the bytes
  * through short writes, keep-alive reset, timeout or peer disconnect. */
 static void send_response(mt_http_conn_t *c, mt_http_res_t *res) {
-    c->on_sent = res->on_sent;
-    c->on_sent_ud = res->on_sent_ud;
+    if (res->on_sent) {
+        c->on_sent = res->on_sent;
+        c->on_sent_ud = res->on_sent_ud;
+    }
+    if (res->prepare.step) {
+        /* Keep handler headers across turns. The existing read watch also
+         * handles preparation until the finite writer takes over.
+         * A peer may shut down its write half and still expect a reply. */
+        if (c->rbuf) { release_request(c); }
+        c->preparing = malloc(sizeof(*res));
+        if (c->preparing) {
+            *c->preparing = *res;
+            c->preparing->responded = false;
+            res->prepare = (response_preparation_t){0};
+            reset_idle_timer(c);
+            if (!c->idle_timer_id ||
+                mt_loop_mod_fd(c->server->loop, c->fd, EPOLLOUT) != MT_OK) {
+                conn_close(c);
+            }
+            return;
+        }
+        mt_http_res_write_error(res, 500, "out of memory");
+    }
     c->wbody = res->body;
     c->wbody_len = res->status == 204 ? 0 : res->body_len;
     c->generator = res->generator;
@@ -633,26 +687,55 @@ static mt_http_conn_t *take_deferred(mt_http_deferred_t *p) {
     return c;
 }
 
+void mt_http_res_prepare(mt_http_res_t *res, mt_http_deferred_t *pending,
+                         mt_http_prepare_fn step, mt_http_generate_free_fn cancel, void *ud) {
+    if (res && pending) {
+        if (res->deferred == pending) { mt_http_res_cancel_defer(res); }
+        else { mt_http_deferred_error(pending, 500, "invalid response preparation"); }
+        if (cancel) { cancel(ud); }
+        return;
+    }
+    mt_http_conn_t *c = take_deferred(pending);
+    mt_http_res_t ready;
+    if (c) { ready = (mt_http_res_t){0}; res = &ready; }
+    if (!res || res->streaming || res->deferred) {
+        if (cancel) { cancel(ud); }
+        return;
+    }
+    discard_response_body(res);
+    res->prepare = (response_preparation_t){.step = step, .cancel = cancel, .ud = ud};
+    res->responded = true;
+    if (!step) { mt_http_res_write_error(res, 500, "invalid response preparation"); }
+    if (c) { send_response(c, res); }
+}
+
+static void prepare_response(mt_http_conn_t *c) {
+    mt_http_res_t *res = c->preparing;
+    /* A final write replaces the body. Detach cancel before that write so
+     * ownership can pass directly from the step to a body generator. */
+    response_preparation_t job = res->prepare;
+    res->prepare = (response_preparation_t){0};
+    if (!job.step(job.ud, res)) {
+        res->prepare = job;
+        /* Even the length and revision passes alone can exceed the idle
+         * timeout. Each step advances a finite cursor over retained data. */
+        reset_idle_timer(c);
+        if (!c->idle_timer_id) { conn_close(c); }
+        return;
+    }
+    c->preparing = NULL;
+    if (!res->responded || res->prepare.step) {
+        mt_http_res_write_error(res, 500, "handler produced no response");
+    }
+    send_response(c, res); /* may destroy c */
+    free(res);
+}
+
 void mt_http_deferred_json(mt_http_deferred_t *p, int status, cJSON *obj) {
     mt_http_conn_t *c = take_deferred(p);
     if (!c) { cJSON_Delete(obj); return; }
     mt_http_res_t res = {0};
     mt_http_res_write_json(&res, status, obj);
-    send_response(c, &res);
-}
-
-void mt_http_deferred_generated(mt_http_deferred_t *p, int status, const char *content_type,
-                                size_t total, mt_http_generate_fn next,
-                                mt_http_generate_free_fn release, void *ud) {
-    mt_http_conn_t *c = take_deferred(p);
-    if (!c) {
-        if (release) { release(ud); }
-        return;
-    }
-    mt_http_res_t res = {0};
-    if (!mt_http_res_write_generated(&res, status, content_type, total, next, release, ud)) {
-        mt_http_res_write_error(&res, 500, "failed to encode response");
-    }
     send_response(c, &res);
 }
 
@@ -845,6 +928,8 @@ static void handle_complete_request(mt_http_conn_t *c) {
         /* Queuing and parsing up to 100k rows can outlast a read timeout.
          * Drop the input before waiting. Completion starts a fresh write
          * timer on backpressure. HUP/ERR still detach the weak handle. */
+        c->on_sent = res.on_sent;
+        c->on_sent_ud = res.on_sent_ud;
         discard_response_body(&res);
         if (res.waits_for_fetch) {
             release_request(c);
@@ -891,6 +976,7 @@ static void on_conn_readable(mt_loop_t *loop, int fd, uint32_t events, void *ud)
         conn_close(c);
         return;
     }
+    if (c->preparing) { prepare_response(c); return; }
     reset_idle_timer(c);
 
     for (;;) {

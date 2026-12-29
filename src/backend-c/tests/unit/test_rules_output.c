@@ -9,6 +9,23 @@
 
 enum { ROWS = 257 };
 
+typedef struct {
+    const char *expected;
+    size_t pos, length;
+    bool mismatch;
+} visit_probe_t;
+
+static void check_piece(void *ud, const char *bytes, size_t n)
+{
+    visit_probe_t *p = ud;
+    if (p->mismatch || n > p->length - p->pos ||
+        memcmp(p->expected + p->pos, bytes, n)) {
+        p->mismatch = true;
+        return;
+    }
+    p->pos += n;
+}
+
 static cJSON *response(mt_group_t *g, mt_subscription_t *s, mt_rows_output_t **rows)
 {
     cJSON *root = cJSON_CreateObject();
@@ -63,13 +80,10 @@ TEST bytes_and_content_length_survive_concurrent_edits(void)
     mt_rows_output_t *rows = NULL;
     tree = response(&g, &s, &rows);
     ASSERT(tree && rows);
-    size_t total = 0;
-    ASSERT(mt_rows_prepare(rows, tree, &total));
-    ASSERT_EQ(strlen(expected), total);
-    cJSON_Delete(tree);
-    /* Handlers have returned. Request fields and both live vectors can
-     * change or disappear while a slow connection still has unsent rows. */
-    memset(text, 0, sizeof(text));
+    visit_probe_t visit = {.expected = expected, .length = strlen(expected)};
+    ASSERT_EQ(MT_ERR_AGAIN, mt_rows_visit_step(rows, tree, check_piece, &visit));
+    ASSERT_EQ(0u, visit.pos); /* still measuring */
+    /* Replace both live vectors between slices of the length pass. */
     for (size_t i = 0; i < ROWS; i++) {
         ASSERT_EQ(2, group[i]->extra_refs);
         ASSERT_EQ(3, sub[i]->extra_refs);
@@ -80,6 +94,33 @@ TEST bytes_and_content_length_survive_concurrent_edits(void)
         group[i] = NULL;
         sub[i] = NULL;
     }
+    mt_err_t err;
+    size_t slices = 0;
+    do {
+        size_t start = visit.pos;
+        err = mt_rows_visit_step(rows, tree, check_piece, &visit);
+        ASSERT(!visit.mismatch);
+        if (visit.pos != start) { slices++; }
+    } while (err == MT_ERR_AGAIN);
+    ASSERT_EQ(MT_OK, err);
+    ASSERT(slices > 2);
+    ASSERT_EQ(visit.length, visit.pos);
+
+    /* As for config snapshots, add an envelope after computing the
+     * revision. Reuse measured lengths with different metadata. */
+    cJSON *envelope = cJSON_CreateObject();
+    ASSERT(envelope && mt_json_add_static(envelope, "config", tree));
+    cJSON *reference = cJSON_CreateObject();
+    ASSERT(reference && mt_json_add_static(reference, "config", cJSON_CreateRaw(expected)));
+    cJSON_free(expected);
+    expected = mt_json_dump(reference);
+    ASSERT(expected);
+    cJSON_Delete(reference);
+    size_t total = 0;
+    ASSERT(mt_rows_prepare(rows, envelope, &total));
+    ASSERT_EQ(strlen(expected), total);
+    cJSON_Delete(envelope);
+    memset(text, 0, sizeof(text));
     size_t used = 0, step = 0;
     uint8_t buffer[32768];
     const size_t chunks[] = {1, 3, 2, 4093, 7, 32768, 13};
@@ -92,6 +133,55 @@ TEST bytes_and_content_length_survive_concurrent_edits(void)
     }
     ASSERT_EQ(0u, mt_rows_next(rows, buffer, sizeof(buffer)));
     mt_rows_release(rows);
+    cJSON_free(expected);
+    PASS();
+}
+
+TEST abort_during_measurement_or_partial_override_visit(void)
+{
+    mt_rule_t rule = {.type = "domain", .rule = "foo.test"};
+    mt_sub_rule_t cached = {.type = "domain", .rule = "bar.test"};
+    mt_rule_t *group[ROWS];
+    mt_sub_rule_t *sub[ROWS];
+    for (size_t i = 0; i < ROWS; i++) { group[i] = &rule; sub[i] = &cached; }
+    mt_group_t g = {.rules = group, .n_rules = ROWS};
+    char *long_rule = malloc(90001);
+    ASSERT(long_rule);
+    memset(long_rule, '\n', 90000);
+    long_rule[90000] = 0;
+    mt_sub_override_t entry = {.rule = long_rule, .enable = -1};
+    mt_sub_override_t *overrides[] = {&entry};
+    mt_subscription_t s = {.rules = sub, .n_rules = ROWS, .overrides = overrides, .n_overrides = 1};
+    cJSON *reference = response(&g, &s, NULL);
+    ASSERT(reference);
+    char *expected = mt_json_dump(reference);
+    ASSERT(expected);
+    cJSON_Delete(reference);
+    for (int mode = 0; mode < 3; mode++) {
+        mt_rows_output_t *out = NULL;
+        cJSON *tree = response(&g, &s, &out);
+        ASSERT(tree && out);
+        visit_probe_t visit = {.expected = expected, .length = strlen(expected)};
+        size_t steps = 0;
+        mt_err_t err;
+        do {
+            size_t start = visit.pos;
+            err = mt_rows_visit_step(out, tree, check_piece, &visit);
+            ASSERT(!visit.mismatch && visit.pos - start <= 65536);
+            ASSERT(++steps < 64);
+            if (!mode || (mode == 1 && visit.pos >= 131072)) { break; }
+        } while (err == MT_ERR_AGAIN);
+        ASSERT_EQ(mode < 2 ? MT_ERR_AGAIN : MT_OK, err);
+        if (mode == 0) { ASSERT_EQ(0u, visit.pos); }
+        if (mode == 2) { ASSERT_EQ(visit.length, visit.pos); }
+        cJSON_Delete(tree);
+        ASSERT_EQ(2 * ROWS, rule.extra_refs);
+        ASSERT_EQ(3 * ROWS, cached.extra_refs);
+        mt_rows_release(out);
+        ASSERT_EQ(0, rule.extra_refs);
+        ASSERT_EQ(0, cached.extra_refs);
+    }
+    free(long_rule);
     cJSON_free(expected);
     PASS();
 }
@@ -160,6 +250,7 @@ int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(bytes_and_content_length_survive_concurrent_edits);
+    RUN_TEST(abort_during_measurement_or_partial_override_visit);
     RUN_TEST(short_replies_and_aborted_sends);
     RUN_TEST(partial_arrays_and_missing_or_extra_markers_fail_closed);
     GREATEST_MAIN_END();

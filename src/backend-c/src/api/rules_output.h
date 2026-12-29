@@ -21,9 +21,10 @@ void mt_rows_send(mt_http_res_t *res, mt_http_deferred_t *pending, int status,
 bool mt_rows_add(mt_rows_output_t **out, cJSON *obj, mt_rule_t *const *group,
                  mt_sub_rule_t *const *sub, size_t n);
 bool mt_rows_add_overrides(mt_rows_output_t **out, cJSON *obj, const mt_subscription_t *s);
-/* Read the canonical payload without consuming this snapshot. */
+/* Read the canonical payload without consuming this snapshot. On
+ * MT_ERR_AGAIN, resume with the same arguments or release the snapshot. */
 typedef void (*mt_rows_visit_fn)(void *ud, const char *data, size_t size);
-bool mt_rows_visit(mt_rows_output_t *out, const cJSON *body, mt_rows_visit_fn visit, void *ud);
+mt_err_t mt_rows_visit_step(mt_rows_output_t *out, const cJSON *body, mt_rows_visit_fn visit, void *ud);
 bool mt_rows_prepare(mt_rows_output_t *out, const cJSON *body, size_t *length);
 size_t mt_rows_next(void *ud, uint8_t *dst, size_t capacity);
 void mt_rows_release(void *ud);

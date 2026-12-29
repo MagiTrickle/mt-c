@@ -130,23 +130,30 @@ static bool snapshot_rows(void *ud, cJSON *parent, const mt_group_t *g,
     return mt_rows_add(ud, parent, NULL, s->rules, s->n_rules);
 }
 
+/* The config writer copies metadata strings. All referenced rule rows are
+ * retained before any other handler can edit the model. */
+typedef struct {
+    cJSON *config;
+    mt_rows_output_t *rows;
+    uint64_t hash;
+} snapshot_output_t;
+
+static mt_err_t snapshot_begin(mt_system_ctx_t *ctx, snapshot_output_t *s) {
+    s->hash = UINT64_C(14695981039346656037);
+    mt_err_t err = mt_app_config_snapshot_rows(ctx->app, transfer_version(ctx), &s->config,
+                                               snapshot_rows, &s->rows);
+    if (err != MT_OK) { return err; }
+    if (!cJSON_GetObjectItemCaseSensitive(s->config, "profiles") &&
+        !cJSON_AddArrayToObject(s->config, "profiles")) { return MT_ERR_NOMEM; }
+    return MT_OK;
+}
+
 /* Revision is an opaque token over the canonical JSON snapshot. A preview
  * made by a previous daemon version must be refreshed, never guessed current. */
-static mt_err_t snapshot_json(mt_system_ctx_t *ctx, cJSON **out, char revision[17],
-                              mt_rows_output_t **rows) {
-    *out = NULL;
-    mt_err_t err = mt_app_config_snapshot_rows(ctx->app, transfer_version(ctx), out, snapshot_rows, rows);
-    if (err != MT_OK) { return err; }
-    uint64_t hash = UINT64_C(14695981039346656037);
-    if ((!cJSON_GetObjectItemCaseSensitive(*out, "profiles") &&
-         !cJSON_AddArrayToObject(*out, "profiles")) ||
-        !mt_rows_visit(*rows, *out, config_revision, &hash)) {
-        cJSON_Delete(*out);
-        *out = NULL;
-        return MT_ERR_NOMEM;
-    }
-    snprintf(revision, 17, "%016" PRIx64, hash);
-    return MT_OK;
+static mt_err_t revision_step(snapshot_output_t *s, char revision[17]) {
+    mt_err_t err = mt_rows_visit_step(s->rows, s->config, config_revision, &s->hash);
+    if (err == MT_OK) { snprintf(revision, 17, "%016" PRIx64, s->hash); }
+    return err;
 }
 
 /* Ignore neither unsupported keys nor newly introduced fields: applying a
@@ -286,28 +293,53 @@ static bool restore_lossless_uint64(cJSON *document)
     return true;
 }
 
-static void handle_config_snapshot(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
-    (void)req;
-    mt_system_ctx_t *ctx = ud;
-    cJSON *config = NULL;
+static void snapshot_cancel(void *ud) {
+    snapshot_output_t *s = ud;
+    mt_rows_release(s->rows);
+    cJSON_Delete(s->config);
+    free(s);
+}
+
+static bool snapshot_step(void *ud, mt_http_res_t *res) {
+    snapshot_output_t *s = ud;
     char revision[17];
-    mt_rows_output_t *rows = NULL;
-    mt_err_t err = snapshot_json(ctx, &config, revision, &rows);
+    mt_err_t err = revision_step(s, revision);
+    if (err == MT_ERR_AGAIN) { return false; }
     if (err != MT_OK) {
-        mt_rows_release(rows);
-        mt_http_res_write_error(res, 500, mt_err_str(err)); return;
+        snapshot_cancel(s);
+        mt_http_res_write_error(res, 500, mt_err_str(err));
+        return true;
     }
     cJSON *out = cJSON_CreateObject();
     if (!out || !cJSON_AddStringToObject(out, "revision", revision)) {
-        mt_rows_release(rows);
-        cJSON_Delete(config); cJSON_Delete(out);
-        mt_http_res_write_error(res, 500, "out of memory"); return;
+        snapshot_cancel(s);
+        cJSON_Delete(out);
+        mt_http_res_write_error(res, 500, "out of memory");
+        return true;
     }
-    if (!mt_json_add_static(out, "config", config)) {
-        mt_rows_release(rows);
-        cJSON_Delete(out); mt_http_res_write_error(res, 500, "out of memory"); return;
+    if (!mt_json_add_static(out, "config", s->config)) {
+        s->config = NULL;
+        snapshot_cancel(s);
+        cJSON_Delete(out);
+        mt_http_res_write_error(res, 500, "out of memory");
+        return true;
     }
-    mt_rows_send(res, NULL, 200, out, rows);
+    mt_rows_send(res, NULL, 200, out, s->rows);
+    free(s);
+    return true;
+}
+
+static void handle_config_snapshot(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
+    (void)req;
+    snapshot_output_t *s = calloc(1, sizeof(*s));
+    if (!s) { mt_http_res_write_error(res, 500, "out of memory"); return; }
+    mt_err_t err = snapshot_begin(ud, s);
+    if (err != MT_OK) {
+        snapshot_cancel(s);
+        mt_http_res_write_error(res, 500, mt_err_str(err));
+        return;
+    }
+    mt_http_res_prepare(res, NULL, snapshot_step, snapshot_cancel, s);
 }
 
 static void handle_config_apply(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
@@ -336,12 +368,17 @@ static void handle_config_apply(mt_http_req_t *req, mt_http_res_t *res, void *ud
         mt_http_res_write_error(res, 400, "complete configuration and revision required");
         return;
     }
-    cJSON *previous = NULL;
+    /* Keep revision validation and the commit in the same loop turn. */
+    snapshot_output_t current = {0};
     char revision[17];
-    mt_rows_output_t *rows = NULL;
-    mt_err_t err = snapshot_json(ctx, &previous, revision, &rows);
-    mt_rows_release(rows);
+    mt_err_t err = snapshot_begin(ctx, &current);
+    if (err == MT_OK) {
+        do { err = revision_step(&current, revision); } while (err == MT_ERR_AGAIN);
+    }
+    mt_rows_release(current.rows);
+    cJSON *previous = current.config;
     if (err != MT_OK) {
+        cJSON_Delete(previous);
         cJSON_Delete(request);
         mt_http_res_write_error(res, 500, "failed to snapshot current state"); return;
     }
