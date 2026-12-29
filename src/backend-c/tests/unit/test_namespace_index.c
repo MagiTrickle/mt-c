@@ -10,22 +10,30 @@
 
 #include "magitrickle/namespace_index.h"
 #include "magitrickle/rulesnap.h"
+#include "magitrickle/paths.h"
+#include "magitrickle/yamlio.h"
 
 /* example.com and foo.com, with an independently computed zlib checksum. */
 static const uint8_t fixture[] =
     "MTNSIDX1" "\x02\0\0\0" "\x12\0\0\0" "\x7a\x15\xa7\x85"
     "\0\x0b" "moc.elpmaxe" "\x04\x03" "oof";
 
-static mt_err_t load_bytes(const uint8_t *bytes, size_t len, mt_namespace_index_t **out)
+static mt_err_t reload_bytes(const uint8_t *bytes, size_t len, mt_namespace_index_t *previous,
+                             mt_namespace_index_t **out)
 {
     char path[] = "/tmp/mt-index-XXXXXX";
     int fd = mkstemp(path);
     if (fd < 0) { return MT_ERR_IO; }
     bool ok = write(fd, bytes, len) == (ssize_t)len;
     close(fd);
-    mt_err_t err = ok ? mt_namespace_index_load(path, out) : MT_ERR_IO;
+    mt_err_t err = ok ? mt_namespace_index_reload(path, previous, out) : MT_ERR_IO;
     unlink(path); /* All lookups must work after the file disappears. */
     return err;
+}
+
+static mt_err_t load_bytes(const uint8_t *bytes, size_t len, mt_namespace_index_t **out)
+{
+    return reload_bytes(bytes, len, NULL, out);
 }
 
 static void put32(uint8_t *dest, uint32_t n)
@@ -60,6 +68,123 @@ static mt_err_t load_records(const uint8_t *records, size_t len, uint32_t count,
     return load_version(records, len, count, false, out);
 }
 
+/* Route only the test's two logical names to disposable files. All I/O,
+ * validation, reference counting and YAML staging are production code. */
+static char left_file[64], right_file[64];
+
+mt_err_t __real_mt_namespace_index_reload(const char *path, mt_namespace_index_t *previous,
+                                         mt_namespace_index_t **out);
+mt_err_t __wrap_mt_namespace_index_reload(const char *path, mt_namespace_index_t *previous,
+                                         mt_namespace_index_t **out);
+mt_err_t __wrap_mt_namespace_index_reload(const char *path, mt_namespace_index_t *previous,
+                                         mt_namespace_index_t **out)
+{
+    if (path && !strcmp(path, MT_APP_STATE_DIR "/lists/left.mtn")) { path = left_file; }
+    if (path && !strcmp(path, MT_APP_STATE_DIR "/lists/right.mtn")) { path = right_file; }
+    return __real_mt_namespace_index_reload(path, previous, out);
+}
+
+static bool write_gzip(const char *path, const void *data, unsigned size)
+{
+    gzFile file = gzopen(path, "wb");
+    if (!file) { return false; }
+    bool written = gzwrite(file, data, size) == (int)size;
+    return gzclose(file) == Z_OK && written;
+}
+
+TEST reload_unchanged_files_without_duplicate_storage(void)
+{
+    char dir[] = "/tmp/mt-reload-XXXXXX";
+    ASSERT(mkdtemp(dir));
+    char config[64];
+    snprintf(config, sizeof(config), "%s/config.yaml", dir);
+    snprintf(left_file, sizeof(left_file), "%s/left.mtn", dir);
+    snprintf(right_file, sizeof(right_file), "%s/right.mtn", dir);
+    const char yaml[] =
+        "configVersion: 0.9.4\n"
+        "groups:\n  - id: '12345678'\n    name: Sets\n    interface: blackhole\n"
+        "    enable: true\n    rules:\n"
+        "      - {id: '11223344', type: namespace-list, rule: left, enable: true}\n"
+        "      - {id: '11223345', type: namespace-list, rule: right, enable: true}\n";
+    ASSERT(write_gzip(config, yaml, sizeof(yaml) - 1));
+    ASSERT(write_gzip(left_file, fixture, sizeof(fixture) - 1));
+    ASSERT(write_gzip(right_file, fixture, sizeof(fixture) - 1));
+    mt_config_t active = {0}, candidate = {0};
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&active));
+    ASSERT_EQ(MT_OK, mt_config_load_file(&active, config));
+    ASSERT_EQ(1u, active.n_groups);
+    ASSERT_EQ(2u, active.groups[0]->n_rules);
+    mt_rule_t **old = active.groups[0]->rules;
+    ASSERT(old[0]->namespace_index && old[1]->namespace_index);
+    ASSERT_EQ(MT_ERR_INVAL, mt_config_load_replacement(&active, config, &active));
+
+    /* A failed second file must release the borrowed first index.
+     * Leave the original header untouched to force an exact comparison. */
+    uint8_t changed[sizeof(fixture) - 1];
+    memcpy(changed, fixture, sizeof(changed));
+    changed[sizeof(changed) - 1] = 'z';
+    ASSERT(write_gzip(right_file, changed, sizeof(changed)));
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&candidate));
+    ASSERT_EQ(MT_ERR_PROTO, mt_config_load_replacement(&candidate, config, &active));
+    mt_config_clear(&candidate);
+    ASSERT(mt_namespace_index_match(old[1]->namespace_index, "foo.com"));
+
+    ASSERT(write_gzip(right_file, fixture, sizeof(fixture) - 1));
+    struct stat st;
+    ASSERT_EQ(0, stat(right_file, &st));
+    ASSERT_EQ(0, truncate(right_file, st.st_size - 1));
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&candidate));
+    ASSERT_EQ(MT_ERR_PROTO, mt_config_load_replacement(&candidate, config, &active));
+    mt_config_clear(&candidate);
+    ASSERT_EQ(0, unlink(right_file));
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&candidate));
+    ASSERT_EQ(MT_ERR_INVAL, mt_config_load_replacement(&candidate, config, &active));
+    mt_config_clear(&candidate);
+
+    /* Repack the left list without gzip. Change only the second list,
+     * keeping the number and length of its names identical. */
+    FILE *left = fopen(left_file, "wb");
+    ASSERT(left);
+    ASSERT_EQ(sizeof(fixture) - 1, fwrite(fixture, 1, sizeof(fixture) - 1, left));
+    ASSERT_EQ(0, fclose(left));
+    put32(changed + 16, (uint32_t)crc32(0, changed + 20, sizeof(changed) - 20));
+    ASSERT(write_gzip(right_file, changed, sizeof(changed)));
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&candidate));
+    ASSERT_EQ(MT_OK, mt_config_load_replacement(&candidate, config, &active));
+    mt_rule_t **next = candidate.groups[0]->rules;
+    ASSERT(old[0]->namespace_index == next[0]->namespace_index);
+    ASSERT(old[1]->namespace_index != next[1]->namespace_index);
+    ASSERT(mt_namespace_index_match(old[1]->namespace_index, "foo.com"));
+    ASSERT_FALSE(mt_namespace_index_match(old[1]->namespace_index, "zoo.com"));
+    mt_config_clear(&active);
+    ASSERT(mt_namespace_index_match(next[0]->namespace_index, "foo.com"));
+    ASSERT_FALSE(mt_namespace_index_match(next[1]->namespace_index, "foo.com"));
+    ASSERT(mt_namespace_index_match(next[1]->namespace_index, "zoo.com"));
+
+    /* A YAML anchor selects the full-document fallback. */
+    const char prefix[] = "metadata: &tag value\n";
+    char anchored[sizeof(prefix) + sizeof(yaml)];
+    snprintf(anchored, sizeof(anchored), "%s%s", prefix, yaml);
+    ASSERT(write_gzip(config, anchored, (unsigned)strlen(anchored)));
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&active));
+    ASSERT_EQ(MT_OK, mt_config_load_replacement(&active, config, &candidate));
+    ASSERT(active.groups[0]->rules[0]->namespace_index == next[0]->namespace_index);
+    ASSERT(active.groups[0]->rules[1]->namespace_index == next[1]->namespace_index);
+    mt_config_clear(&active);
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&active));
+    ASSERT_EQ(MT_ERR_INVAL, mt_config_load_buffer_replacement(&active, yaml, strlen(yaml), &active));
+    ASSERT_EQ(MT_OK, mt_config_load_buffer_replacement(&active, yaml, strlen(yaml), &candidate));
+    ASSERT(active.groups[0]->rules[0]->namespace_index == next[0]->namespace_index);
+    ASSERT(active.groups[0]->rules[1]->namespace_index == next[1]->namespace_index);
+    mt_config_clear(&active);
+    mt_config_clear(&candidate);
+    ASSERT_EQ(0, unlink(left_file));
+    ASSERT_EQ(0, unlink(right_file));
+    ASSERT_EQ(0, unlink(config));
+    ASSERT_EQ(0, rmdir(dir));
+    PASS();
+}
+
 TEST large_namespace_generations_remain_independent(void)
 {
     /* Exercise the separate, page-backed allocation path on both success
@@ -83,7 +208,17 @@ TEST large_namespace_generations_remain_independent(void)
     mt_namespace_index_t *first, *second;
     ASSERT_EQ(MT_OK, load_bytes(bytes, 20 + SIZE, &first));
     ASSERT_EQ(MT_OK, load_bytes(bytes, 20 + SIZE, &second));
+    ASSERT(first != second);
     mt_namespace_index_release(first);
+    /* Compare through many full buffers and the last byte. The original
+     * header alone must never authorize reuse after an in-place change. */
+    ASSERT_EQ(MT_OK, reload_bytes(bytes, 20 + SIZE, second, &first));
+    ASSERT(first == second);
+    mt_namespace_index_release(first);
+    bytes[20 + SIZE - 1] ^= 1;
+    ASSERT_EQ(MT_ERR_PROTO, reload_bytes(bytes, 20 + SIZE, second, &first));
+    ASSERT(!first);
+    bytes[20 + SIZE - 1] ^= 1;
     bytes[16] ^= 1;
     ASSERT_EQ(MT_ERR_PROTO, load_bytes(bytes, 20 + SIZE, &first));
     ASSERT(!first);
@@ -430,15 +565,15 @@ TEST namespace_list_identifiers(void)
                    "a b", "a\nb", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"};
     for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
         rule.rule = bad[i];
-        ASSERT_EQ(MT_ERR_INVAL, mt_rule_prepare_namespace_list(&rule));
+        ASSERT_EQ(MT_ERR_INVAL, mt_rule_prepare_namespace_list(&rule, NULL));
     }
     rule.rule = "my-test_List01";
-    ASSERT_EQ(MT_OK, mt_rule_prepare_namespace_list(&rule));
+    ASSERT_EQ(MT_OK, mt_rule_prepare_namespace_list(&rule, NULL));
     ASSERT(!rule.namespace_index);
     rule.enable = true;
     rule.type = MT_RULE_NAMESPACE;
     rule.rule = "example.com";
-    ASSERT_EQ(MT_OK, mt_rule_prepare_namespace_list(&rule));
+    ASSERT_EQ(MT_OK, mt_rule_prepare_namespace_list(&rule, NULL));
     ASSERT(!rule.namespace_index);
     PASS();
 }
@@ -450,6 +585,7 @@ int main(int argc, char **argv)
     RUN_TEST(namespace_boundaries);
     RUN_TEST(compact_pages_roundtrip_and_validation);
     RUN_TEST(large_namespace_generations_remain_independent);
+    RUN_TEST(reload_unchanged_files_without_duplicate_storage);
     RUN_TEST(namespace_snapshot_ownership_and_priority);
     RUN_TEST(namespace_list_identifiers);
     RUN_TEST(full_and_partial_runs);

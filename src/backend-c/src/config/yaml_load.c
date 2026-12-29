@@ -657,7 +657,6 @@ static mt_err_t add_rule(yaml_document_t *doc, node_t *item, mt_group_t *g)
     mt_rule_t *rule = mt_rule_new();
     if (!rule) { return MT_ERR_NOMEM; }
     mt_err_t err = load_rule(doc, item, rule);
-    if (err == MT_OK) { err = mt_rule_prepare_namespace_list(rule); }
     if (err == MT_OK) { err = mt_group_add_rule(g, rule); }
     if (err != MT_OK) { mt_rule_free(rule); }
     return err;
@@ -896,7 +895,22 @@ fail:
 
 #include "yaml_stream.inc"
 
-static mt_err_t load_yaml(mt_config_t *cfg, FILE *file, const char *buf, size_t len)
+/* Resolve lists after parsing, including for streamed rows and alias fallback.
+ * Matching positions are a cheap hint for the usual SIGHUP with unchanged
+ * YAML. Reordered or new entries can always use the normal loader. */
+static mt_err_t prepare_lists(mt_group_t *group, const mt_config_t *active, size_t pos)
+{
+    const mt_group_t *old = active && pos < active->n_groups ? active->groups[pos] : NULL;
+    for (size_t i = 0; i < group->n_rules; i++) {
+        const mt_rule_t *previous = old && i < old->n_rules ? old->rules[i] : NULL;
+        mt_err_t err = mt_rule_prepare_namespace_list(group->rules[i], previous);
+        if (err != MT_OK) { return err; }
+    }
+    return MT_OK;
+}
+
+static mt_err_t load_yaml(mt_config_t *cfg, FILE *file, const char *buf, size_t len,
+                          const mt_config_t *active)
 {
     yaml_document_t doc = {0};
     rows_t rows = {0};
@@ -1012,6 +1026,7 @@ static mt_err_t load_yaml(mt_config_t *cfg, FILE *file, const char *buf, size_t 
             }
             if (err == MT_OK) { err = mt_id_set_add(&group_ids, g->id); }
             if (err == MT_OK) { err = mt_group_check_rule_ids(g); }
+            if (err == MT_OK) { err = prepare_lists(g, active, pos); }
             if (err == MT_OK) {
                 err = mt_config_add_group(cfg, g);
             }
@@ -1080,14 +1095,27 @@ out:
 
 mt_err_t mt_config_load_buffer(mt_config_t *cfg, const char *buf, size_t len)
 {
-    return load_yaml(cfg, NULL, buf, len);
+    return mt_config_load_buffer_replacement(cfg, buf, len, NULL);
+}
+
+mt_err_t mt_config_load_buffer_replacement(mt_config_t *cfg, const char *buf, size_t len,
+                                         const mt_config_t *active)
+{
+    if (cfg == active) { return MT_ERR_INVAL; }
+    return load_yaml(cfg, NULL, buf, len, active);
 }
 
 mt_err_t mt_config_load_file(mt_config_t *cfg, const char *path)
 {
+    return mt_config_load_replacement(cfg, path, NULL);
+}
+
+mt_err_t mt_config_load_replacement(mt_config_t *cfg, const char *path, const mt_config_t *active)
+{
+    if (cfg == active) { return MT_ERR_INVAL; }
     FILE *file = fopen(path, "rb");
     if (!file) { return MT_ERR_NOENT; }
-    mt_err_t err = load_yaml(cfg, file, NULL, 0);
+    mt_err_t err = load_yaml(cfg, file, NULL, 0, active);
     fclose(file);
     return err;
 }

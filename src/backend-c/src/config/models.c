@@ -47,7 +47,7 @@ mt_rule_t *mt_rule_new(void)
     return calloc(1, sizeof(mt_rule_t));
 }
 
-mt_err_t mt_rule_prepare_namespace_list(mt_rule_t *r)
+mt_err_t mt_rule_prepare_namespace_list(mt_rule_t *r, const mt_rule_t *previous)
 {
     if (!r->type || strcmp(r->type, MT_RULE_NAMESPACE_LIST) != 0) { return MT_OK; }
     /* Treat the rule as a short local identifier. No paths, extensions,
@@ -61,15 +61,18 @@ mt_err_t mt_rule_prepare_namespace_list(mt_rule_t *r)
     if (!r->enable) { return MT_OK; }
     char path[sizeof(MT_APP_STATE_DIR "/lists/.mtn") + 64];
     (void)snprintf(path, sizeof(path), MT_APP_STATE_DIR "/lists/%s.mtn", name);
-    mt_err_t err = mt_namespace_index_load(path, &r->namespace_index);
+    mt_namespace_index_t *prior = previous && previous->namespace_index &&
+        previous->rule && !strcmp(previous->rule, name) ? previous->namespace_index : NULL;
+    mt_err_t err = mt_namespace_index_reload(path, prior, &r->namespace_index);
     if (err != MT_OK) {
         MT_ERROR("cannot load namespace list %s: %s", name, mt_err_str(err));
         /* MT_ERR_NOENT is reserved for an absent top-level configuration
          * at startup. Never discard the rest of the config on a missing list. */
         return err == MT_ERR_NOENT ? MT_ERR_INVAL : err;
     }
-    MT_INFO("loaded namespace list %s: %zu domains", name,
-            mt_namespace_index_count(r->namespace_index));
+    MT_INFO("loaded namespace list %s: %zu domains%s", name,
+            mt_namespace_index_count(r->namespace_index),
+            prior == r->namespace_index ? " (unchanged)" : "");
     return MT_OK;
 }
 

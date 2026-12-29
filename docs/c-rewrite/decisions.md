@@ -5856,5 +5856,15 @@ releases it directly to the kernel. This prevents glibc's adaptive mmap
 threshold from leaving the previous generation on the heap after reload.
 The mapping contains verified bytes independently of the original file.
 
+On SIGHUP, a configuration import or an edit of existing rules, the
+loader can borrow the previous index as a candidate for reuse. The list
+identifier must match at the same position in the old group. A header
+match only selects the comparison path. The loader compares all decoded
+bytes and verifies EOF, including the gzip trailer, before acquiring a new
+reference. A different payload goes through full validation and budget
+accounting. This allows unchanged lists to stay loaded when a second
+allocation would exceed the memory budget. The comparison still reads
+the file synchronously and a reordered list may need another allocation.
+
 See [operator notes](../namespace-lists.md) and
 [storage measurements](../../tools/bench/results/namespace-storage/README.md).

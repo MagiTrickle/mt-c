@@ -34,6 +34,7 @@ struct mt_namespace_index {
     uint32_t count;
     uint32_t runs;
     uint32_t min_length;
+    uint32_t crc;
     bool compact;
     size_t storage;
     const uint8_t *payload;
@@ -240,7 +241,38 @@ static mt_err_t read_exact(mt_file_input_t *input, uint8_t *p, size_t len)
     return got == len ? MT_OK : MT_ERR_PROTO;
 }
 
-static mt_err_t load_index(mt_file_input_t *input, off_t length, mt_namespace_index_t **out)
+static mt_err_t check_end(mt_file_input_t *input)
+{
+    uint8_t extra;
+    size_t got;
+    mt_err_t err = mt_file_input_read(input, &extra, 1, &got);
+    if (err != MT_OK) { return err; }
+    return got ? MT_ERR_PROTO : MT_OK;
+}
+
+/* The checksum only shortlists a candidate. Compare every decoded byte
+ * and check EOF (including the gzip trailer) before sharing the immutable
+ * allocation. A different payload with the same CRC needs a fresh load. */
+static mt_err_t compare_previous(mt_file_input_t *input, mt_namespace_index_t *previous,
+                                 size_t size, mt_namespace_index_t **out)
+{
+    uint8_t buffer[8192];
+    for (size_t pos = 0; pos < size;) {
+        size_t n = size - pos;
+        if (n > sizeof(buffer)) { n = sizeof(buffer); }
+        mt_err_t err = read_exact(input, buffer, n);
+        if (err != MT_OK) { return err; }
+        if (memcmp(previous->payload + pos, buffer, n)) { return MT_ERR_AGAIN; }
+        pos += n;
+    }
+    mt_err_t err = check_end(input);
+    if (err != MT_OK) { return err; }
+    *out = mt_namespace_index_retain(previous);
+    return *out ? MT_OK : MT_ERR_LIMIT;
+}
+
+static mt_err_t load_index(mt_file_input_t *input, off_t length, mt_namespace_index_t *previous,
+                           mt_namespace_index_t **out)
 {
     uint8_t header[HEADER_SIZE];
     mt_err_t err = read_exact(input, header, sizeof(header));
@@ -263,6 +295,10 @@ static mt_err_t load_index(mt_file_input_t *input, off_t length, mt_namespace_in
     }
     /* With the limits above the sum fits even on 32-bit targets. */
     size_t storage = sizeof(mt_namespace_index_t) + runs * sizeof(uint32_t) + size;
+    if (previous && previous->storage == storage && previous->compact == compact &&
+        previous->count == count && previous->crc == crc) {
+        return compare_previous(input, previous, size, out);
+    }
     if (!reserve_storage(storage)) { return MT_ERR_LIMIT; }
     mt_namespace_index_t *index = mt_large_alloc(storage);
     if (!index) {
@@ -274,23 +310,20 @@ static mt_err_t load_index(mt_file_input_t *input, off_t length, mt_namespace_in
     index->count = count;
     index->runs = runs;
     index->compact = compact;
+    index->crc = crc;
     uint8_t *payload = (uint8_t *)(index->offsets + runs);
     index->payload = payload;
     err = read_exact(input, payload, size);
-    if (err == MT_OK) {
-        uint8_t extra;
-        size_t got;
-        err = mt_file_input_read(input, &extra, 1, &got);
-        if (err == MT_OK && (got || crc32(0, payload, size) != crc || !validate(index, size))) {
-            err = MT_ERR_PROTO;
-        }
+    if (err == MT_OK) { err = check_end(input); }
+    if (err == MT_OK && (crc32(0, payload, size) != crc || !validate(index, size))) {
+        err = MT_ERR_PROTO;
     }
     if (err != MT_OK) { mt_namespace_index_release(index); return err; }
     *out = index;
     return MT_OK;
 }
 
-static mt_err_t load_file(FILE *file, mt_namespace_index_t **out)
+static mt_err_t load_file(FILE *file, mt_namespace_index_t *previous, mt_namespace_index_t **out)
 {
     struct stat st;
     if (fstat(fileno(file), &st) < 0) { return mt_err_from_errno(errno); }
@@ -301,12 +334,18 @@ static mt_err_t load_file(FILE *file, mt_namespace_index_t **out)
     if (err != MT_OK) { return err; }
     /* Leave room for DEFLATE framing on incompressible input. */
     off_t limit = HEADER_SIZE + MAX_PAYLOAD + (input.gzip ? MAX_PAYLOAD / 64 : 0);
-    err = st.st_size > limit ? MT_ERR_LIMIT : load_index(&input, st.st_size, out);
+    err = st.st_size > limit ? MT_ERR_LIMIT : load_index(&input, st.st_size, previous, out);
     (void)mt_file_input_finish(&input, false); /* load_index checks exact EOF. */
     return err;
 }
 
 mt_err_t mt_namespace_index_load(const char *path, mt_namespace_index_t **out)
+{
+    return mt_namespace_index_reload(path, NULL, out);
+}
+
+mt_err_t mt_namespace_index_reload(const char *path, mt_namespace_index_t *previous,
+                                  mt_namespace_index_t **out)
 {
     if (!out) { return MT_ERR_INVAL; }
     *out = NULL;
@@ -320,7 +359,10 @@ mt_err_t mt_namespace_index_load(const char *path, mt_namespace_index_t **out)
         close(fd);
         return err;
     }
-    mt_err_t err = load_file(file, out);
+    mt_err_t err = load_file(file, previous, out);
+    if (previous && err == MT_ERR_AGAIN) {
+        err = fseek(file, 0, SEEK_SET) == 0 ? load_file(file, NULL, out) : MT_ERR_IO;
+    }
     fclose(file);
     return err;
 }

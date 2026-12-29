@@ -1352,11 +1352,18 @@ static mt_err_t clone_reload_group(mt_config_t *dst, const mt_group_t *source)
     return err;
 }
 
+mt_err_t mt_app_prepare_import(mt_app_t *app, mt_config_t *candidate, const char *text) {
+    if (!app || !candidate || candidate == app->cfg || !text) { return MT_ERR_INVAL; }
+    mt_err_t err = mt_config_init_defaults(candidate);
+    if (err != MT_OK) { return err; }
+    return mt_config_load_buffer_replacement(candidate, text, strlen(text), app->cfg);
+}
+
 mt_err_t mt_app_reload_config(mt_app_t *app, const char *path) {
     mt_config_t next = {0};
     mt_err_t err = mt_app_config_clone(&next.app, &app->cfg->app);
     if (err == MT_OK) { err = mt_config_clone_profiles(&next, app->cfg); }
-    if (err == MT_OK) { err = mt_config_load_file(&next, path); }
+    if (err == MT_OK) { err = mt_config_load_replacement(&next, path, app->cfg); }
     if (err == MT_OK && !next.hosts.present) {
         if (next.app.dns_proxy.mode == MT_DNS_MODE_NFQUEUE && mt_hosts_config_active(&app->cfg->hosts)) {
             err = MT_ERR_INVAL;

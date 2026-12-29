@@ -345,8 +345,7 @@ static void handle_config_apply(mt_http_req_t *req, mt_http_res_t *res, void *ud
         mt_http_res_write_error(res, 500, "out of memory"); return;
     }
     mt_config_t candidate = {0};
-    err = mt_config_init_defaults(&candidate);
-    if (err == MT_OK) err = mt_config_load_buffer(&candidate, serialized, strlen(serialized));
+    err = mt_app_prepare_import(ctx->app, &candidate, serialized);
     free(serialized);
     if (err != MT_OK) {
         mt_config_clear(&candidate);

@@ -204,8 +204,9 @@ typedef struct mt_config {
 } mt_config_t;
 
 mt_rule_t *mt_rule_new(void);
-/* Resolve a local list only on a fresh user rule, before publishing it. */
-mt_err_t mt_rule_prepare_namespace_list(mt_rule_t *r);
+/* Resolve a local list on a fresh user rule. A borrowed previous rule
+ * can supply a validated index for comparison on reload. */
+mt_err_t mt_rule_prepare_namespace_list(mt_rule_t *r, const mt_rule_t *previous);
 void mt_rule_free(mt_rule_t *r);
 
 mt_group_t *mt_group_new(void);

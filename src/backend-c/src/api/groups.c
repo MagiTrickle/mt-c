@@ -17,21 +17,22 @@
 
 /* ---- request body -> models (converters.go equivalents) -------------------- */
 
-static mt_err_t fill_rule_fields(mt_rule_t *rule, const cJSON *req) {
+static mt_err_t fill_rule_fields(mt_rule_t *rule, const cJSON *req, const mt_rule_t *previous) {
     if (mt_strset(&rule->name, request_string(req, "name")) != MT_OK) { return MT_ERR_NOMEM; }
     if (mt_strset(&rule->type, request_string(req, "type")) != MT_OK) { return MT_ERR_NOMEM; }
     if (mt_strset(&rule->rule, request_string(req, "rule")) != MT_OK) { return MT_ERR_NOMEM; }
     /* RuleReq.Enable is a plain bool in Go -- absent/wrong-type/null all
      * decode to its zero value, false. */
     rule->enable = request_enabled(req, false);
-    return mt_rule_prepare_namespace_list(rule);
+    return mt_rule_prepare_namespace_list(rule, previous);
 }
 
 /* Strict bulk rule PUT rejects unknown IDs. Nested group bodies and
  * single creates assign a new ID instead. Neither can reuse a fresh draw
  * as if it had been part of the original group. */
 static mt_err_t rule_from_index(const cJSON *req, const mt_id_set_t *baseline,
-                                 mt_id_pool_t *pool, bool strict, mt_rule_t **out) {
+                                 mt_id_pool_t *pool, bool strict, const mt_rule_t *previous,
+                                 mt_rule_t **out) {
     *out = NULL;
     mt_id_t id; bool has_id;
     mt_err_t err = request_id(req, &id, &has_id);
@@ -45,7 +46,7 @@ static mt_err_t rule_from_index(const cJSON *req, const mt_id_set_t *baseline,
     mt_rule_t *rule = mt_rule_new();
     if (!rule) { return MT_ERR_NOMEM; }
     rule->id = id;
-    err = fill_rule_fields(rule, req);
+    err = fill_rule_fields(rule, req, previous);
     if (err != MT_OK) { mt_rule_free(rule); return err; }
     *out = rule;
     return MT_OK;
@@ -60,7 +61,9 @@ static mt_err_t build_rules(const cJSON *array, const mt_group_t *existing, bool
     cJSON_ArrayForEach(item, array) {
         if (err != MT_OK) { break; }
         mt_rule_t *rule = NULL;
-        err = rule_from_index(item, &baseline, &pool, strict, &rule);
+        const mt_rule_t *previous = existing && out->n_rules < existing->n_rules
+            ? existing->rules[out->n_rules] : NULL;
+        err = rule_from_index(item, &baseline, &pool, strict, previous, &rule);
         if (err == MT_OK) { err = mt_group_add_rule(out, rule); }
         if (err != MT_OK) { mt_rule_free(rule); break; }
     }
@@ -73,7 +76,7 @@ static mt_err_t replace_rule_fields(mt_rule_t **slot, const cJSON *req) {
     mt_rule_t *rule = mt_rule_new();
     if (!rule) { return MT_ERR_NOMEM; }
     rule->id = (*slot)->id;
-    mt_err_t err = fill_rule_fields(rule, req);
+    mt_err_t err = fill_rule_fields(rule, req, *slot);
     if (err != MT_OK) { mt_rule_free(rule); return err; }
     mt_rule_free(*slot);
     *slot = rule;
@@ -566,7 +569,7 @@ static void handle_create_rule(mt_http_req_t *req, mt_http_res_t *res, void *ud)
     mt_id_pool_t pool = {0};
     mt_rule_t *rule = NULL;
     mt_err_t build_err = mt_group_collect_rule_ids(group, &baseline, false);
-    if (build_err == MT_OK) { build_err = rule_from_index(json, &baseline, &pool, false, &rule); }
+    if (build_err == MT_OK) { build_err = rule_from_index(json, &baseline, &pool, false, NULL, &rule); }
     mt_id_set_clear(&baseline);
     mt_id_set_clear(&pool.used);
     if (build_err != MT_OK) { single_rule_error(res, json, build_err); }

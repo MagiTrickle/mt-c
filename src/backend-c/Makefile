@@ -315,6 +315,7 @@ $(BUILDDIR)/tests/%: tests/unit/%.c $(TEST_LIB)
 	    -o $@ $< $(TEST_LIB) $(LDLIBS) $(DEP_LIBS)
 
 $(BUILDDIR)/tests/test_port_remap: private TEST_WRAP := getifaddrs freeifaddrs
+$(BUILDDIR)/tests/test_namespace_index: private TEST_WRAP := mt_namespace_index_reload
 
 # Exercise production dispatch/lifetime code without exposing test-only APIs.
 $(BUILDDIR)/tests/test_dns_pipeline: private TEST_WRAP := \

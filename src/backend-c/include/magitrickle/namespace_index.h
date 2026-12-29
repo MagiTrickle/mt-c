@@ -13,6 +13,10 @@ typedef struct mt_namespace_index mt_namespace_index_t;
 /* Only regular files. On failure *out is NULL. The CRC detects accidental
  * corruption only. The caller chooses a trusted source for this policy. */
 mt_err_t mt_namespace_index_load(const char *path, mt_namespace_index_t **out);
+/* Re-read the complete file. An identical decoded index can share previous.
+ * The caller keeps previous alive and receives an independent reference. */
+mt_err_t mt_namespace_index_reload(const char *path, mt_namespace_index_t *previous,
+                                  mt_namespace_index_t **out);
 
 /* Hold a live reference throughout a lookup or retain. References may be
  * shared between threads. Retain returns NULL on NULL or counter overflow. */
