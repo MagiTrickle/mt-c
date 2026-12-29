@@ -5897,8 +5897,15 @@ without evidence of reading the configuration receives no such extension.
 Shutdown also takes time on this workload. The old daemon logged 40.5
 seconds from receipt of SIGTERM to service shutdown in an emulated
 KN-3812 package upgrade. Eleven polling iterations returned failure
-before cleanup finished. Wait for process exit for up to 90 seconds of
-system uptime after sending SIGTERM. Never force a kill or launch a
+before cleanup finished. A subsequent upgrade with both virtual CPUs on
+one busy host core exceeded 90 seconds. The status socket had disappeared
+and the old PID was still releasing resources. Teardown closes the socket
+before removing kernel sets and freeing the configuration.
+
+Wait for process exit for up to 90 seconds of system uptime after sending
+SIGTERM. Allow up to 180 seconds from that signal only if the same single
+PID is still present and the original socket path has disappeared. A missing
+socket before the signal earns no extra time. Never force a kill or launch a
 second daemon while the old one is present. A failed signal with a
 live process fails the restart immediately.
 

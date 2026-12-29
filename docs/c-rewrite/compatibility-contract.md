@@ -434,7 +434,9 @@ Source: root Makefile, `files/**`, CI workflow.
   postinst restarts service. `_kn` adds ndm netfilter.d hook (socat).
   The self-contained `_kn` init starts the daemon once at any uptime.
   On restart it waits up to 90 s for the old process to exit after
-  SIGTERM. A failed signal with a live process or a shutdown timeout
+  SIGTERM. If the single original PID is still present and the status
+  socket seen before SIGTERM is gone, the limit becomes 180 s from
+  the original signal. A failed signal with a live process or a shutdown timeout
   prevents a second instance from starting.
   A new process normally has 180 s to bind the status socket or respond
   on an existing path. If two samples of the open configuration file

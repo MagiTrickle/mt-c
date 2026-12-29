@@ -205,14 +205,29 @@ stop() {
   echo -e -n "$ansi_white Shutting down $PROC... $ansi_std"
   # Large rule sets can take tens of seconds to release after SIGTERM.
   # Do not start a second process or force-kill the old one mid-cleanup.
+  cleanup_pid=
+  if [ -S "$SOCKET_PATH" ]; then
+    cleanup_pid=$(pidof "$PROC" 2>/dev/null)
+    case "$cleanup_pid" in *[!0-9]*) cleanup_pid= ;; esac
+  fi
   if ! killall "$PROC" 2>/dev/null && pidof "$PROC" >/dev/null 2>&1; then
     echo -e "            $ansi_red failed: cannot signal $PROC. $ansi_std"
     return 255
   fi
-  stop_deadline=$(( $(get_uptime) + SHUTDOWN_TIMEOUT ))
-  while pidof "$PROC" >/dev/null 2>&1; do
-    if [ "$(get_uptime)" -ge "$stop_deadline" ]; then
-      echo -e "            $ansi_red failed: shutdown timed out after ${SHUTDOWN_TIMEOUT}s. $ansi_std"
+  stop_started=$(get_uptime)
+  stop_timeout=$SHUTDOWN_TIMEOUT
+  while remaining=$(pidof "$PROC" 2>/dev/null); do
+    stop_elapsed=$(( $(get_uptime) - stop_started ))
+    # Teardown unlinks the API socket before removing the kernel sets
+    # and freeing all rows. Give the same process one more window only
+    # if we actually saw it close the socket.
+    if [ "$stop_elapsed" -ge "$SHUTDOWN_TIMEOUT" ] && [ -n "$cleanup_pid" ] &&
+       [ "$remaining" = "$cleanup_pid" ] && [ ! -e "$SOCKET_PATH" ]; then
+      stop_timeout=$((2 * SHUTDOWN_TIMEOUT))
+      cleanup_pid=
+    fi
+    if [ "$stop_elapsed" -ge "$stop_timeout" ]; then
+      echo -e "            $ansi_red failed: shutdown timed out after ${stop_timeout}s. $ansi_std"
       return 255
     fi
     sleep 1
