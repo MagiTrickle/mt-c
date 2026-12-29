@@ -11,6 +11,7 @@
 #include "magitrickle/rulesnap.h"
 #include "magitrickle/rules_json.h"
 #include "magitrickle/yamlio.h"
+#include "../../src/backend-c/src/api/rules_output.h"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "failed at line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
@@ -234,24 +235,48 @@ int main(int argc, char **argv)
     long peak = peak_kib();
     size_t bytes = 0;
     unsigned long checksum = 0;
-    uint64_t encode = 0;
+    uint64_t encode = 0, prepare = 0;
     long response_peak = 0;
-    /* Keep the active snapshot alive during the same synchronous encoding
-     * as the HTTP API. The kernel tables and transport are excluded. */
-    if (getenv("BENCH_RESPONSE")) {
+    /* Keep the live matcher while encoding. Compare the buffered cJSON
+     * reference and the HTTP generator without the cost of transport. */
+    const char *response = getenv("BENCH_RESPONSE");
+    if (response) {
+        mt_rows_output_t *stream = NULL;
+        mt_rows_output_t **target = !strcmp(response, "stream") ? &stream : NULL;
         t = cpu_ns();
-        cJSON *out = cfg.n_groups ? mt_group_json(cfg.groups[0], true)
-                                  : mt_subscription_sync_json(cfg.subscriptions[0]);
+        cJSON *out;
+        if (!cfg.n_groups) { out = mt_subscription_sync_output(cfg.subscriptions[0], target); }
+        else if (getenv("BENCH_RULES_ONLY")) { out = mt_group_rules_output(cfg.groups[0], target); }
+        else { out = mt_group_output(cfg.groups[0], true, target); }
         CHECK(out);
-        char *payload = mt_json_dump(out);
-        CHECK(payload);
-        cJSON_Delete(out);
-        encode = cpu_ns() - t;
-        bytes = strlen(payload);
-        CHECK(bytes <= UINT32_MAX);
-        checksum = crc32(0, (const Bytef *)payload, (uInt)bytes);
+        if (stream) {
+            CHECK(mt_rows_prepare(stream, out, &bytes));
+            cJSON_Delete(out);
+            prepare = cpu_ns() - t;
+            encode = prepare;
+            uint8_t buffer[32768];
+            size_t delivered = 0;
+            while (delivered < bytes) {
+                t = cpu_ns();
+                size_t n = mt_rows_next(stream, buffer, sizeof(buffer));
+                encode += cpu_ns() - t;
+                CHECK(n && n <= sizeof(buffer) && n <= bytes - delivered);
+                checksum = crc32(checksum, buffer, (uInt)n);
+                delivered += n;
+            }
+            CHECK(!mt_rows_next(stream, buffer, sizeof(buffer)));
+            mt_rows_release(stream);
+        } else {
+            char *payload = mt_json_dump(out);
+            CHECK(payload);
+            cJSON_Delete(out);
+            encode = prepare = cpu_ns() - t;
+            bytes = strlen(payload);
+            CHECK(bytes <= UINT32_MAX);
+            checksum = crc32(0, (const Bytef *)payload, (uInt)bytes);
+            cJSON_free(payload);
+        }
         response_peak = peak_kib();
-        cJSON_free(payload);
     }
     mt_ruleset_snapshot_free(snap);
     uint64_t save = 0;
@@ -275,9 +300,9 @@ int main(int argc, char **argv)
            ",\"load_peak_kib\":%ld,\"peak_kib\":%ld,\"hits\":%u,\"misses\":%u,"
            "\"hit_ns\":%" PRIu64 ",\"miss_ns\":%" PRIu64 ","
            "\"response_bytes\":%zu,\"response_crc32\":%lu,\"response_ns\":%" PRIu64
-           ",\"response_peak_kib\":%ld,\"save_ns\":%" PRIu64 "}\n",
+           ",\"response_prepare_ns\":%" PRIu64 ",\"response_peak_kib\":%ld,\"save_ns\":%" PRIu64 "}\n",
            repetitions, rows, load, build, loaded, peak, hits, misses, hit_ns, miss_ns,
-           bytes, checksum, encode, response_peak, save);
+           bytes, checksum, encode, prepare, response_peak, save);
     mt_config_clear(&cfg);
     return 0;
 }

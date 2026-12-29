@@ -182,6 +182,27 @@ class RuleTypes(unittest.TestCase):
                             self.assertEqual(sample["kept"], kept)
                             self.assertEqual(sample["shared"], kept if mode == "packed" else 0)
 
+    def test_streamed_api_matches_cjson(self):
+        binary = BENCH.parents[1] / "src/backend-c/build/host/bench-rule-types"
+        if not binary.is_file():
+            self.skipTest("build bench_rule_types first")
+        with tempfile.TemporaryDirectory() as work:
+            source, cases = (Path(work) / name for name in ("in", "cases"))
+            for owner in ("group", "subscription"):
+                for size in (255, 256, 5000):
+                    with self.subTest(owner=owner, size=size):
+                        counts = fixture.quantities("no-namespace" if size == 5000 else "domain", size)
+                        cases.write_text(capture(fixture.cases, counts, 0))
+                        source.write_text(capture(fixture.config, owner, counts, 0))
+                        samples = []
+                        for mode in ("buffer", "stream"):
+                            env = dict(os.environ, BENCH_RESPONSE=mode)
+                            out = json.loads(subprocess.check_output([binary, source, cases], env=env))
+                            self.assertEqual(out["rows"], size)
+                            self.assertGreater(out["response_bytes"], 0)
+                            samples.append((out["response_bytes"], out["response_crc32"]))
+                        self.assertEqual(*samples)
+
     def test_in_memory_groups_match_the_full_file(self):
         binary = BENCH.parents[1] / "src/backend-c/build/host/bench-rule-types"
         if not binary.is_file():
