@@ -18,6 +18,7 @@ typedef enum rule_kind {
     RK_DOMAIN,
     RK_NAMESPACE,
     RK_WILDCARD,
+    RK_WILDCARD_LIST,
     RK_KEYWORD, /* literal between two boundary stars */
     RK_REGEX,
     RK_NEVER, /* subnet/subnet6/unknown: IsMatch == false */
@@ -37,6 +38,7 @@ typedef struct compiled_rule {
     size_t rule_len;
     union {
         char *rule;
+        mt_namespace_index_t *list; /* RK_WILDCARD_LIST only */
         pcre2_code *re; /* RK_REGEX only, NULL if compile failed */
     };
 } compiled_rule_t;
@@ -203,6 +205,7 @@ static mt_err_t compile_rule(compiled_rule_t *m, rule_kind_t kind, const char *r
 static void compiled_rule_clear(compiled_rule_t *m)
 {
     if (m->kind == RK_REGEX) { pcre2_code_free(m->re); }
+    else if (m->kind == RK_WILDCARD_LIST) { mt_namespace_index_release(m->list); }
     else { free(m->rule); }
 }
 
@@ -281,6 +284,8 @@ static bool rule_matches(const compiled_rule_t *m, regex_workspace_t *w,
         return namespace_match(m->rule, m->rule_len, domain, domain_len);
     case RK_KEYWORD:
         return keyword_match(m, domain, domain_len, folded);
+    case RK_WILDCARD_LIST:
+        return mt_namespace_index_match_wildcard(m->list, domain, domain_len);
     case RK_WILDCARD:
         /* The only possible split is fixed by the two literal lengths.
          * The star may span labels or be empty, but the ends cannot overlap. */
@@ -978,19 +983,9 @@ mt_err_t mt_matcher_add(mt_matcher_t *m, const char *type, const char *rule)
     return mt_matcher_add_rule(m, type, rule, (mt_id_t){0});
 }
 
-mt_err_t mt_matcher_add_rule(mt_matcher_t *m, const char *type, const char *rule, mt_id_t id)
+static mt_err_t append_scan(mt_matcher_t *m, rule_kind_t kind, const char *rule,
+                            mt_namespace_index_t *list, mt_id_t id)
 {
-    rule_kind_t kind = kind_of(type);
-    if (kind == RK_DOMAIN) { return exact_set_insert(&m->exact, rule, id, NULL); }
-    if (kind == RK_NAMESPACE) {
-        if (rule[0] == '.') { m->leading_dot_namespace = true; }
-        return ns_trie_insert(&m->ns, rule, id);
-    }
-    if (kind == RK_NEVER) { return MT_OK; } /* subnet rules bypass DNS */
-    if (kind == RK_WILDCARD && m->n_scan >= LINEAR_LIMIT) {
-        mt_err_t err = add_literal(&m->literals, m->n_scan, rule, id);
-        if (err != MT_ERR_AGAIN) { return err; }
-    }
     if (m->n_scan == m->cap_scan) {
         size_t cap = checked_capacity(m->cap_scan, m->n_scan + 1,
                                       SIZE_MAX / sizeof(*m->scan), 4);
@@ -1001,8 +996,16 @@ mt_err_t mt_matcher_add_rule(mt_matcher_t *m, const char *type, const char *rule
         m->cap_scan = cap;
     }
     compiled_rule_t *r = &m->scan[m->n_scan];
-    mt_err_t err = compile_rule(r, kind, rule, &m->regex);
-    if (err != MT_OK) { return err; }
+    if (kind == RK_WILDCARD_LIST) {
+        /* One scan position represents the entire list. A matching
+         * earlier pattern must keep its original journal ID. */
+        *r = (compiled_rule_t){.kind = RK_WILDCARD_LIST, .compile_ok = true,
+                               .list = mt_namespace_index_retain(list)};
+        if (!r->list) { return MT_ERR_LIMIT; }
+    } else {
+        mt_err_t err = compile_rule(r, kind, rule, &m->regex);
+        if (err != MT_OK) { return err; }
+    }
     r->id = id;
     if (kind == RK_REGEX && r->compile_ok) {
         r->regex_bucket = regex_tail_bucket(rule, &m->widths);
@@ -1026,6 +1029,31 @@ mt_err_t mt_matcher_add_rule(mt_matcher_t *m, const char *type, const char *rule
     }
     m->n_scan++;
     return MT_OK;
+}
+
+mt_err_t mt_matcher_add_rule(mt_matcher_t *m, const char *type, const char *rule, mt_id_t id)
+{
+    rule_kind_t kind = kind_of(type);
+    if (kind == RK_DOMAIN) { return exact_set_insert(&m->exact, rule, id, NULL); }
+    if (kind == RK_NAMESPACE) {
+        if (rule[0] == '.') { m->leading_dot_namespace = true; }
+        return ns_trie_insert(&m->ns, rule, id);
+    }
+    if (kind == RK_NEVER) { return MT_OK; } /* subnet rules bypass DNS */
+    if (kind == RK_WILDCARD && m->n_scan >= LINEAR_LIMIT) {
+        mt_err_t err = add_literal(&m->literals, m->n_scan, rule, id);
+        if (err != MT_ERR_AGAIN) { return err; }
+    }
+    return append_scan(m, kind, rule, NULL, id);
+}
+
+mt_err_t mt_matcher_add_local_list(mt_matcher_t *m, const mt_rule_t *rule)
+{
+    if (!strcmp(rule->type, MT_RULE_WILDCARD_LIST)) {
+        if (!mt_namespace_index_exact(rule->namespace_index)) { return MT_ERR_INVAL; }
+        return append_scan(m, RK_WILDCARD_LIST, NULL, rule->namespace_index, rule->id);
+    }
+    return mt_matcher_add_namespace_list(m, rule->namespace_index, rule->id);
 }
 
 static size_t domain_slot(const mt_matcher_t *m, const char *domain, size_t hash)
@@ -1103,7 +1131,7 @@ mt_err_t mt_matcher_add_group(mt_matcher_t *m, const mt_group_t *group)
             continue;
         }
         mt_err_t err = mt_rule_is_local_list(r->type)
-            ? mt_matcher_add_namespace_list(m, r->namespace_index, r->id)
+            ? mt_matcher_add_local_list(m, r)
             : mt_matcher_add_rule(m, r->type, r->rule, r->id);
         if (err != MT_OK) { return err; }
     }

@@ -276,8 +276,11 @@ port verbatim). C-verify: DIFF corpus (see regex plan in
   A dot escaped within a DNS label cannot begin a matching suffix.
   Reject a file of the wrong kind before publishing the group. The journal
   selects an ordinary exact rule, then an ordinary namespace, then the
-  first matching list in group order, then wildcard and regex in their
-  original relative order. Each file uses the ID of its referencing rule. See
+  first matching domain-list or namespace-list in group order, then
+  wildcard, wildcard-list and regex in their original relative order.
+  A `wildcard-list` treats each stored exact key as a plain `*.key`
+  mask, including the mandatory literal dot. Each file uses the ID of
+  its referencing rule. See
   [local lists](../namespace-lists.md) for deployment and reload semantics.
 - `wildcard`: `*` any run of bytes (including empty), `?` exactly one byte,
   all other bytes including `.` and `\` literal; case-sensitive. Names use

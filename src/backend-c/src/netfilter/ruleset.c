@@ -470,7 +470,7 @@ static void sync_build_new_lists(mt_ruleset_t *rs, mt_cache_t *cache, int64_t no
         }
         if (!sub && mt_rule_is_local_list(type)) {
             const mt_rule_t *r = g->rules[i];
-            *err = mt_matcher_add_namespace_list(matcher, r->namespace_index, r->id);
+            *err = mt_matcher_add_local_list(matcher, r);
         } else {
             *err = mt_matcher_add(matcher, type, pattern);
         }

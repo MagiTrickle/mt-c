@@ -11,6 +11,7 @@
 #include "magitrickle/namespace_index.h"
 #include "magitrickle/rulesnap.h"
 #include "magitrickle/paths.h"
+#include "magitrickle/version.h"
 #include "magitrickle/yamlio.h"
 
 /* example.com and foo.com, with an independently computed zlib checksum. */
@@ -613,19 +614,27 @@ TEST namespace_list_range_and_priority(void)
     PASS();
 }
 
+/* A page with parent, child and a mixed-case name. The first reversed
+ * key is "tseT.zzzZ", so even the range check must preserve case. */
+static const uint8_t exact_page[] = "\0" "\0\0\0\0" "\0\0\0\0"
+                                    "\0\x09" "tseT.zzzZ"
+                                    "\x03\x08" "t.tnerap"
+                                    "\x0b\x06" ".dlihc";
+enum { EXACT_SIZE = 20 + sizeof(exact_page) - 1 };
+
+static void make_exact_file(uint8_t bytes[EXACT_SIZE])
+{
+    memcpy(bytes, "MTDNIDX2", 8);
+    put32(bytes + 8, 3);
+    put32(bytes + 12, sizeof(exact_page) - 1);
+    put32(bytes + 16, (uint32_t)crc32(0, exact_page, sizeof(exact_page) - 1));
+    memcpy(bytes + 20, exact_page, sizeof(exact_page) - 1);
+}
+
 TEST exact_domains_preserve_case_and_children(void)
 {
-    /* A page with parent, child and a mixed-case name. The first reversed
-     * key is "tseT.zzzZ", so even the range check must preserve case. */
-    const uint8_t page[] = "\0" "\0\0\0\0" "\0\0\0\0"
-                           "\0\x09" "tseT.zzzZ"
-                           "\x03\x08" "t.tnerap"
-                           "\x0b\x06" ".dlihc";
-    uint8_t bytes[20 + sizeof(page) - 1] = "MTDNIDX2";
-    put32(bytes + 8, 3);
-    put32(bytes + 12, sizeof(page) - 1);
-    put32(bytes + 16, (uint32_t)crc32(0, page, sizeof(page) - 1));
-    memcpy(bytes + 20, page, sizeof(page) - 1);
+    uint8_t bytes[EXACT_SIZE];
+    make_exact_file(bytes);
     mt_namespace_index_t *exact = NULL, *regular = NULL;
     ASSERT_EQ(MT_OK, load_bytes(bytes, sizeof(bytes), &exact));
     ASSERT(mt_namespace_index_exact(exact));
@@ -678,6 +687,115 @@ TEST exact_domains_preserve_case_and_children(void)
     PASS();
 }
 
+TEST wildcard_list_equivalent_to_plain_globs(void)
+{
+    uint8_t bytes[EXACT_SIZE];
+    make_exact_file(bytes);
+    mt_rule_t list = {.type = MT_RULE_WILDCARD_LIST, .id = {{1}}, .enable = true};
+    mt_matcher_t *matcher = mt_matcher_new();
+    ASSERT(matcher);
+    ASSERT_EQ(MT_ERR_INVAL, mt_matcher_add_local_list(matcher, &list));
+    ASSERT_EQ(MT_OK, load_bytes(fixture, sizeof(fixture) - 1, &list.namespace_index));
+    ASSERT_EQ(MT_ERR_INVAL, mt_matcher_add_local_list(matcher, &list));
+    mt_namespace_index_release(list.namespace_index);
+    ASSERT_EQ(MT_OK, load_bytes(bytes, sizeof(bytes), &list.namespace_index));
+    ASSERT_EQ(MT_OK, mt_matcher_add_local_list(matcher, &list));
+    mt_namespace_index_release(list.namespace_index);
+    char long_name[360];
+    memset(long_name, 'x', 340);
+    strcpy(long_name + 340, ".parent.test");
+    const char *names[] = {"", ".", "parent.test", "child.parent.test", ".parent.test",
+                           "host.parent.test", "deep.a.parent.test", "host.child.parent.test",
+                           "hostparent.test", "x.parent.test.", "x.PARENT.test", "x\\.parent.test",
+                           "Zzzz.Test", "www.Zzzz.Test", "www.zzzz.test", long_name};
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
+        const char *name = names[i];
+        bool expected = mt_wildcard_match("*.parent.test", name) ||
+                        mt_wildcard_match("*.child.parent.test", name) ||
+                        mt_wildcard_match("*.Zzzz.Test", name);
+        const mt_id_t *id = mt_matcher_find_rule(matcher, name);
+        ASSERT_EQ(expected, id != NULL);
+        if (id) { ASSERT(mt_id_equal(*id, list.id)); }
+    }
+    mt_matcher_free(matcher);
+    PASS();
+}
+
+TEST wildcard_list_respects_regex_and_indexed_literal_order(void)
+{
+    uint8_t bytes[EXACT_SIZE];
+    make_exact_file(bytes);
+    mt_rule_t list = {.type = MT_RULE_WILDCARD_LIST, .id = {{1}}, .enable = true};
+    ASSERT_EQ(MT_OK, load_bytes(bytes, sizeof(bytes), &list.namespace_index));
+    const mt_id_t regex = {{2}}, first = {{3}}, last = {{4}};
+    mt_matcher_t *matcher = mt_matcher_new();
+    ASSERT(matcher);
+    ASSERT_EQ(MT_OK, mt_matcher_add_rule(matcher, MT_RULE_REGEX, "^rx[.]parent[.]test$", regex));
+    for (size_t i = 0; i < 1026; i++) {
+        ASSERT_EQ(MT_OK, mt_matcher_add(matcher, MT_RULE_WILDCARD, "skip?.unrelated.test"));
+    }
+    ASSERT_EQ(MT_OK, mt_matcher_add_rule(matcher, MT_RULE_WILDCARD, "*.child.parent.test", first));
+    ASSERT_EQ(MT_OK, mt_matcher_add_local_list(matcher, &list));
+    mt_namespace_index_release(list.namespace_index);
+    ASSERT_EQ(MT_OK, mt_matcher_add_rule(matcher, MT_RULE_WILDCARD, "*.test", last));
+    ASSERT_EQ(MT_OK, mt_matcher_add_rule(matcher, MT_RULE_REGEX, "^www[.]Zzzz[.]Test$", last));
+    const char *names[] = {"rx.parent.test", "x.child.parent.test", "x.parent.test",
+                           "parent.test", "www.Zzzz.Test"};
+    const mt_id_t expected[] = {regex, first, list.id, last, list.id};
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
+        const mt_id_t *id = mt_matcher_find_rule(matcher, names[i]);
+        ASSERT(id && mt_id_equal(expected[i], *id));
+    }
+    mt_matcher_free(matcher);
+    PASS();
+}
+
+TEST wildcard_list_compact_and_failed_reload_keep_snapshot(void)
+{
+    char dir[] = "/tmp/mt-masks-XXXXXX", config[64];
+    ASSERT(mkdtemp(dir));
+    snprintf(left_file, sizeof(left_file), "%s/left.mtn", dir);
+    snprintf(config, sizeof(config), "%s/config.yaml", dir);
+    uint8_t bytes[EXACT_SIZE];
+    make_exact_file(bytes);
+    ASSERT(write_gzip(left_file, bytes, sizeof(bytes)));
+    const char yaml[] =
+        "configVersion: " MT_CONFIG_VERSION "\n"
+        "groups:\n  - id: '12345678'\n    name: Masks\n    interface: blackhole\n"
+        "    enable: true\n    rules:\n"
+        "      - {id: '11223344', type: wildcard-list, rule: left, enable: true}\n";
+    mt_config_t active, candidate;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&active));
+    ASSERT_EQ(MT_OK, mt_config_load_buffer(&active, yaml, sizeof(yaml) - 1));
+    ASSERT_EQ(MT_OK, mt_config_export_file(&active, MT_CONFIG_VERSION, config, MT_CONFIG_COMPACT));
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&candidate));
+    ASSERT_EQ(MT_OK, mt_config_load_replacement(&candidate, config, &active));
+    ASSERT_EQ(1u, candidate.n_groups);
+    ASSERT_EQ(1u, candidate.groups[0]->n_rules);
+    mt_rule_t *rule = candidate.groups[0]->rules[0];
+    ASSERT_STR_EQ(MT_RULE_WILDCARD_LIST, rule->type);
+    ASSERT(rule->namespace_index && rule->namespace_index == active.groups[0]->rules[0]->namespace_index);
+    mt_ruleset_snapshot_t *snap = mt_ruleset_snapshot_build(&candidate);
+    ASSERT(snap && snap->n_groups == 1);
+    mt_config_clear(&candidate);
+    ASSERT(write_gzip(left_file, fixture, sizeof(fixture) - 1));
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&candidate));
+    ASSERT_EQ(MT_ERR_PROTO, mt_config_load_replacement(&candidate, config, &active));
+    mt_config_clear(&candidate);
+    ASSERT_EQ(0, unlink(left_file));
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&candidate));
+    ASSERT_EQ(MT_ERR_INVAL, mt_config_load_replacement(&candidate, config, &active));
+    mt_config_clear(&candidate);
+    mt_config_clear(&active);
+    ASSERT(mt_matcher_match(snap->groups[0]->matcher, "sub.parent.test"));
+    ASSERT_FALSE(mt_matcher_match(snap->groups[0]->matcher, "parent.test"));
+    mt_ruleset_snapshot_free(snap);
+    ASSERT_EQ(0, unlink(config));
+    ASSERT_EQ(0, rmdir(dir));
+    left_file[0] = '\0';
+    PASS();
+}
+
 TEST namespace_list_identifiers(void)
 {
     mt_rule_t rule = {.type = MT_RULE_NAMESPACE_LIST};
@@ -686,6 +804,8 @@ TEST namespace_list_identifiers(void)
     for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
         rule.rule = bad[i];
         rule.type = MT_RULE_DOMAIN_LIST;
+        ASSERT_EQ(MT_ERR_INVAL, mt_rule_prepare_namespace_list(&rule, NULL));
+        rule.type = MT_RULE_WILDCARD_LIST;
         ASSERT_EQ(MT_ERR_INVAL, mt_rule_prepare_namespace_list(&rule, NULL));
         rule.type = MT_RULE_NAMESPACE_LIST;
         ASSERT_EQ(MT_ERR_INVAL, mt_rule_prepare_namespace_list(&rule, NULL));
@@ -712,6 +832,9 @@ int main(int argc, char **argv)
     RUN_TEST(namespace_snapshot_ownership_and_priority);
     RUN_TEST(namespace_list_range_and_priority);
     RUN_TEST(exact_domains_preserve_case_and_children);
+    RUN_TEST(wildcard_list_equivalent_to_plain_globs);
+    RUN_TEST(wildcard_list_respects_regex_and_indexed_literal_order);
+    RUN_TEST(wildcard_list_compact_and_failed_reload_keep_snapshot);
     RUN_TEST(namespace_list_identifiers);
     RUN_TEST(full_and_partial_runs);
     RUN_TEST(variable_prefixes);

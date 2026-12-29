@@ -12,6 +12,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* Observe only calls from ruleset.c. The real matcher/cache implementations
  * are linked normally; this keeps failure injection out of production and
@@ -517,6 +518,33 @@ TEST mixed_rules_keep_alias_expiry_max_ttl_and_static_entries(void) {
     lists_clear(&a, &b); mt_group_free(g); mt_cache_destroy(cache); PASS();
 }
 
+TEST wildcard_list_replays_the_same_cached_hosts_as_an_ordinary_mask(void) {
+    /* One MTDNIDX2 page containing example.com. */
+    static const uint8_t data[] =
+        "MTDNIDX2" "\x01\0\0\0" "\x16\0\0\0" "\x65\xf8\x08\xee"
+        "\0\0\0\0\0\0\0\0\0" "\0\x0b" "moc.elpmaxe";
+    mt_cache_t *cache = mt_cache_create(0);
+    mt_group_t *group = mt_group_new(), *plain = mt_group_new();
+    ASSERT(cache && group && plain);
+    ASSERT(add_rule(group, MT_RULE_WILDCARD_LIST, "bases", true));
+    ASSERT(add_rule(plain, MT_RULE_WILDCARD, "*.example.com", true));
+    char path[] = "/tmp/mt-sync-masks-XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT(fd >= 0);
+    ASSERT_EQ((ssize_t)(sizeof(data) - 1), write(fd, data, sizeof(data) - 1));
+    ASSERT_EQ(0, close(fd));
+    ASSERT_EQ(MT_OK, mt_namespace_index_load(path, &group->rules[0]->namespace_index));
+    ASSERT_EQ(0, unlink(path));
+    cache4(cache, "example.com", 1, 120, 1000);
+    cache4(cache, "www.example.com", 2, 130, 1000);
+    cache4(cache, "www.Example.com", 3, 140, 1000);
+    cache6(cache, "a.b.example.com", 4, 150, 1000);
+    cache6(cache, "example.com", 5, 160, 1000);
+    CHECK_CALL(compare_projection(plain, group, cache, 1001));
+    mt_group_free(group); mt_group_free(plain); mt_cache_destroy(cache);
+    PASS();
+}
+
 TEST namespace_edge_cases_keep_single_rule_semantics(void) {
     const char *patterns[] = {"", ".", "..", "...", "example", ".example", "..example",
                               "example.", "example..", "a..example", ".a..example.",
@@ -930,6 +958,7 @@ int main(int argc, char **argv) {
     RUN_TEST(reload_projects_cached_names_once_and_preserves_static_host_order);
     RUN_TEST(mixed_rules_keep_alias_expiry_max_ttl_and_static_entries);
     RUN_TEST(namespace_edge_cases_keep_single_rule_semantics);
+    RUN_TEST(wildcard_list_replays_the_same_cached_hosts_as_an_ordinary_mask);
     RUN_TEST(static_host_keys_keep_first_insertion_and_last_kernel_write_order);
     RUN_TEST(aggregate_blocks_are_bounded_and_merge_across_both_thresholds);
     RUN_TEST(empty_cache_skips_dynamic_compilation_but_keeps_static_rules);

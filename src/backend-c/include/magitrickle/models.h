@@ -31,6 +31,7 @@
 #define MT_RULE_NAMESPACE "namespace"
 #define MT_RULE_NAMESPACE_LIST "namespace-list"
 #define MT_RULE_DOMAIN_LIST "domain-list"
+#define MT_RULE_WILDCARD_LIST "wildcard-list"
 #define MT_RULE_WILDCARD  "wildcard"
 #define MT_RULE_REGEX     "regex"
 #define MT_RULE_SUBNET    "subnet"

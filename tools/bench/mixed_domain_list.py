@@ -41,7 +41,7 @@ def subscription_header():
     print("    rules:")
 
 
-def config(directory, previous, first, subscription=False):
+def config(directory, previous, first, subscription=False, masks=False):
     boundaries(directory)
     if subscription:
         subscription_header()
@@ -54,10 +54,11 @@ def config(directory, previous, first, subscription=False):
             raise ValueError(f"missing {path}")
         if previous and not filecmp.cmp(previous / path.name, path, shallow=False):
             name = "b" + name
-        print(f"      - {{id: '{list_id(part)}', type: domain-list, rule: {name}, enable: true}}")
+        kind = "wildcard-list" if masks and part % 2 == 0 else "domain-list"
+        print(f"      - {{id: '{list_id(part)}', type: {kind}, rule: {name}, enable: true}}")
 
 
-def cases(directory, first, include_editable=True):
+def cases(directory, first, include_editable=True, masks=False):
     cuts = boundaries(directory)
     if include_editable:
         fixture.cases(EDITABLE, first)
@@ -65,8 +66,13 @@ def cases(directory, first, include_editable=True):
     for i in sorted({0, 1, EXACT - 1, EXACT, EXACT + 1, *range(0, EXACT, 32_749)}):
         host = pattern(i)
         part = bisect_right(cuts, host[::-1]) + 1
-        print(list_id(part) if first <= i < first + EXACT else "-", host)
-        print("-", "www." + host)
+        expected = list_id(part) if first <= i < first + EXACT else "-"
+        mask = masks and part % 2 == 0
+        print("-" if mask else expected, host)
+        print(expected if mask else "-", "www." + host)
+        # Probes use the last octet for an independent DNS answer.
+        if masks and i % 2 == 0:
+            print(expected if mask else "-", "a.b." + host)
 
 
 def uniform_cases():
@@ -85,7 +91,11 @@ def main():
     parser.add_argument("--first", type=int, choices=[0, 1], default=0)
     parser.add_argument("--directory", type=Path, help="compiler output directory")
     parser.add_argument("--previous", type=Path, help="initial directory when switching a running group")
+    parser.add_argument("--masks", action="store_true",
+                        help="interpret even parts as *.key masks and odd parts as exact names")
     args = parser.parse_args()
+    if args.masks and args.mode not in ("group", "subscription", "cases", "list-cases"):
+        parser.error("--masks is for groups and list probes")
     if args.mode == "names":
         for i in range(args.first, args.first + EXACT):
             print(pattern(i))
@@ -110,9 +120,9 @@ def main():
     if args.previous and (args.mode not in ("group", "subscription") or args.first != 1):
         parser.error("--previous is for the second config")
     if args.mode in ("group", "subscription"):
-        config(args.directory, args.previous, args.first, args.mode == "subscription")
+        config(args.directory, args.previous, args.first, args.mode == "subscription", args.masks)
     else:
-        cases(args.directory, args.first, args.mode == "cases")
+        cases(args.directory, args.first, args.mode == "cases", args.masks)
 
 
 if __name__ == "__main__":

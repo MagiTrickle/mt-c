@@ -511,6 +511,25 @@ static bool label_start(const char *name, size_t pos)
     return (pos - 1 - start) % 2 == 0;
 }
 
+bool mt_namespace_index_match_wildcard(const mt_namespace_index_t *index, const char *name, size_t len)
+{
+    if (!index || !index->exact || !name || len <= index->min_length) { return false; }
+    /* The '*' in an ordinary glob consumes any prefix, even an empty
+     * one. Its following dot is literal, including after a backslash. */
+    uint8_t key[MAX_NAME];
+    for (size_t i = 0; i < len - 1 && i < MAX_NAME; i++) {
+        size_t pos = len - 1 - i;
+        key[i] = (uint8_t)name[pos];
+        if (i + 1 == MT_NAMESPACE_PREFIX_BYTES && !mt_namespace_index_in_range(index, key)) {
+            return false;
+        }
+        if (i + 1 >= index->min_length && name[pos - 1] == '.' && contains(index, key, i + 1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool mt_namespace_index_match(const mt_namespace_index_t *index, const char *name)
 {
     if (!index || !name) { return false; }

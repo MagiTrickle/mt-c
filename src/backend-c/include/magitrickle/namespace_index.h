@@ -39,4 +39,8 @@ bool mt_namespace_index_in_range(const mt_namespace_index_t *index,
  * ASCII case-insensitive exact names and dot-boundary suffixes. */
 bool mt_namespace_index_match(const mt_namespace_index_t *index, const char *name);
 
+/* Treat each stored exact key as a case-sensitive "*.key" pattern.
+ * len is the byte length of the presentation name, without its NUL. */
+bool mt_namespace_index_match_wildcard(const mt_namespace_index_t *index, const char *name, size_t len);
+
 #endif /* MAGITRICKLE_NAMESPACE_INDEX_H */

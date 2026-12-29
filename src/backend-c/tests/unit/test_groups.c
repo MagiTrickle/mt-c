@@ -530,22 +530,26 @@ TEST rejected_namespace_lists_keep_live_and_saved_rules(void) {
     ASSERT_EQ(1, cJSON_GetArraySize(rules));
     const char *id = jstr(cJSON_GetArrayItem(rules, 0), "id");
     ASSERT(id);
-    char path[96], missing[128];
+    char path[96], missing[128], missing_masks[128];
     snprintf(path, sizeof(path), "/api/v1/groups/aabbccdd/rules/%s?save=true", id);
     snprintf(missing, sizeof(missing),
              "{\"type\":\"namespace-list\",\"rule\":\"missing-%s\",\"enable\":true}", id);
+    snprintf(missing_masks, sizeof(missing_masks),
+             "{\"type\":\"wildcard-list\",\"rule\":\"missing-%s\",\"enable\":true}", id);
     cJSON_Delete(out);
 
-    const char *bad[] = {
-        "{\"type\":\"namespace-list\",\"rule\":\"../not-a-list\",\"enable\":true}",
-        missing,
+    const struct { const char *body, *error; } bad[] = {
+        {"{\"type\":\"namespace-list\",\"rule\":\"../not-a-list\",\"enable\":true}",
+         "invalid or missing namespace list"},
+        {missing, "invalid or missing namespace list"},
+        {missing_masks, "invalid or missing wildcard list"},
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
-        ASSERT_EQ(400, do_request("POST", "/api/v1/groups/aabbccdd/rules?save=true", bad[i], &out));
-        ASSERT_STR_EQ("invalid or missing namespace list", jstr(out, "error"));
+        ASSERT_EQ(400, do_request("POST", "/api/v1/groups/aabbccdd/rules?save=true", bad[i].body, &out));
+        ASSERT_STR_EQ(bad[i].error, jstr(out, "error"));
         cJSON_Delete(out);
-        ASSERT_EQ(400, do_request("PUT", path, bad[i], &out));
-        ASSERT_STR_EQ("invalid or missing namespace list", jstr(out, "error"));
+        ASSERT_EQ(400, do_request("PUT", path, bad[i].body, &out));
+        ASSERT_STR_EQ(bad[i].error, jstr(out, "error"));
         cJSON_Delete(out);
     }
     ASSERT_EQ(200, do_request("GET", "/api/v1/groups/aabbccdd/rules", NULL, &out));

@@ -60,6 +60,9 @@ class RuleTypes(unittest.TestCase):
             self.assertIn("groups:\n  - id: '87654321'", config)
             self.assertEqual(config.count("type: domain-list"), 8)
             self.assertEqual(config.count("rules: []"), 1)
+            alternate = capture(mixed.config, parts, None, 0, True, True)
+            self.assertEqual(alternate.count("type: wildcard-list"), 4)
+            self.assertEqual(alternate.count("type: domain-list"), 4)
             for first in (0, 1):
                 feed = capture(fixture.config, "feed", mixed.EDITABLE, first)
                 self.assertEqual(len(set(feed.splitlines())), 50_000)
@@ -67,6 +70,17 @@ class RuleTypes(unittest.TestCase):
                 dynamic = capture(fixture.cases, mixed.EDITABLE, first)
                 exact = capture(mixed.cases, parts, first, False)
                 self.assertEqual(dynamic + exact, capture(mixed.cases, parts, first))
+                both = capture(mixed.cases, parts, first, True, True)
+                probes = {line[1]: line[0] for line in map(str.split, both.splitlines()) if len(line) == 2}
+                self.assertLessEqual(len(probes), 254)
+                self.assertTrue(any(key.startswith("a.b.") for key in probes))
+                for key in exact.splitlines()[::2]:
+                    owner, host = key.split()
+                    mask = owner != "-" and int(owner[-1]) % 2 == 0
+                    self.assertEqual(probes[host], "-" if mask else owner)
+                    self.assertEqual(probes["www." + host], owner if mask else "-")
+                    if "a.b." + host in probes:
+                        self.assertEqual(probes["a.b." + host], owner if mask else "-")
 
     def test_uniform_exact_boundaries(self):
         self.assertEqual(mixed.UNIFORM + sum(mixed.EDITABLE.values()), 100_000_000)

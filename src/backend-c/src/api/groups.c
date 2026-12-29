@@ -512,10 +512,12 @@ static void single_rule_error(mt_http_res_t *res, const cJSON *req, mt_err_t err
     const char *type = request_string(req, "type");
     if (mt_rule_is_local_list(type) &&
         (err == MT_ERR_INVAL || err == MT_ERR_PROTO || err == MT_ERR_LIMIT)) {
-        bool exact = !strcmp(type, MT_RULE_DOMAIN_LIST);
-        const char *limit = exact ? "domain list limit exceeded" : "namespace list limit exceeded";
-        const char *invalid = exact ? "invalid or missing domain list" : "invalid or missing namespace list";
-        mt_http_res_write_error(res, 400, err == MT_ERR_LIMIT ? limit : invalid);
+        const char *kind = !strcmp(type, MT_RULE_NAMESPACE_LIST) ? "namespace" :
+                           !strcmp(type, MT_RULE_DOMAIN_LIST) ? "domain" : "wildcard";
+        char message[64];
+        snprintf(message, sizeof(message), err == MT_ERR_LIMIT ?
+                 "%s list limit exceeded" : "invalid or missing %s list", kind);
+        mt_http_res_write_error(res, 400, message);
     } else {
         mt_http_res_write_error(res, 500, mt_err_str(err));
     }

@@ -78,6 +78,7 @@ static void *moving_realloc(void *ptr, size_t size)
 #define mt_matcher_add_group compact_matcher_add_group
 #define mt_matcher_can_sync_cache compact_matcher_can_sync_cache
 #define mt_matcher_add_namespace_list compact_matcher_add_namespace_list
+#define mt_matcher_add_local_list compact_matcher_add_local_list
 #define mt_matcher_find_rule compact_matcher_find_rule
 #define mt_matcher_find_query compact_matcher_find_query
 #define malloc moving_malloc
@@ -101,6 +102,7 @@ static void *moving_realloc(void *ptr, size_t size)
 #undef mt_matcher_add_group
 #undef mt_matcher_can_sync_cache
 #undef mt_matcher_add_namespace_list
+#undef mt_matcher_add_local_list
 #undef mt_matcher_find_rule
 #undef mt_matcher_find_query
 

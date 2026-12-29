@@ -4,6 +4,7 @@
  *   namespace  exact or dot-boundary suffix (".example.com" also matches)
  *   domain-list     preloaded exact-domain local set, group rules only
  *   namespace-list  preloaded ASCII case-insensitive local set, group rules only
+ *   wildcard-list   exact keys used as ordinary "*.key" globs, group rules only
  *   wildcard   '*' any run (including empty), '?' exactly one byte;
  *              all other bytes are literal, case-sensitive, no escapes
  *   imported keyword/domain glob records use the existing wildcard type
@@ -57,6 +58,10 @@ void mt_matcher_free(mt_matcher_t *m);
 /* The matcher retains the validated bytes for the lifetime of the snapshot.
  * Lists are checked in rule order after ordinary namespaces, before scans. */
 mt_err_t mt_matcher_add_namespace_list(mt_matcher_t *m, mt_namespace_index_t *index, mt_id_t id);
+
+/* Add a validated local file in the matching phase of its rule type.
+ * Wildcard lists preserve the input order of ordinary globs and regexes. */
+mt_err_t mt_matcher_add_local_list(mt_matcher_t *m, const mt_rule_t *rule);
 
 /* Adds an enabled rule to the index. Skips disabled rules at the caller. */
 mt_err_t mt_matcher_add(mt_matcher_t *m, const char *type, const char *rule);

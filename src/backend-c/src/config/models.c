@@ -99,14 +99,16 @@ mt_rule_t *mt_rule_new_fields(const char *name, const char *type, const char *te
 
 bool mt_rule_is_local_list(const char *type)
 {
-    return type && (!strcmp(type, MT_RULE_NAMESPACE_LIST) || !strcmp(type, MT_RULE_DOMAIN_LIST));
+    return type && (!strcmp(type, MT_RULE_NAMESPACE_LIST) || !strcmp(type, MT_RULE_DOMAIN_LIST) ||
+                    !strcmp(type, MT_RULE_WILDCARD_LIST));
 }
 
 mt_err_t mt_rule_prepare_namespace_list(mt_rule_t *r, const mt_rule_t *previous)
 {
     if (!mt_rule_is_local_list(r->type)) { return MT_OK; }
-    bool exact = !strcmp(r->type, MT_RULE_DOMAIN_LIST);
-    const char *kind = exact ? "domain" : "namespace";
+    /* Both exact hosts and plain "*.host" masks need the original case. */
+    bool exact = strcmp(r->type, MT_RULE_NAMESPACE_LIST) != 0;
+    const char *kind = !exact ? "namespace" : !strcmp(r->type, MT_RULE_DOMAIN_LIST) ? "domain" : "wildcard";
     /* Treat the rule as a short local identifier. No paths, extensions,
      * URLs or downloader-provided names are interpreted here. */
     const char *name = r->rule;

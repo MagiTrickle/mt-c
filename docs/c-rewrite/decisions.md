@@ -6013,6 +6013,17 @@ query bytes for exact lists. The previous behavior of ordinary rules
 and subscriptions is unchanged. Individual file members share a journal
 ID. No conversion of a user's editable rules runs automatically.
 
+## Ordinary suffix masks in local lists
+
+A user-group `wildcard-list` applies the existing case-sensitive
+`*.key` wildcard semantics to the keys in an `MTDNIDX2` file. A plain
+dot is mandatory even after an empty prefix. A backslash immediately
+before that dot is part of the prefix. Namespace files could lose case
+or child names and are rejected. The matcher tests the exact index at
+each literal dot in one scan position, preserving the relative journal
+priority of wildcard and regex rules. The configuration uses MTCFG1
+type code zero with the literal type. Subscription parsing is unchanged.
+
 ## Literal tails of general wildcard patterns
 
 After 1,024 scanned patterns, build an optional table of 4,096 chains if
