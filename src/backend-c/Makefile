@@ -122,7 +122,7 @@ CONFIG_SRCS := \
     src/config/yaml_load.c \
     src/config/yaml_save.c \
     src/rules/wildcard.c \
-    src/rules/match.c \
+    src/rules/namespace_index.c src/rules/match.c \
     src/rules/snapshot.c \
     src/subscriptions/subparse.c \
     src/subscriptions/runtime.c \
@@ -451,6 +451,11 @@ $(FUZZ_RUN_TARGETS): run-fuzz/%: $(BUILDDIR)/fuzz/%
 .PHONY: bench_large_rules
 bench_large_rules: $(BUILDDIR)/bench-large-rules
 $(BUILDDIR)/bench-large-rules: ../../tools/bench/large-rules.c $(LIB_OBJS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIB_OBJS) $(LDLIBS) $(DEP_LIBS)
+
+.PHONY: bench_namespace_list
+bench_namespace_list: $(BUILDDIR)/bench-namespace-list
+$(BUILDDIR)/bench-namespace-list: ../../tools/bench/namespace-list.c $(LIB_OBJS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIB_OBJS) $(LDLIBS) $(DEP_LIBS)
 
 .PHONY: bench_subscription_overrides

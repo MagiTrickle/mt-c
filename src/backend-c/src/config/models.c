@@ -1,4 +1,7 @@
 #include "magitrickle/models.h"
+#include "magitrickle/namespace_index.h"
+#include "magitrickle/paths.h"
+#include "magitrickle/log.h"
 #include "magitrickle/lookup.h"
 #include "magitrickle/subparse.h"
 #include "rows.h"
@@ -44,12 +47,39 @@ mt_rule_t *mt_rule_new(void)
     return calloc(1, sizeof(mt_rule_t));
 }
 
+mt_err_t mt_rule_prepare_namespace_list(mt_rule_t *r)
+{
+    if (!r->type || strcmp(r->type, MT_RULE_NAMESPACE_LIST) != 0) { return MT_OK; }
+    /* Treat the rule as a short local identifier. No paths, extensions,
+     * URLs or downloader-provided names are interpreted here. */
+    const char *name = r->rule;
+    if (!name || !*name || strlen(name) > 64 || r->namespace_index) { return MT_ERR_INVAL; }
+    for (const char *p = name; *p; p++) {
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+              (*p >= '0' && *p <= '9') || *p == '-' || *p == '_')) { return MT_ERR_INVAL; }
+    }
+    if (!r->enable) { return MT_OK; }
+    char path[sizeof(MT_APP_STATE_DIR "/lists/.mtn") + 64];
+    (void)snprintf(path, sizeof(path), MT_APP_STATE_DIR "/lists/%s.mtn", name);
+    mt_err_t err = mt_namespace_index_load(path, &r->namespace_index);
+    if (err != MT_OK) {
+        MT_ERROR("cannot load namespace list %s: %s", name, mt_err_str(err));
+        /* MT_ERR_NOENT is reserved for an absent top-level configuration
+         * at startup. Never discard the rest of the config on a missing list. */
+        return err == MT_ERR_NOENT ? MT_ERR_INVAL : err;
+    }
+    MT_INFO("loaded namespace list %s: %zu domains", name,
+            mt_namespace_index_count(r->namespace_index));
+    return MT_OK;
+}
+
 void mt_rule_free(mt_rule_t *r)
 {
     if (r == NULL) {
         return;
     }
     if (r->extra_refs) { r->extra_refs--; return; }
+    mt_namespace_index_release(r->namespace_index);
     free(r->name);
     free(r->type);
     free(r->rule);

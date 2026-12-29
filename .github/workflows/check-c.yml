@@ -33,6 +33,16 @@ jobs:
         run: |
           make -j"$(nproc)" CFLAGS_EXTRA=-Werror
           make -j"$(nproc)" test
+      - name: Check the namespace compiler against the production matcher
+        if: matrix.task == 'build-test' && matrix.variant == 'generic'
+        working-directory: src/backend-c
+        run: |
+          python3 -B ../../tools/test_compile_namespace.py
+          make -j"$(nproc)" CFLAGS_EXTRA=-Werror bench_namespace_list
+          export DIVERSE=1
+          build/host/bench-namespace-list generate > "$RUNNER_TEMP/names.txt"
+          python3 ../../tools/compile_namespace.py "$RUNNER_TEMP/names.txt" "$RUNNER_TEMP/large.mtn"
+          build/host/bench-namespace-list check "$RUNNER_TEMP/large.mtn"
       - name: Check platform payload isolation
         if: matrix.task == 'build-test'
         run: |

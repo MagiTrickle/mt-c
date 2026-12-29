@@ -38,6 +38,7 @@ BASELINE_COMMIT = "6a94817a3764dbf9280a9fe657c2afd943725cb4"
 RULESET = "src/backend-c/src/netfilter/ruleset.c"
 HARNESS = "tools/bench/rules_reconcile_bench.c"
 COMMON_SOURCES = (
+    "src/backend-c/src/rules/namespace_index.c",
     "src/backend-c/src/rules/match.c", "src/backend-c/src/rules/wildcard.c",
     "src/backend-c/src/dns_cache/cache.c", "src/backend-c/src/config/models.c",
     "src/backend-c/src/util/lookup.c", "src/backend-c/src/util/err.c",

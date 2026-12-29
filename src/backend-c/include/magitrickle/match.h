@@ -2,6 +2,7 @@
  * (compatibility-contract.md §6):
  *   domain     exact, case-sensitive
  *   namespace  exact or dot-boundary suffix (".example.com" also matches)
+ *   namespace-list  preloaded ASCII case-insensitive local set, group rules only
  *   wildcard   '*' any run (including empty), '?' exactly one byte;
  *              all other bytes are literal, case-sensitive, no escapes
  *   imported keyword/domain glob records use the existing wildcard type
@@ -25,6 +26,7 @@
 
 #include "magitrickle/err.h"
 #include "magitrickle/models.h"
+#include "magitrickle/namespace_index.h"
 
 /* --- single-rule semantics (reference implementation) --- */
 
@@ -48,6 +50,10 @@ typedef struct mt_matcher mt_matcher_t;
 
 mt_matcher_t *mt_matcher_new(void);
 void mt_matcher_free(mt_matcher_t *m);
+
+/* The matcher retains the validated bytes for the lifetime of the snapshot.
+ * Lists are checked in rule order after ordinary namespaces, before scans. */
+mt_err_t mt_matcher_add_namespace_list(mt_matcher_t *m, mt_namespace_index_t *index, mt_id_t id);
 
 /* Adds an enabled rule to the index. Skips disabled rules at the caller. */
 mt_err_t mt_matcher_add(mt_matcher_t *m, const char *type, const char *rule);

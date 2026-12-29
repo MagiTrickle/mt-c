@@ -58,7 +58,11 @@ mt_ruleset_snapshot_t *mt_ruleset_snapshot_build(const mt_config_t *cfg)
         if (!m) { goto fail; }
         for (size_t j = 0; j < g->n_rules; j++) {
             const mt_rule_t *r = g->rules[j];
-            if (r->enable && mt_matcher_add_rule(m, r->type, r->rule, r->id) != MT_OK) { goto fail; }
+            if (!r->enable) { continue; }
+            mt_err_t err = !strcmp(r->type, MT_RULE_NAMESPACE_LIST)
+                ? mt_matcher_add_namespace_list(m, r->namespace_index, r->id)
+                : mt_matcher_add_rule(m, r->type, r->rule, r->id);
+            if (err != MT_OK) { goto fail; }
         }
     }
 

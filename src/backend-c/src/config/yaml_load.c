@@ -656,6 +656,7 @@ static mt_err_t add_rule(yaml_document_t *doc, node_t *item, mt_group_t *g)
     mt_rule_t *rule = mt_rule_new();
     if (!rule) { return MT_ERR_NOMEM; }
     mt_err_t err = load_rule(doc, item, rule);
+    if (err == MT_OK) { err = mt_rule_prepare_namespace_list(rule); }
     if (err == MT_OK) { err = mt_group_add_rule(g, rule); }
     if (err != MT_OK) { mt_rule_free(rule); }
     return err;

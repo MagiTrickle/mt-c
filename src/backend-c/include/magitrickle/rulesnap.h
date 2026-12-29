@@ -50,8 +50,7 @@ typedef struct mt_ruleset_snapshot {
     size_t n_groups;
 } mt_ruleset_snapshot_t;
 
-/* Builds a fresh snapshot from the config's user groups. Never returns
- * NULL except on OOM. */
+/* Returns NULL on allocation failure or an unresolved active local list. */
 mt_ruleset_snapshot_t *mt_ruleset_snapshot_build(const mt_config_t *cfg);
 void mt_ruleset_snapshot_free(mt_ruleset_snapshot_t *snap);
 

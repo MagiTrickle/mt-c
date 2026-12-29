@@ -1,0 +1,26 @@
+/* Immutable MTNSIDX1 namespace set. A successful load returns one owned
+ * reference to a fully checked, resident copy. No file access during lookup. */
+#ifndef MAGITRICKLE_NAMESPACE_INDEX_H
+#define MAGITRICKLE_NAMESPACE_INDEX_H
+
+#include <stdbool.h>
+#include <stddef.h>
+
+#include "magitrickle/err.h"
+
+typedef struct mt_namespace_index mt_namespace_index_t;
+
+/* Only regular files. On failure *out is NULL. The CRC detects accidental
+ * corruption only. The caller chooses a trusted source for this policy. */
+mt_err_t mt_namespace_index_load(const char *path, mt_namespace_index_t **out);
+
+/* Hold a live reference throughout a lookup or retain. References may be
+ * shared between threads. Retain returns NULL on NULL or counter overflow. */
+mt_namespace_index_t *mt_namespace_index_retain(mt_namespace_index_t *index);
+void mt_namespace_index_release(mt_namespace_index_t *index);
+size_t mt_namespace_index_count(const mt_namespace_index_t *index);
+
+/* ASCII case-insensitive exact name or dot-boundary suffix. */
+bool mt_namespace_index_match(const mt_namespace_index_t *index, const char *name);
+
+#endif /* MAGITRICKLE_NAMESPACE_INDEX_H */

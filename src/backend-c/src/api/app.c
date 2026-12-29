@@ -196,7 +196,9 @@ static bool same_group(const mt_group_t *a, const mt_group_t *b) {
     for (size_t i = 0; i < a->n_rules; i++) {
         const mt_rule_t *x = a->rules[i], *y = b->rules[i];
         if (x == y) { continue; }
-        if (!mt_id_equal(x->id, y->id) || x->enable != y->enable || !same_text(x->name, y->name) ||
+        /* An atomic file replacement can keep the same logical list name. */
+        if (x->namespace_index != y->namespace_index ||
+            !mt_id_equal(x->id, y->id) || x->enable != y->enable || !same_text(x->name, y->name) ||
             !same_text(x->type, y->type) || !same_text(x->rule, y->rule)) { return false; }
     }
     return true;

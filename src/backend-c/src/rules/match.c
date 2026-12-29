@@ -611,7 +611,14 @@ static const mt_id_t *ns_trie_find(const ns_trie_t *t, const char *domain, size_
     return NULL;
 }
 
+typedef struct namespace_list {
+    mt_namespace_index_t *index;
+    mt_id_t id;
+} namespace_list_t;
+
 struct mt_matcher {
+    namespace_list_t *lists;
+    size_t n_lists, cap_lists;
     exact_set_t exact;
     ns_trie_t ns;
     compiled_rule_t *scan; /* imported keyword/glob, ordinary wildcard, regex */
@@ -629,6 +636,8 @@ void mt_matcher_free(mt_matcher_t *m)
     if (m == NULL) {
         return;
     }
+    for (size_t i = 0; i < m->n_lists; i++) { mt_namespace_index_release(m->lists[i].index); }
+    free(m->lists);
     exact_set_clear(&m->exact);
     ns_trie_clear(&m->ns);
     regex_workspace_clear(&m->regex);
@@ -637,6 +646,23 @@ void mt_matcher_free(mt_matcher_t *m)
     }
     free(m->scan);
     free(m);
+}
+
+mt_err_t mt_matcher_add_namespace_list(mt_matcher_t *m, mt_namespace_index_t *index, mt_id_t id)
+{
+    if (!index) { return MT_ERR_INVAL; }
+    if (m->n_lists == m->cap_lists) {
+        size_t cap = checked_capacity(m->cap_lists, m->n_lists + 1,
+                                      SIZE_MAX / sizeof(*m->lists), 1);
+        if (!cap) { return MT_ERR_NOMEM; }
+        namespace_list_t *grown = realloc(m->lists, cap * sizeof(*grown));
+        if (!grown) { return MT_ERR_NOMEM; }
+        m->lists = grown;
+        m->cap_lists = cap;
+    }
+    if (!mt_namespace_index_retain(index)) { return MT_ERR_LIMIT; }
+    m->lists[m->n_lists++] = (namespace_list_t){.index = index, .id = id};
+    return MT_OK;
 }
 
 mt_err_t mt_matcher_add(mt_matcher_t *m, const char *type, const char *rule)
@@ -673,11 +699,14 @@ const mt_id_t *mt_matcher_find_query(mt_matcher_t *m, mt_match_query_t *query)
         if (m->exact.slots[i]) { return &m->exact.slots[i]->id; }
     }
     bool suffixes = m->ns.cap_slots || m->ns.has_empty_rule;
-    if (!suffixes && !m->n_scan) { return NULL; }
+    if (!suffixes && !m->n_scan && !m->n_lists) { return NULL; }
     if (!query->length) { query->length = strlen(domain); }
     if (suffixes) {
         const mt_id_t *id = ns_trie_find(&m->ns, domain, query->length);
         if (id) { return id; }
+    }
+    for (size_t i = 0; i < m->n_lists; i++) {
+        if (mt_namespace_index_match(m->lists[i].index, domain)) { return &m->lists[i].id; }
     }
     return m->n_scan ? scan_rules(m->scan, m->n_scan, &m->regex, domain, query->length) : NULL;
 }

@@ -5796,3 +5796,35 @@ normal check. Keep channel results in tab memory and share continuations.
 The daemon independently applies the same page schedule before installation.
 Keep per-object bounds, complete-page validation and package authentication.
 The 0.9.3 bootstrap still has its original single-response limit.
+
+## Local compiled namespace lists
+
+A user-group rule of type `namespace-list` references one trusted, locally
+installed list by identifier. The rule ID, enable flag, group priority and
+routing policy cover every member. A list is one journal entry source. This
+keeps millions of rows out of YAML, HTTP responses and editable rule models.
+Existing rule types, imported subscription formats, fetch limits and API
+routes are unchanged. The new type needs a supporting daemon. Older versions
+ignore unknown types. Remove these references before downgrading.
+
+The offline compiler sorts byte-reversed names in bounded chunks and encodes
+shared prefixes, restarting every 16 keys. At load, validate the entire
+candidate before publication. Keep the payload and a sparse array of offsets
+in memory. Rule objects, DNS snapshots and cache reconciliation retain the
+same immutable bytes. DNS lookups perform no filesystem I/O. A new enabled
+reference is resolved while decoding a user-group rule, even when its group
+is disabled. Each separately decoded reference has its own memory cost.
+An absent or corrupt list fails the candidate load. Missing list files must
+never be mistaken for an absent top-level configuration.
+
+The loader bounds aggregate live allocations across generations, including
+in-flight candidates. Its ceiling is two maximum-sized indexes and, when
+Linux reports physical RAM, at most three eighths of that RAM. This leaves
+space for the rest of the system on small routers. The bound cannot predict
+competing workloads. Revalidation and CRC checking run synchronously on
+reload. Operators should provision spare memory and disk space for replacement
+and retain the previous file until a successful reload. CRC32 detects damage.
+The source and deployment channel must be trusted independently.
+
+See [operator notes](../namespace-lists.md) and
+[emulator checks](../../tools/bench/results/namespace-list-2m/README.md).

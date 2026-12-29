@@ -49,6 +49,8 @@ def git(*args):
 def build(tree, binary, journal):
     """Use each tree's own sources, even for files that share an interface."""
     sources = list(SOURCES)
+    if (tree / "src/rules/namespace_index.c").exists():
+        sources.append("src/rules/namespace_index.c")
     flags = FLAGS.copy()
     if journal:
         flags.append("-DHAVE_JOURNAL_MATCH")

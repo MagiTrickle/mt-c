@@ -452,6 +452,53 @@ TEST rule_crud_roundtrip(void) {
     PASS();
 }
 
+TEST rejected_namespace_lists_keep_live_and_saved_rules(void) {
+    harness_t *h = harness_start_saved(true);
+    ASSERT(h);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups?save=true",
+        "{\"id\":\"aabbccdd\",\"name\":\"g\",\"rules\":[{\"type\":\"domain\","
+        "\"rule\":\"example.org\",\"enable\":true}]}", &out));
+    cJSON *rules = cJSON_GetObjectItemCaseSensitive(out, "rules");
+    ASSERT_EQ(1, cJSON_GetArraySize(rules));
+    const char *id = jstr(cJSON_GetArrayItem(rules, 0), "id");
+    ASSERT(id);
+    char path[96], missing[128];
+    snprintf(path, sizeof(path), "/api/v1/groups/aabbccdd/rules/%s?save=true", id);
+    snprintf(missing, sizeof(missing),
+             "{\"type\":\"namespace-list\",\"rule\":\"missing-%s\",\"enable\":true}", id);
+    cJSON_Delete(out);
+
+    const char *bad[] = {
+        "{\"type\":\"namespace-list\",\"rule\":\"../not-a-list\",\"enable\":true}",
+        missing,
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        ASSERT_EQ(400, do_request("POST", "/api/v1/groups/aabbccdd/rules?save=true", bad[i], &out));
+        ASSERT_STR_EQ("invalid or missing namespace list", jstr(out, "error"));
+        cJSON_Delete(out);
+        ASSERT_EQ(400, do_request("PUT", path, bad[i], &out));
+        ASSERT_STR_EQ("invalid or missing namespace list", jstr(out, "error"));
+        cJSON_Delete(out);
+    }
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/aabbccdd/rules", NULL, &out));
+    rules = cJSON_GetObjectItemCaseSensitive(out, "rules");
+    ASSERT_EQ(1, cJSON_GetArraySize(rules));
+    ASSERT_STR_EQ("domain", jstr(cJSON_GetArrayItem(rules, 0), "type"));
+    ASSERT_STR_EQ("example.org", jstr(cJSON_GetArrayItem(rules, 0), "rule"));
+    cJSON_Delete(out);
+    mt_config_t loaded;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&loaded));
+    ASSERT_EQ(MT_OK, mt_config_load_file(&loaded, h->save_path));
+    ASSERT_EQ(1, loaded.n_groups);
+    ASSERT_EQ(1, loaded.groups[0]->n_rules);
+    ASSERT_STR_EQ("domain", loaded.groups[0]->rules[0]->type);
+    ASSERT_STR_EQ("example.org", loaded.groups[0]->rules[0]->rule);
+    mt_config_clear(&loaded);
+    harness_stop(h);
+    PASS();
+}
+
 TEST put_rules_strict_id_validation(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
@@ -889,6 +936,7 @@ int main(int argc, char **argv) {
     RUN_TEST(delete_group_removes_it);
     RUN_TEST(put_groups_bulk_replace_reuses_ids_and_validates);
     RUN_TEST(rule_crud_roundtrip);
+    RUN_TEST(rejected_namespace_lists_keep_live_and_saved_rules);
     RUN_TEST(put_rules_strict_id_validation);
     RUN_TEST(rule_created_via_http_is_dns_matchable);
     GREATEST_MAIN_END();

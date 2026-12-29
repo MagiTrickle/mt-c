@@ -24,7 +24,7 @@ static mt_err_t fill_rule_fields(mt_rule_t *rule, const cJSON *req) {
     /* RuleReq.Enable is a plain bool in Go -- absent/wrong-type/null all
      * decode to its zero value, false. */
     rule->enable = request_enabled(req, false);
-    return MT_OK;
+    return mt_rule_prepare_namespace_list(rule);
 }
 
 /* Strict bulk rule PUT rejects unknown IDs. Nested group bodies and
@@ -539,6 +539,18 @@ static void handle_put_rules(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     maybe_save(ctx, req, res);
 }
 
+/* Single-rule edits resolve local lists before publishing the candidate.
+ * A missing or malformed list is a bad request, not an allocation failure. */
+static void single_rule_error(mt_http_res_t *res, const cJSON *req, mt_err_t err) {
+    if (!strcmp(request_string(req, "type"), MT_RULE_NAMESPACE_LIST) &&
+        (err == MT_ERR_INVAL || err == MT_ERR_PROTO || err == MT_ERR_LIMIT)) {
+        mt_http_res_write_error(res, 400, err == MT_ERR_LIMIT
+            ? "namespace list limit exceeded" : "invalid or missing namespace list");
+    } else {
+        mt_http_res_write_error(res, 500, mt_err_str(err));
+    }
+}
+
 static void handle_create_rule(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     mt_groups_ctx_t *ctx = ud;
     mt_ruleset_t *rs;
@@ -557,11 +569,9 @@ static void handle_create_rule(mt_http_req_t *req, mt_http_res_t *res, void *ud)
     if (build_err == MT_OK) { build_err = rule_from_index(json, &baseline, &pool, false, &rule); }
     mt_id_set_clear(&baseline);
     mt_id_set_clear(&pool.used);
+    if (build_err != MT_OK) { single_rule_error(res, json, build_err); }
     cJSON_Delete(json);
-    if (build_err != MT_OK) {
-        mt_http_res_write_error(res, 500, "out of memory");
-        return;
-    }
+    if (build_err != MT_OK) { return; }
     mt_group_t candidate = {0};
     mt_err_t err = mt_group_share_rules(&candidate, group);
     if (err == MT_OK) { err = mt_group_add_rule(&candidate, rule); }
@@ -605,9 +615,11 @@ static void handle_put_rule(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
         err = MT_ERR_STATE;
     }
     if (err == MT_OK) { err = replace_rule_fields(&candidate.rules[idx], json); }
+    if (err != MT_OK) { single_rule_error(res, json, err); }
     cJSON_Delete(json);
     if (err != MT_OK) {
-        mt_group_clear_rules(&candidate); mt_http_res_write_error(res, 500, mt_err_str(err)); return;
+        mt_group_clear_rules(&candidate);
+        return;
     }
     mt_rule_t *rule = candidate.rules[idx];
     err = mt_app_replace_group_rules(ctx->app, rs, candidate.rules, candidate.n_rules);

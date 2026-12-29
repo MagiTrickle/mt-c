@@ -595,6 +595,10 @@ definitions:
         example: Example Domain
         type: string
       rule:
+        description: >-
+          For user group rules of type namespace-list, specify a local list
+          identifier (1 to 64 ASCII letters, digits, underscores or hyphens).
+          The administrator installs the compiled .mtn file separately.
         example: example.com
         type: string
       type:

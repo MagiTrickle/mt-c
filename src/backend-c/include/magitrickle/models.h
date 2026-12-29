@@ -7,7 +7,8 @@
  * Contract notes (compatibility-contract.md §1):
  * - absent `enable` in YAML unmarshals to false (plain Go bool);
  * - rule types: domain | namespace | wildcard | regex | subnet | subnet6;
- *   imported keyword/glob entries map to existing wildcard.
+ *   imported keyword/glob entries map to existing wildcard. User groups
+ *   can also attach a local compiled namespace-list.
  * - group color is normalized at load: invalid -> "#ffffff", valid ->
  *   lowercased.
  */
@@ -28,6 +29,7 @@
 
 #define MT_RULE_DOMAIN    "domain"
 #define MT_RULE_NAMESPACE "namespace"
+#define MT_RULE_NAMESPACE_LIST "namespace-list"
 #define MT_RULE_WILDCARD  "wildcard"
 #define MT_RULE_REGEX     "regex"
 #define MT_RULE_SUBNET    "subnet"
@@ -42,11 +44,12 @@
 
 typedef struct mt_rule {
     mt_id_t id;
+    bool enable;
+    uint16_t extra_refs; /* loop-owned, never serialized */
     char *name;
     char *type;
     char *rule;
-    bool enable;
-    uint16_t extra_refs; /* loop-owned, never serialized */
+    struct mt_namespace_index *namespace_index; /* optional immutable local list */
 } mt_rule_t;
 
 typedef struct mt_group {
@@ -201,6 +204,8 @@ typedef struct mt_config {
 } mt_config_t;
 
 mt_rule_t *mt_rule_new(void);
+/* Resolve a local list only on a fresh user rule, before publishing it. */
+mt_err_t mt_rule_prepare_namespace_list(mt_rule_t *r);
 void mt_rule_free(mt_rule_t *r);
 
 mt_group_t *mt_group_new(void);
