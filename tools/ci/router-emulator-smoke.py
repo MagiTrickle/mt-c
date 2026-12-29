@@ -298,7 +298,11 @@ def install_package(serial, manager, guest_package):
         serial.run("opkg list-installed mt-c | grep -q '^mt-c - '")
     else:
         serial.run(f"apk --keys-dir /tmp/mtci-apk-keys verify {guest_package}", show_output=True)
-        run_package_command(serial, f"apk --keys-dir /tmp/mtci-apk-keys add {guest_package}", timeout=240)
+        # apk can start mt-c even if a dependency download fails. A retry
+        # then installs only the missing module, leaving the original daemon
+        # without DNS interception. Stage downloads before running scripts.
+        run_package_command(serial, f"apk --keys-dir /tmp/mtci-apk-keys add --cache-predownload {guest_package}",
+                            timeout=240)
         serial.run("apk info -e mt-c")
 
 

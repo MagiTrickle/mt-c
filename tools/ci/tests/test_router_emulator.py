@@ -57,7 +57,7 @@ class RouterEmulatorTest(unittest.TestCase):
             if fail_install and command.startswith("opkg install /tmp/"):
                 return 1
             if fail_upgrade and command in ("opkg install /tmp/mt-c-ci.ipk",
-                                             "apk --keys-dir /tmp/mtci-apk-keys add /tmp/mt-c-ci.apk"):
+                                             "apk --keys-dir /tmp/mtci-apk-keys add --cache-predownload /tmp/mt-c-ci.apk"):
                 return 1
             if fail_replacement and command.startswith("old_pid="):
                 raise smoke.SmokeFailure("running executable was not replaced")
@@ -91,7 +91,7 @@ class RouterEmulatorTest(unittest.TestCase):
 
     def test_webui_upgrade_installs_only_real_baseline_from_harness(self):
         for version, suffix, install in (("24.10.8", ".ipk", "opkg install"),
-                                         ("25.12.6", ".apk", "apk --keys-dir /tmp/mtci-apk-keys add")):
+                                         ("25.12.6", ".apk", "apk --keys-dir /tmp/mtci-apk-keys add --cache-predownload")):
             with self.subTest(version=version):
                 self.package = self.package.rename(self.package.with_suffix(suffix))
                 self.run_guest(version, baseline=True, webui=True)
@@ -270,11 +270,22 @@ class RouterEmulatorTest(unittest.TestCase):
         self.package = self.package.rename(self.package.with_suffix(".apk"))
         self.run_guest("25.12.5")
         self.assertLess(self.commands.index("apk --keys-dir /tmp/mtci-apk-keys verify /tmp/mt-c-ci.apk"),
-                        self.commands.index("apk --keys-dir /tmp/mtci-apk-keys add /tmp/mt-c-ci.apk"))
+                        self.commands.index("apk --keys-dir /tmp/mtci-apk-keys add --cache-predownload /tmp/mt-c-ci.apk"))
         self.assertIn("apk info -e mt-c", self.commands)
         self.assertFalse(any(command.startswith("opkg ") for command in self.commands))
         self.assertTrue(self.api_called)
         self.assertNotIn("/etc/init.d/magitrickle restart", self.commands)
+
+    def test_apk_retry_stages_dependencies_before_each_install_attempt(self):
+        serial = MagicMock()
+        serial.run.side_effect = [0, 99, 0, 0]
+        prefix = "apk --keys-dir /tmp/mtci-apk-keys"
+        package = "/tmp/mt-c-baseline.apk"
+        install = f"{prefix} add --cache-predownload {package}"
+        with patch.object(smoke.time, "sleep"), redirect_stdout(io.StringIO()):
+            smoke.install_package(serial, "apk", package)
+        self.assertEqual([call.args[0] for call in serial.run.call_args_list],
+                         [f"{prefix} verify {package}", install, install, "apk info -e mt-c"])
 
     def test_upgrade_list_is_a_real_index_and_never_replaces_an_existing_file(self):
         serial = MagicMock()
@@ -291,7 +302,7 @@ class RouterEmulatorTest(unittest.TestCase):
     def test_both_managers_upgrade_without_removing_or_restarting_service(self):
         for version, suffix, install in (
             ("24.10.4", ".ipk", "opkg install"),
-            ("25.12.5", ".apk", "apk --keys-dir /tmp/mtci-apk-keys add"),
+            ("25.12.5", ".apk", "apk --keys-dir /tmp/mtci-apk-keys add --cache-predownload"),
         ):
             with self.subTest(version=version):
                 self.package = self.package.rename(self.package.with_suffix(suffix))
