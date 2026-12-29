@@ -886,6 +886,15 @@ after the POST. This checks the start of the operation. A blocked write
 or fsync later in the save can still delay DNS. These trials used
 different host loads and do not establish a change in save throughput.
 
+For a longer observation window, set `MT_PROBE_GATE=follow`. Use the
+same handshake and keep reading each `ANSWER` line. After the first
+pass the probe cycles over the DNS names, waiting 100 ms between
+queries. Send `stop` followed by a newline after receiving the HTTP
+response and observing both transports again. The probe finishes at
+least one pass, checks the resulting kernel membership for each unique
+address and reports counts for all queries. A closed pipe without a
+stop message, a timeout or an incorrect answer fails the probe.
+
 ### Signed WebUI updates and manual storage selection
 
 [router-web-storage.csv](router-web-storage.csv) records two disposable

@@ -311,16 +311,39 @@ func main() {
 	defer conn.Close()
 	// For an overlapping HTTP request, let the harness finish the
 	// expensive initial ipset read before it starts that request.
-	gated := os.Getenv("MT_PROBE_GATE") == "1"
+	gate := os.Getenv("MT_PROBE_GATE")
+	gated := gate == "1" || gate == "follow"
+	var stop <-chan string
 	if gated {
 		fmt.Println("READY DNS")
-		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		input := bufio.NewReader(os.Stdin)
+		line, err := input.ReadString('\n')
 		must(err)
 		check(line == "run\n", "expected run on stdin")
+		if gate == "follow" {
+			// A single burst can finish well before the last write and
+			// fsync. Keep checking the same names until the host finishes.
+			done := make(chan string, 1)
+			stop = done
+			go func() {
+				message, _ := input.ReadString('\n')
+				done <- message
+			}()
+		}
 	}
 	started := time.Now()
-	hits, ntcp := 0, 0
-	for i, s := range samples {
+	hits, ntcp, answered := 0, 0, 0
+	for i := 0; i < len(samples) || stop != nil; i++ {
+		if i >= len(samples) {
+			select {
+			case message := <-stop:
+				check(message == "stop\n", "expected stop on stdin")
+				stop = nil
+				continue
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		s := samples[i%len(samples)]
 		proto := "udp"
 		if i%4 == 2 {
 			proto = "tcp"
@@ -345,6 +368,7 @@ func main() {
 		if s.want {
 			hits++
 		}
+		answered++
 	}
 	elapsed := time.Since(started)
 	if !self {
@@ -370,5 +394,5 @@ func main() {
 		}
 		fmt.Println("SELFTEST DIRECT DNS ONLY")
 	}
-	fmt.Printf("PASS phase=%d udp=%d tcp=%d matched=%d unmatched=%d query_ms=%d\n", phase, len(samples)-ntcp, ntcp, hits, len(samples)-hits, elapsed.Milliseconds())
+	fmt.Printf("PASS phase=%d udp=%d tcp=%d matched=%d unmatched=%d query_ms=%d\n", phase, answered-ntcp, ntcp, hits, answered-hits, elapsed.Milliseconds())
 }
