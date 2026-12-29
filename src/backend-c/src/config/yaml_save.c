@@ -743,6 +743,7 @@ typedef struct {
     mt_err_t err;
     gzFile gzip;
     size_t written;
+    mt_store_save_t *save;
 } file_output_t;
 
 /* Storage is an on-disk choice. A save through any API, including a
@@ -777,6 +778,7 @@ static mt_err_t config_format(const char *path, mt_config_format_t *format, int 
 static int emit_file_write(void *output, unsigned char *data, size_t len)
 {
     file_output_t *file = output;
+    mt_store_advance(file->save, len);
     if (file->gzip) {
         if (len > MT_CONFIG_GZIP_LIMIT - file->written || len > INT_MAX) {
             file->err = MT_ERR_LIMIT;
@@ -802,14 +804,10 @@ static int emit_file_write(void *output, unsigned char *data, size_t len)
     return 1;
 }
 
-typedef struct {
-    mt_bytebuf_t data;
-    mt_err_t err;
-} metadata_t;
-
 static int write_metadata(void *output, unsigned char *data, size_t length)
 {
-    metadata_t *meta = output;
+    mt_store_save_t *meta = output;
+    mt_store_advance(meta, length);
     meta->err = mt_bytebuf_append(&meta->data, data, length);
     return meta->err == MT_OK;
 }
@@ -817,14 +815,14 @@ static int write_metadata(void *output, unsigned char *data, size_t length)
 /* Replacing an existing file also restores private permissions and
  * breaks hard links. Only skip the replacement for a stable private file. */
 static bool unchanged_store(const char *path, int fd, const mt_config_t *cfg,
-                            const mt_bytebuf_t *meta)
+                            mt_store_save_t *save)
 {
     FILE *stream = fdopen(fd, "rb");
     if (!stream) { close(fd); return false; }
     struct stat before, after;
     bool same = fstat(fd, &before) == 0 && S_ISREG(before.st_mode) &&
                 (before.st_mode & 07777) == 0600 && before.st_uid == geteuid() &&
-                before.st_nlink == 1 && mt_store_matches(stream, cfg, meta->data, meta->len) &&
+                before.st_nlink == 1 && mt_store_matches(stream, cfg, save) &&
                 lstat(path, &after) == 0 && before.st_dev == after.st_dev &&
                 before.st_ino == after.st_ino && before.st_size == after.st_size &&
                 before.st_ctim.tv_sec == after.st_ctim.tv_sec &&
@@ -835,7 +833,7 @@ static bool unchanged_store(const char *path, int fd, const mt_config_t *cfg,
 }
 
 static mt_err_t write_atomic(const mt_config_t *cfg, const char *version, const char *path,
-                             mt_config_format_t format, bool create_only, const mt_bytebuf_t *meta)
+                             mt_config_format_t format, bool create_only, mt_store_save_t *save)
 {
     mt_err_t err = MT_OK;
     /* atomic write: tmp in same dir + fsync + rename + dir fsync */
@@ -853,7 +851,7 @@ static mt_err_t write_atomic(const mt_config_t *cfg, const char *version, const 
         err = mt_err_from_errno(errno);
         close(fd); unlink(tmp_path); return err;
     }
-    file_output_t file = {.fd = fd};
+    file_output_t file = {.fd = fd, .save = save};
     if (format == MT_CONFIG_COMPACT) {
         unsigned char magic[] = MT_STORE_MAGIC;
         if (!emit_file_write(&file, magic, sizeof(magic) - 1)) { err = file.err; }
@@ -865,7 +863,7 @@ static mt_err_t write_atomic(const mt_config_t *cfg, const char *version, const 
         else if (!(file.gzip = gzdopen(copy, "wb1"))) { close(copy); err = MT_ERR_NOMEM; }
     }
     if (err == MT_OK) {
-        err = format == MT_CONFIG_COMPACT ? mt_store_write(file.gzip, cfg, meta->data, meta->len)
+        err = format == MT_CONFIG_COMPACT ? mt_store_write(file.gzip, cfg, save)
                                           : emit_yaml(cfg, version, emit_file_write, &file, false);
     }
     if (file.err != MT_OK) { err = file.err; }
@@ -891,7 +889,8 @@ static mt_err_t write_atomic(const mt_config_t *cfg, const char *version, const 
 }
 
 static mt_err_t save_file(const mt_config_t *cfg, const char *version, const char *path,
-                          mt_config_format_t format, bool create_only)
+                          mt_config_format_t format, bool create_only,
+                          void (*progress)(void *), void *ud)
 {
     if (!path) { return MT_ERR_INVAL; }
     mt_err_t err = mt_profiles_validate(cfg, NULL, 0);
@@ -910,18 +909,18 @@ static mt_err_t save_file(const mt_config_t *cfg, const char *version, const cha
         if (lstat(path, &st) == 0) { return MT_ERR_EXIST; }
         if (errno != ENOENT) { return mt_err_from_errno(errno); }
     }
-    metadata_t meta = {0};
+    mt_store_save_t meta = {.progress = progress, .ud = ud};
     bool same = false;
     if (format == MT_CONFIG_COMPACT) {
         mt_bytebuf_init_bounded(&meta.data, MT_STORE_META_LIMIT);
         err = emit_yaml(cfg, version, write_metadata, &meta, true);
         if (meta.err != MT_OK) { err = meta.err; }
         if (body >= 0) {
-            if (err == MT_OK) { same = unchanged_store(path, body, cfg, &meta.data); }
+            if (err == MT_OK) { same = unchanged_store(path, body, cfg, &meta); }
             else { close(body); }
         }
     }
-    if (err == MT_OK && !same) { err = write_atomic(cfg, version, path, format, create_only, &meta.data); }
+    if (err == MT_OK && !same) { err = write_atomic(cfg, version, path, format, create_only, &meta); }
     mt_bytebuf_free(&meta.data);
     if (err != MT_OK) { return err; }
 
@@ -939,11 +938,17 @@ static mt_err_t save_file(const mt_config_t *cfg, const char *version, const cha
 
 mt_err_t mt_config_save_file(const mt_config_t *cfg, const char *version, const char *path)
 {
-    return save_file(cfg, version, path, MT_CONFIG_YAML, false);
+    return save_file(cfg, version, path, MT_CONFIG_YAML, false, NULL, NULL);
+}
+
+mt_err_t mt_config_save_with_progress(const mt_config_t *cfg, const char *version,
+                                     const char *path, void (*progress)(void *), void *ud)
+{
+    return save_file(cfg, version, path, MT_CONFIG_YAML, false, progress, ud);
 }
 
 mt_err_t mt_config_export_file(const mt_config_t *cfg, const char *version,
                                const char *path, mt_config_format_t format)
 {
-    return save_file(cfg, version, path, format, true);
+    return save_file(cfg, version, path, format, true, NULL, NULL);
 }

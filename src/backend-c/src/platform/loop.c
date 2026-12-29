@@ -71,6 +71,9 @@ struct mt_loop {
     mt_queue_t *posts;     /* bounded cross-thread post queue */
     watch_t wakeup_watch;
     int sigfd;             /* -1 until signals subscribed */
+    mt_loop_t *parent;     /* borrowed, immutable for the child's lifetime */
+    bool polling_child;
+    mt_err_t child_error;
 };
 
 static mt_err_t watch_register(mt_loop_t *loop, watch_t *w, uint32_t events)
@@ -203,10 +206,44 @@ fail_errno: {
     }
 }
 
+static void child_ready(mt_loop_t *parent, int fd, uint32_t events, void *ud)
+{
+    (void)parent;
+    (void)fd;
+    (void)events;
+    mt_loop_poll_child(ud);
+}
+
+mt_err_t mt_loop_create_child(mt_loop_t *parent, mt_loop_t **out)
+{
+    if (!parent || !out) { return MT_ERR_INVAL; }
+    if (parent->parent || atomic_load(&parent->stopping)) { return MT_ERR_STATE; }
+    mt_loop_t *child = NULL;
+    mt_err_t err = mt_loop_create(&child);
+    if (err != MT_OK) { return err; }
+    err = mt_loop_add_fd(parent, child->epfd, EPOLLIN, child_ready, child);
+    if (err != MT_OK) {
+        mt_loop_destroy(child);
+        return err;
+    }
+    child->parent = parent;
+    *out = child;
+    return MT_OK;
+}
+
 void mt_loop_destroy(mt_loop_t *loop)
 {
     if (loop == NULL) {
         return;
+    }
+    if (loop->parent) {
+        /* close below also removes the kernel registration. Retire the
+         * parent's watch even if DEL fails: it may be in the ready batch. */
+        watch_t **slot = watch_slot(loop->parent, WATCH_FD, loop->epfd);
+        if (*slot) {
+            (void)epoll_ctl(loop->parent->epfd, EPOLL_CTL_DEL, loop->epfd, NULL);
+            watch_retire(loop->parent, slot);
+        }
     }
     for (size_t i = 0; i < MT_LOOP_BUCKETS; i++) {
         watch_t *w = loop->watches[i];
@@ -502,6 +539,7 @@ mt_err_t mt_loop_post(mt_loop_t *loop, mt_post_cb cb, void *ud)
 
 void mt_loop_stop(mt_loop_t *loop)
 {
+    if (loop->parent) { loop = loop->parent; }
     atomic_store(&loop->stopping, true);
     wakeup(loop);
 }
@@ -542,45 +580,66 @@ static void handle_signal(mt_loop_t *loop, watch_t *w)
     }
 }
 
-mt_err_t mt_loop_run(mt_loop_t *loop)
+static mt_err_t dispatch_batch(mt_loop_t *loop, mt_loop_t *owner, int timeout)
 {
     struct epoll_event events[MT_LOOP_MAX_EVENTS];
+    int n = epoll_wait(loop->epfd, events, MT_LOOP_MAX_EVENTS, timeout);
+    if (n < 0) {
+        return errno == EINTR ? MT_OK : mt_err_from_errno(errno);
+    }
+    if (n == 0) { return MT_OK; }
+    loop->dispatching = true;
+    for (int i = 0; i < n; i++) {
+        if (atomic_load(&owner->stopping)) {
+            break;
+        }
+        watch_t *w = events[i].data.ptr;
+        if (w->removed) { continue; }
+        switch (w->kind) {
+        case WATCH_WAKEUP:
+            handle_wakeup(loop);
+            break;
+        case WATCH_TIMER:
+            handle_timer(loop, w);
+            break;
+        case WATCH_SIGNAL:
+            handle_signal(loop, w);
+            break;
+        case WATCH_FD:
+            w->fd_cb(loop, w->fd, events[i].events, w->ud);
+            break;
+        }
+    }
+    loop->dispatching = false;
+    collect_retired(loop);
+    return MT_OK;
+}
 
+void mt_loop_poll_child(void *ud)
+{
+    mt_loop_t *child = ud;
+    if (!child || !child->parent) { return; }
+    mt_loop_t *parent = child->parent;
+    if (parent->polling_child || atomic_load(&parent->stopping)) { return; }
+    parent->polling_child = true;
+    mt_err_t err = dispatch_batch(child, parent, 0);
+    parent->polling_child = false;
+    if (err != MT_OK) {
+        parent->child_error = err;
+        mt_loop_stop(parent);
+    }
+}
+
+mt_err_t mt_loop_run(mt_loop_t *loop)
+{
+    if (loop->parent || loop->dispatching || loop->polling_child) {
+        return MT_ERR_STATE;
+    }
+    mt_err_t err = MT_OK;
     while (!atomic_load(&loop->stopping)) {
-        int n = epoll_wait(loop->epfd, events, MT_LOOP_MAX_EVENTS, -1);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            mt_err_t err = mt_err_from_errno(errno);
-            clear_idle_timers(loop);
-            return err;
-        }
-        loop->dispatching = true;
-        for (int i = 0; i < n; i++) {
-            if (atomic_load(&loop->stopping)) {
-                break;
-            }
-            watch_t *w = events[i].data.ptr;
-            if (w->removed) { continue; }
-            switch (w->kind) {
-            case WATCH_WAKEUP:
-                handle_wakeup(loop);
-                break;
-            case WATCH_TIMER:
-                handle_timer(loop, w);
-                break;
-            case WATCH_SIGNAL:
-                handle_signal(loop, w);
-                break;
-            case WATCH_FD:
-                w->fd_cb(loop, w->fd, events[i].events, w->ud);
-                break;
-            }
-        }
-        loop->dispatching = false;
-        collect_retired(loop);
+        err = dispatch_batch(loop, loop, -1);
+        if (err != MT_OK) { break; }
     }
     clear_idle_timers(loop);
-    return MT_OK;
+    return err == MT_OK ? loop->child_error : err;
 }

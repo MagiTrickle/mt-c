@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <zlib.h>
 
+#include "magitrickle/bytebuf.h"
 #include "magitrickle/models.h"
 
 /* The first byte cannot start a UTF-8 or BOM-prefixed YAML document.
@@ -17,8 +18,27 @@ typedef mt_err_t (*mt_store_header_fn)(void *ctx, const char *yaml, size_t lengt
                                         mt_config_t **panels);
 mt_err_t mt_store_read(FILE *file, mt_store_header_fn parse, void *ctx,
                        const mt_config_t *active, bool *require_snapshot_reuse);
-mt_err_t mt_store_write(gzFile out, const mt_config_t *cfg, const void *yaml, size_t length);
+typedef struct {
+    mt_bytebuf_t data; /* settings header, only for compact saves */
+    mt_err_t err;
+    void (*progress)(void *);
+    void *ud;
+    size_t pending;
+} mt_store_save_t;
+
+/* Approximate interval in uncompressed bytes. libyaml flushes at 16 KiB.
+ * A single filesystem operation, including fsync, can still block. */
+enum { MT_SAVE_BATCH = 16 * 1024 };
+static inline void mt_store_advance(mt_store_save_t *s, size_t bytes)
+{
+    if (s->progress && (s->pending += bytes) >= MT_SAVE_BATCH) {
+        s->pending = 0;
+        s->progress(s->ud);
+    }
+}
+
+mt_err_t mt_store_write(gzFile out, const mt_config_t *cfg, mt_store_save_t *save);
 /* Borrow the stream just after a verified MT_STORE_MAGIC. */
-bool mt_store_matches(FILE *body, const mt_config_t *cfg, const void *yaml, size_t length);
+bool mt_store_matches(FILE *body, const mt_config_t *cfg, mt_store_save_t *save);
 
 #endif

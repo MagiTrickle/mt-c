@@ -6328,3 +6328,24 @@ by the current user with mode 0600 and one link. Verify file identity,
 size and timestamps again at the original path. Keep the file and
 directory syncs. A change near the end costs an extra read, but identical
 saves avoid rewriting a potentially large file on flash.
+
+### DNS service during a large save
+
+Saving a committed configuration stays synchronous on the loop thread.
+This preserves ordering with manual edits, SIGHUP and accepted update
+jobs, including after an HTTP client disconnects. When the configuration
+at daemon startup has at least 8,192 editable and cached rows combined,
+try registering the DNS proxy on a child epoll instance. The parent watches
+that instance for ordinary service. If registration fails, keep using the
+parent. The threshold avoids extra descriptors and loop state on small
+installations. A reference to a compiled list counts as one row.
+
+During a committed save, poll one nonblocking batch from that child after
+roughly 16 KiB of uncompressed data. This includes the comparison of a
+compact file that may skip the write. DNS sockets and exchange timers are
+the only services registered on the child. Parent events, including HTTP
+edits, signal handling and worker completions, cannot enter the save.
+Do not poll while a proposed model is subject to rollback, including
+asynchronous subscription creation and configuration import. Keep the
+existing NFQUEUE path. This does not bound filesystem latency, time spent
+in an individual DNS callback, or the cost of building a new matcher.

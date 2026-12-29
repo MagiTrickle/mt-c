@@ -428,8 +428,8 @@ static void create_fetched(void *ud, mt_err_t err, mt_sub_rule_t **rules, size_t
         free(p); return;
     }
     if (p->save && p->ctx->config_path) {
-        err = mt_app_save_config(p->ctx->app, p->ctx->config_path,
-                                p->ctx->config_version ? p->ctx->config_version : "");
+        err = mt_app_save_tentative_config(p->ctx->app, p->ctx->config_path,
+                                          p->ctx->config_version ? p->ctx->config_version : "");
         if (err != MT_OK) {
             bool found;
             mt_err_t rollback = mt_app_remove_subscription_by_id(p->ctx->app, id, &found);

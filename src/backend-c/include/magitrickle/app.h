@@ -335,6 +335,12 @@ bool mt_iface_is_ignored_for_test(const char *name);
 mt_err_t mt_app_reload_config(mt_app_t *app, const char *path);
 
 mt_err_t mt_app_save_config(mt_app_t *app, const char *path, const char *version);
+
+/* For mt_app_save_config on the event loop. A progress callback may
+ * service DNS, but must never change the model or dispatch other requests.
+ * A tentative state that might roll back must not be visible to DNS. */
+void mt_app_set_save_progress(mt_app_t *app, void (*progress)(void *), void *ud);
+mt_err_t mt_app_save_tentative_config(mt_app_t *app, const char *path, const char *version);
 /* Read the live in-memory configuration without persisting it. */
 mt_err_t mt_app_config_snapshot_json(mt_app_t *app, const char *version, cJSON **out);
 mt_err_t mt_app_config_snapshot_rows(mt_app_t *app, const char *version, cJSON **out,

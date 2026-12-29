@@ -74,5 +74,9 @@ mt_err_t mt_config_convert_file(const char *input, const char *version,
 /* Atomic write to path (0600), preserving the existing on-disk format. */
 mt_err_t mt_config_save_file(const mt_config_t *cfg, const char *version,
                              const char *path);
+/* As above, with optional synchronous progress between chunks. The
+ * callback must leave the model, path, and save transaction untouched. */
+mt_err_t mt_config_save_with_progress(const mt_config_t *cfg, const char *version,
+                                     const char *path, void (*progress)(void *), void *ud);
 
 #endif /* MAGITRICKLE_YAMLIO_H */

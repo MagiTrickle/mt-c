@@ -39,6 +39,8 @@ struct mt_app {
     atomic_int policy_apply_error;
 #endif
     mt_config_t *cfg;
+    void (*save_progress)(void *);
+    void *save_ud;
     /* Immutable startup helper names: rulesets borrow these, not the
      * reloadable configuration strings. */
     char *ipset_prefix;
@@ -1766,8 +1768,17 @@ done:
     return err;
 }
 
-mt_err_t mt_app_save_config(mt_app_t *app, const char *path, const char *version) {
+mt_err_t mt_app_save_tentative_config(mt_app_t *app, const char *path, const char *version) {
     return mt_config_save_file(app->cfg, version, path);
+}
+
+void mt_app_set_save_progress(mt_app_t *app, void (*progress)(void *), void *ud) {
+    app->save_progress = progress;
+    app->save_ud = ud;
+}
+
+mt_err_t mt_app_save_config(mt_app_t *app, const char *path, const char *version) {
+    return mt_config_save_with_progress(app->cfg, version, path, app->save_progress, app->save_ud);
 }
 
 mt_err_t mt_app_config_snapshot_json(mt_app_t *app, const char *version, cJSON **out) {

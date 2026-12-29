@@ -205,6 +205,107 @@ TEST immediate_timer_chain_does_not_recurse_or_starve_a_ready_fd(void)
     PASS();
 }
 
+struct child_ctx {
+    mt_loop_t *parent;
+    mt_err_t nested_run;
+    int reads;
+};
+
+static void child_read(mt_loop_t *loop, int fd, uint32_t events, void *ud)
+{
+    (void)events;
+    struct child_ctx *ctx = ud;
+    char byte;
+    if (read(fd, &byte, 1) == 1 && ++ctx->reads == 1) {
+        /* The pipe remains readable and the parent has a post pending. */
+        mt_loop_poll_child(loop);
+        mt_loop_poll_child(ctx->parent);
+        ctx->nested_run = mt_loop_run(ctx->parent);
+    }
+}
+
+TEST child_poll_is_one_isolated_nonrecursive_batch(void)
+{
+    struct child_ctx ctx = {0};
+    mt_loop_t *child = NULL, *nested = NULL;
+    ASSERT_EQ(MT_OK, mt_loop_create(&ctx.parent));
+    ASSERT_EQ(MT_OK, mt_loop_create_child(ctx.parent, &child));
+    ASSERT_EQ(MT_ERR_STATE, mt_loop_create_child(child, &nested));
+    ASSERT_EQ(MT_ERR_STATE, mt_loop_run(child));
+    int fds[2], posts = 0;
+    ASSERT_EQ(0, pipe(fds));
+    ASSERT_EQ(MT_OK, mt_loop_add_fd(child, fds[0], EPOLLIN, child_read, &ctx));
+    ASSERT_EQ(MT_OK, mt_loop_post(ctx.parent, post_cb, &posts));
+    mt_loop_poll_child(child); /* empty, must not block */
+    ASSERT_EQ(2, write(fds[1], "ab", 2));
+    mt_loop_poll_child(child);
+    ASSERT_EQ(1, ctx.reads);
+    ASSERT_EQ(MT_ERR_STATE, ctx.nested_run);
+    mt_loop_poll_child(child);
+    ASSERT_EQ(2, ctx.reads);
+    ASSERT_EQ(0, posts);
+    ASSERT_EQ(MT_OK, mt_loop_run(ctx.parent));
+    ASSERT_EQ(1, posts);
+    ASSERT_EQ(1, write(fds[1], "c", 1));
+    mt_loop_poll_child(child); /* stopped with a byte ready */
+    ASSERT_EQ(2, ctx.reads);
+    ASSERT_EQ(MT_OK, mt_loop_del_fd(child, fds[0]));
+    close(fds[0]); close(fds[1]);
+    mt_loop_destroy(child);
+    mt_loop_destroy(ctx.parent);
+    PASS();
+}
+
+TEST parent_dispatches_child_timer_and_shares_stop(void)
+{
+    mt_loop_t *parent = NULL, *child = NULL;
+    int fired = 0, timeout = 0, id = 0;
+    ASSERT_EQ(MT_OK, mt_loop_create(&parent));
+    ASSERT_EQ(MT_OK, mt_loop_create_child(parent, &child));
+    ASSERT_EQ(MT_OK, mt_loop_add_timer(parent, 500, 0, stop_timer_cb,
+                                       &timeout, NULL));
+    ASSERT_EQ(MT_OK, mt_loop_add_reusable_timer(child, 1, 0, stop_timer_cb,
+                                                &fired, &id));
+    ASSERT_EQ(MT_OK, mt_loop_run(parent));
+    ASSERT_EQ(1, fired);
+    ASSERT_EQ(0, timeout);
+    ASSERT_EQ(MT_ERR_NOENT, mt_loop_del_timer(child, id));
+    mt_loop_destroy(child);
+    mt_loop_destroy(parent);
+    PASS();
+}
+
+static void child_post(mt_loop_t *loop, void *ud)
+{
+    (void)loop;
+    (*(int *)ud)++;
+}
+
+static void poll_and_destroy_child(mt_loop_t *loop, void *ud)
+{
+    (void)loop;
+    /* The parent may already hold a ready event for this child's epfd. */
+    mt_loop_poll_child(ud);
+    mt_loop_destroy(ud);
+}
+
+TEST parent_can_retire_a_ready_child_in_its_own_batch(void)
+{
+    mt_loop_t *parent = NULL, *child = NULL;
+    int posts = 0, fired = 0;
+    ASSERT_EQ(MT_OK, mt_loop_create(&parent));
+    ASSERT_EQ(MT_OK, mt_loop_create_child(parent, &child));
+    ASSERT_EQ(MT_OK, mt_loop_post(parent, poll_and_destroy_child, child));
+    ASSERT_EQ(MT_OK, mt_loop_post(child, child_post, &posts));
+    ASSERT_EQ(MT_OK, mt_loop_add_timer(parent, 5, 0, stop_timer_cb,
+                                       &fired, NULL));
+    ASSERT_EQ(MT_OK, mt_loop_run(parent));
+    ASSERT_EQ(1, posts);
+    ASSERT_EQ(1, fired);
+    mt_loop_destroy(parent);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -216,5 +317,8 @@ int main(int argc, char **argv)
     RUN_TEST(cross_thread_post_executes_on_loop);
     RUN_TEST(del_timer_prevents_firing);
     RUN_TEST(immediate_timer_chain_does_not_recurse_or_starve_a_ready_fd);
+    RUN_TEST(child_poll_is_one_isolated_nonrecursive_batch);
+    RUN_TEST(parent_dispatches_child_timer_and_shares_stop);
+    RUN_TEST(parent_can_retire_a_ready_child_in_its_own_batch);
     GREATEST_MAIN_END();
 }

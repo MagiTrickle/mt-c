@@ -111,6 +111,7 @@ struct daemon {
     bool egress_guard;
 #endif
     mt_loop_t *loop;
+    mt_loop_t *dns_loop;
     mt_dnsproxy_t *proxy;
     mt_dnsqueue_t *dns_queue;
     mt_dns_queue_rules_t *dns_queue_rules;
@@ -242,6 +243,8 @@ static mt_err_t daemon_teardown(struct daemon *d)
     d->watcher = NULL;
     mt_dnsproxy_destroy(d->proxy);
     d->proxy = NULL;
+    mt_loop_destroy(d->dns_loop);
+    d->dns_loop = NULL;
     mt_dns_query_log_destroy(d->query_log);
     d->query_log = NULL;
     mt_dns_pipeline_destroy(d->pipeline);
@@ -1002,6 +1005,23 @@ static mt_err_t daemon_apply_live_settings(mt_app_config_t *next, void *userdata
     return MT_OK;
 }
 
+/* Leave small configurations on the normal loop. For large saves the
+ * proxy needs its own set of descriptors so it can run without letting
+ * an HTTP edit, signal or worker completion enter the save transaction. */
+static bool large_config(const mt_config_t *cfg)
+{
+    size_t rows = 0;
+    for (size_t i = 0; i < cfg->n_groups; i++) {
+        rows += cfg->groups[i]->n_rules;
+        if (rows >= 8192) { return true; }
+    }
+    for (size_t i = 0; i < cfg->n_subscriptions; i++) {
+        rows += cfg->subscriptions[i]->n_rules;
+        if (rows >= 8192) { return true; }
+    }
+    return false;
+}
+
 /* Own all route contexts in the runtime: callbacks remain valid after this
  * initializer returns, including across another settings operation. */
 static mt_err_t daemon_start(struct daemon *d, mt_config_t *cfg, const char *config_path,
@@ -1155,7 +1175,13 @@ static mt_err_t daemon_start(struct daemon *d, mt_config_t *cfg, const char *con
     } else {
         if (prepared_upstream) { d->upstream = *prepared_upstream; }
         else { err = mt_dnsproxy_resolve_upstream(pcfg.upstream_addr, pcfg.upstream_port, &d->upstream); }
-        if (err == MT_OK) { err = mt_dnsproxy_create_resolved(&pcfg, d->loop, on_response, d, &d->upstream, &d->proxy); }
+        if (err == MT_OK) {
+            mt_loop_t *io = d->loop;
+            if (large_config(cfg) && mt_loop_create_child(d->loop, &d->dns_loop) == MT_OK) {
+                io = d->dns_loop;
+            }
+            err = mt_dnsproxy_create_resolved(&pcfg, io, on_response, d, &d->upstream, &d->proxy);
+        }
         if (err != MT_OK) { MT_ERROR("failed to create DNS proxy: %s", mt_err_str(err)); return err; }
         mt_dnsproxy_set_query_log(d->proxy, d->query_log);
         d->failure_stage = "bind DNS listener";
@@ -1252,6 +1278,7 @@ static mt_err_t daemon_start(struct daemon *d, mt_config_t *cfg, const char *con
         return err != MT_OK ? err : MT_ERR_SYS;
     }
     if (d->proxy) { mt_dnsproxy_set_local_resolver(d->proxy, mt_app_hosts_answer, d->app); }
+    if (d->dns_loop) { mt_app_set_save_progress(d->app, mt_loop_poll_child, d->dns_loop); }
 #ifdef MT_ENTWARE_KN
     d->interface_states = mt_kn_ifstate_new(on_ndm_state_changed, d);
     if (!d->interface_states) {

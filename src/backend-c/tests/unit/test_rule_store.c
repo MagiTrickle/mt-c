@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <zlib.h>
 
+#include "magitrickle/app.h"
 #include "magitrickle/version.h"
 #include "magitrickle/yamlio.h"
 
@@ -349,6 +350,79 @@ TEST compact_large_fields_truncation_and_failed_save_preserve_original(void)
     PASS();
 }
 
+typedef struct {
+    const char *path;
+    ino_t inode;
+    unsigned calls;
+    bool replaced;
+} progress_t;
+
+static void check_progress(void *ud)
+{
+    progress_t *p = ud;
+    struct stat st;
+    if (stat(p->path, &st) || st.st_ino != p->inode) { p->replaced = true; }
+    p->calls++;
+}
+
+TEST checkpoint_services_io_without_exposing_a_partial_file(void)
+{
+    char dir[] = "/tmp/mt-checkpoint-XXXXXX", path[128];
+    ASSERT(mkdtemp(dir));
+    snprintf(path, sizeof(path), "%s/config.yaml", dir);
+    mt_config_t cfg;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    mt_group_t *g = mt_group_new();
+    ASSERT(g);
+    ASSERT_EQ(MT_OK, mt_config_add_group(&cfg, g));
+    char *name = malloc(131073);
+    ASSERT(name);
+    memset(name, 'q', 131072);
+    name[131072] = 0;
+    mt_rule_t *r = mt_rule_new_fields(name, "domain", "saved.example");
+    free(name);
+    ASSERT(r);
+    r->id = (mt_id_t){{1, 2, 3, 4}};
+    ASSERT_EQ(MT_OK, mt_group_add_rule(g, r));
+    mt_cache_t *cache = mt_cache_create(0);
+    ASSERT(cache);
+    mt_app_deps_t deps = {.cfg = &cfg, .cache = cache};
+    mt_app_t *app = mt_app_create(&deps);
+    ASSERT(app);
+    mt_config_format_t formats[] = {MT_CONFIG_YAML, MT_CONFIG_GZIP, MT_CONFIG_COMPACT};
+    for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
+        ASSERT_EQ(MT_OK, mt_config_export_file(&cfg, MT_CONFIG_VERSION, path, formats[i]));
+        for (int change = 0; change < 2; change++) {
+            struct stat st;
+            ASSERT_EQ(0, stat(path, &st));
+            progress_t p = {.path = path, .inode = st.st_ino};
+            if (change) { r->enable = !r->enable; }
+            mt_app_set_save_progress(app, check_progress, &p);
+            ASSERT_EQ(MT_OK, mt_app_save_config(app, path, MT_CONFIG_VERSION));
+            ASSERT(p.calls >= 4 && !p.replaced);
+            ASSERT_EQ(0, stat(path, &st));
+            ASSERT((st.st_ino == p.inode) == (!change && formats[i] == MT_CONFIG_COMPACT));
+            mt_config_t saved;
+            ASSERT_EQ(MT_OK, mt_config_init_defaults(&saved));
+            ASSERT_EQ(MT_OK, mt_config_load_file(&saved, path));
+            ASSERT(saved.n_groups == 1 && saved.groups[0]->n_rules == 1);
+            ASSERT_STR_EQ(r->name, saved.groups[0]->rules[0]->name);
+            ASSERT_EQ(r->enable, saved.groups[0]->rules[0]->enable);
+            mt_config_clear(&saved);
+            p.calls = 0;
+            ASSERT_EQ(MT_OK, mt_app_save_tentative_config(app, path, MT_CONFIG_VERSION));
+            ASSERT_EQ(0u, p.calls);
+            mt_app_set_save_progress(app, NULL, NULL);
+        }
+        ASSERT_EQ(0, unlink(path));
+    }
+    mt_app_destroy(app);
+    mt_cache_destroy(cache);
+    mt_config_clear(&cfg);
+    ASSERT_EQ(0, rmdir(dir));
+    PASS();
+}
+
 TEST compact_save_compares_the_entire_decoded_stream_before_writing(void)
 {
     char dir[] = "/tmp/mt-unchanged-XXXXXX", path[128], other[128];
@@ -488,6 +562,7 @@ int main(int argc, char **argv)
     RUN_TEST(compact_roundtrip_preserves_order_ids_flags_and_override_semantics);
     RUN_TEST(compact_large_fields_truncation_and_failed_save_preserve_original);
     RUN_TEST(compact_save_compares_the_entire_decoded_stream_before_writing);
+    RUN_TEST(checkpoint_services_io_without_exposing_a_partial_file);
     RUN_TEST(compact_noop_and_existing_export_do_not_need_free_space);
     GREATEST_MAIN_END();
 }

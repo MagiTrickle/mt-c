@@ -82,6 +82,7 @@ static mt_err_t charge_panel(model_budget_t *b, bool group, size_t count)
 typedef struct {
     gzFile out;
     struct store_reader *prior;
+    mt_store_save_t *save;
     size_t remaining;
     model_budget_t model;
 } writer_t;
@@ -91,10 +92,17 @@ static bool matches_bytes(struct store_reader *r, const unsigned char *data, siz
 static mt_err_t put_bytes(writer_t *w, const void *data, size_t len)
 {
     if (len > w->remaining) { return MT_ERR_LIMIT; }
-    if (w->prior) {
-        if (!matches_bytes(w->prior, data, len)) { return MT_ERR_PROTO; }
-    } else if (gzwrite(w->out, data, (unsigned)len) != (int)len) { return MT_ERR_IO; }
     w->remaining -= len;
+    const unsigned char *p = data;
+    while (len) {
+        size_t n = len > MT_SAVE_BATCH && w->save->progress ? MT_SAVE_BATCH : len;
+        if (w->prior) {
+            if (!matches_bytes(w->prior, p, n)) { return MT_ERR_PROTO; }
+        } else if (gzwrite(w->out, p, (unsigned)n) != (int)n) { return MT_ERR_IO; }
+        mt_store_advance(w->save, n);
+        p += n;
+        len -= n;
+    }
     return MT_OK;
 }
 
@@ -153,17 +161,18 @@ static mt_err_t check_owners(const mt_config_t *cfg)
 }
 
 static mt_err_t emit_store(gzFile out, struct store_reader *prior,
-                           const mt_config_t *cfg, const void *yaml, size_t length)
+                           const mt_config_t *cfg, mt_store_save_t *save)
 {
+    size_t length = save->data.len;
     if (!length || length > MT_STORE_META_LIMIT) { return MT_ERR_LIMIT; }
     mt_err_t err = check_owners(cfg);
     if (err != MT_OK) { return err; }
-    writer_t w = {.out = out, .prior = prior, .remaining = MT_CONFIG_GZIP_LIMIT,
+    writer_t w = {.out = out, .prior = prior, .save = save, .remaining = MT_CONFIG_GZIP_LIMIT,
                   .model = {.remaining = mt_large_budget()}};
     unsigned char buf[4];
     store32(buf, (uint32_t)length);
     err = put_bytes(&w, buf, sizeof(buf));
-    if (err == MT_OK) { err = put_bytes(&w, yaml, length); }
+    if (err == MT_OK) { err = put_bytes(&w, save->data.data, length); }
     for (size_t i = 0; i < cfg->n_groups && err == MT_OK; i++) {
         const mt_group_t *g = cfg->groups[i];
         err = put_panel(&w, 'G', g->id, g->n_rules);
@@ -183,9 +192,9 @@ static mt_err_t emit_store(gzFile out, struct store_reader *prior,
     return err;
 }
 
-mt_err_t mt_store_write(gzFile out, const mt_config_t *cfg, const void *yaml, size_t length)
+mt_err_t mt_store_write(gzFile out, const mt_config_t *cfg, mt_store_save_t *save)
 {
-    return emit_store(out, NULL, cfg, yaml, length);
+    return emit_store(out, NULL, cfg, save);
 }
 
 typedef struct store_reader {
@@ -219,7 +228,7 @@ static bool matches_bytes(store_reader_t *r, const unsigned char *data, size_t l
     return true;
 }
 
-bool mt_store_matches(FILE *body, const mt_config_t *cfg, const void *yaml, size_t length)
+bool mt_store_matches(FILE *body, const mt_config_t *cfg, mt_store_save_t *save)
 {
     store_reader_t *r = calloc(1, sizeof(*r));
     if (!r) { return false; }
@@ -228,7 +237,7 @@ bool mt_store_matches(FILE *body, const mt_config_t *cfg, const void *yaml, size
      * Stop at the first difference. Only exact EOF with a valid trailer
      * and no extra gzip members permits us to skip the write. */
     bool same = mt_file_input_begin(&r->input, body, MT_CONFIG_GZIP_LIMIT) == MT_OK &&
-                r->input.gzip && emit_store(NULL, r, cfg, yaml, length) == MT_OK &&
+                r->input.gzip && emit_store(NULL, r, cfg, save) == MT_OK &&
                 refill(r) == MT_OK && r->pos == r->end;
     if (mt_file_input_finish(&r->input, same) != MT_OK) { same = false; }
     free(r);
