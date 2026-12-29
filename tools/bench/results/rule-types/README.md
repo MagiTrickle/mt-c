@@ -260,7 +260,9 @@ To measure live reload separately, run
 directory. The benchmark hands the initial snapshot to the DNS pipeline,
 calls `mt_app_reload_config` on the same file and repeats the name and ID
 checks through the pipeline. The reported peaks include the whole process.
-The host benchmark keeps kernel routes disabled.
+The host benchmark keeps kernel routes disabled. For all three formats
+and both collections, run `python3 -B tools/bench/rule_store_io.py --reload`
+from the repository root.
 
 ### Sizes of alternative rule encodings
 

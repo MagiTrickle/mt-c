@@ -23,7 +23,7 @@ def digest(path):
     return result.digest()
 
 
-def compare(directory, binaries, collection, shape, count, trials):
+def compare(directory, binaries, collection, shape, count, trials, reload_live=False):
     root = Path(directory)
     bench = binaries / "bench-rule-types"
     daemon = binaries / "magitrickled-c"
@@ -49,24 +49,29 @@ def compare(directory, binaries, collection, shape, count, trials):
         seed.unlink()
 
     env = os.environ.copy()
-    for key in ("BENCH_GROUP_ROWS", "BENCH_RESPONSE", "QUERY_REPEATS", "BENCH_IO", "BENCH_EXPORT"):
+    for key in ("BENCH_GROUP_ROWS", "BENCH_RESPONSE", "QUERY_REPEATS", "BENCH_IO", "BENCH_EXPORT", "BENCH_RELOAD"):
         env.pop(key, None)
+    fields = ("load_ns", "build_ns", "save_ns", "load_peak_kib", "peak_kib", "hits", "misses")
+    if reload_live:
+        env["BENCH_RELOAD"] = "1"
+        fields = ("before_peak_kib", "reload_peak_kib", "reload_ns", "hits", "misses")
     for trial in range(trials):
         for mode in formats[trial % 3:] + formats[:trial % 3]:
             path = root / mode
-            # Save through the daemon's regular atomic writer, preserving format.
+            # The ordinary writer preserves the format. Reload only reads it.
             before = digest(path)
-            proc = subprocess.run([bench, path, cases, path], capture_output=True, env=env)
+            command = [bench, path, cases]
+            if not reload_live:
+                command.append(path)
+            proc = subprocess.run(command, capture_output=True, env=env)
             if proc.returncode:
                 raise RuntimeError(proc.stderr.decode(errors="replace"))
             sample = json.loads(proc.stdout)
             if sample["rows"] != count or digest(path) != before:
-                raise ValueError(f"{mode} changed on save")
+                raise ValueError(f"{mode} configuration changed during benchmark")
             yield dict(collection=collection, shape=shape, rows=count, trial=trial + 1,
                        format=mode, file_bytes=path.stat().st_size,
-                       **{key: sample[key] for key in (
-                           "load_ns", "build_ns", "save_ns", "load_peak_kib", "peak_kib", "hits", "misses"
-                       )})
+                       **{key: sample[key] for key in fields})
 
 
 def main():
@@ -74,6 +79,7 @@ def main():
     parser.add_argument("--bin", type=Path, default=Path(__file__).resolve().parents[2] / "src/backend-c/build/host")
     parser.add_argument("--rows", type=int, default=100000)
     parser.add_argument("--trials", type=int, default=3)
+    parser.add_argument("--reload", action="store_true", help="reload the active model and recheck DNS IDs")
     parser.add_argument("--shapes", nargs="+", default=["no-namespace", "mixed", "domain"],
                         choices=[*rule_types.TYPES, *rule_types.MIXTURES])
     args = parser.parse_args()
@@ -83,7 +89,7 @@ def main():
     for shape in args.shapes:
         for collection in ("group", "subscription"):
             with TemporaryDirectory() as directory:
-                for row in compare(directory, args.bin, collection, shape, args.rows, args.trials):
+                for row in compare(directory, args.bin, collection, shape, args.rows, args.trials, args.reload):
                     if not writer:
                         writer = csv.DictWriter(sys.stdout, fieldnames=row, lineterminator="\n")
                         writer.writeheader()
