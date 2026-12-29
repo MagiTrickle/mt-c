@@ -5915,3 +5915,19 @@ constructor for mutable rows retains separately owned strings. Subscription
 overrides still edit their own mutable copies. Neither change to a group nor
 a shared staged copy can leave a borrowed pointer to an old YAML event or
 HTTP request.
+
+## Large rule arrays in HTTP replies
+
+With an active snapshot, retaining a full cJSON tree of 100,000 rows
+during serialization can consume more memory than the rules and matcher.
+For arrays of at least 256 rules, serialize one complete row at a time
+and attach the resulting array as one pre-encoded value. cJSON still
+escapes every field. The only other bytes in that value are the array
+delimiters and commas. Failure discards the entire response. HTTP handlers
+treat response objects as output only. The subscription preview summary
+still bypasses rule serialization entirely.
+
+The status, field order, per-row IDs and response body stay identical.
+This still buffers the resulting JSON for short writes. It reduces the
+cost of encoding an entire group or subscription but does not reduce
+the size transferred to the browser.

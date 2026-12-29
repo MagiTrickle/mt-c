@@ -4,7 +4,8 @@
 #include "magitrickle/json.h"
 #include "magitrickle/models.h"
 
-/* HTTP response builders return a complete tree or NULL. Rule text borrows
+/* Return a serializable HTTP response or NULL. Large rules arrays may be
+ * pre-encoded cJSON_Raw nodes. Treat the result as output only. Text borrows
  * the loop-thread models until synchronous serialization and cJSON_Delete.
  * A deferred response is built only in its completion callback. */
 cJSON *mt_rule_json(const mt_rule_t *r);

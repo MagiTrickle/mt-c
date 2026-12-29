@@ -1,6 +1,9 @@
 /* JSON for routing groups and subscription lists. Attach each child as soon
  * as it exists so a failure at any field can unwind from the root. */
 #include "magitrickle/rules_json.h"
+#include "magitrickle/bytebuf.h"
+
+#include <limits.h>
 
 static bool add_id(cJSON *obj, mt_id_t id)
 {
@@ -27,14 +30,58 @@ cJSON *mt_rule_json(const mt_rule_t *r)
     return obj;
 }
 
+static cJSON *sub_rule_json(const mt_sub_rule_t *r)
+{
+    cJSON *obj = cJSON_CreateObject();
+    if (!obj || !add_id(obj, r->id) || !add_text(obj, "rule", r->rule) ||
+        !add_text(obj, "type", r->type) ||
+        !mt_json_add_static(obj, "enable", cJSON_CreateBool(r->enable))) {
+        cJSON_Delete(obj);
+        return NULL;
+    }
+    return obj;
+}
+
+/* cJSON normally holds 5-6 nodes per row while building the final string.
+ * Keep just one row for large responses. Only cJSON output and array
+ * punctuation can reach the raw value, never unescaped rule text. */
+static bool add_rows(cJSON *obj, mt_rule_t *const *group, mt_sub_rule_t *const *sub, size_t n)
+{
+    if (n < 256) {
+        cJSON *arr = cJSON_AddArrayToObject(obj, "rules");
+        if (!arr) { return false; }
+        for (size_t i = 0; i < n; i++) {
+            cJSON *row = group ? mt_rule_json(group[i]) : sub_rule_json(sub[i]);
+            if (!mt_json_append(arr, row)) { return false; }
+        }
+        return true;
+    }
+    mt_bytebuf_t b;
+    mt_bytebuf_init_bounded(&b, INT_MAX); /* same size limit as cJSON */
+    bool ok = false;
+    for (size_t i = 0; i < n; i++) {
+        if (mt_bytebuf_append_byte(&b, i ? ',' : '[') != MT_OK) { goto done; }
+        cJSON *row = group ? mt_rule_json(group[i]) : sub_rule_json(sub[i]);
+        if (!row) { goto done; }
+        char local[384];
+        char *data = cJSON_PrintPreallocated(row, local, (int)sizeof(local), false)
+            ? local : cJSON_PrintUnformatted(row);
+        cJSON_Delete(row);
+        if (!data) { goto done; }
+        mt_err_t err = mt_bytebuf_append_str(&b, data);
+        if (data != local) { cJSON_free(data); }
+        if (err != MT_OK) { goto done; }
+    }
+    if (mt_bytebuf_append(&b, "]", 2) != MT_OK) { goto done; }
+    ok = mt_json_add_static(obj, "rules", cJSON_CreateRaw((const char *)b.data));
+done:
+    mt_bytebuf_free(&b);
+    return ok;
+}
+
 static bool add_group_rules(cJSON *obj, const mt_group_t *g)
 {
-    cJSON *arr = cJSON_AddArrayToObject(obj, "rules");
-    if (!arr) { return false; }
-    for (size_t i = 0; i < g->n_rules; i++) {
-        if (!mt_json_append(arr, mt_rule_json(g->rules[i]))) { return false; }
-    }
-    return true;
+    return add_rows(obj, g->rules, NULL, g->n_rules);
 }
 
 cJSON *mt_group_rules_json(const mt_group_t *g)
@@ -57,22 +104,6 @@ cJSON *mt_group_json(const mt_group_t *g, bool with_rules)
         return NULL;
     }
     return obj;
-}
-
-static bool add_sub_rules(cJSON *obj, mt_sub_rule_t *const *rules, size_t n)
-{
-    cJSON *arr = cJSON_AddArrayToObject(obj, "rules");
-    if (!arr) { return false; }
-    for (size_t i = 0; i < n; i++) {
-        const mt_sub_rule_t *r = rules[i];
-        cJSON *row = cJSON_CreateObject();
-        if (!mt_json_append(arr, row) || !add_id(row, r->id) ||
-            !add_text(row, "rule", r->rule) || !add_text(row, "type", r->type) ||
-            !mt_json_add_static(row, "enable", cJSON_CreateBool(r->enable))) {
-            return false;
-        }
-    }
-    return true;
 }
 
 static bool add_overrides(cJSON *obj, const mt_subscription_t *s)
@@ -103,7 +134,7 @@ cJSON *mt_subscription_json(const mt_subscription_t *s)
         !cJSON_AddNumberToObject(obj, "priority", s->priority) ||
         !add_text(obj, "url", s->url) || !cJSON_AddNumberToObject(obj, "interval", s->interval) ||
         !cJSON_AddNumberToObject(obj, "lastUpdate", s->last_update) ||
-        !add_sub_rules(obj, s->rules, s->n_rules) || !add_overrides(obj, s)) {
+        !add_rows(obj, NULL, s->rules, s->n_rules) || !add_overrides(obj, s)) {
         cJSON_Delete(obj);
         return NULL;
     }
@@ -113,7 +144,7 @@ cJSON *mt_subscription_json(const mt_subscription_t *s)
 cJSON *mt_subscription_sync_json(const mt_subscription_t *s)
 {
     cJSON *obj = cJSON_CreateObject();
-    if (!obj || !add_sub_rules(obj, s->rules, s->n_rules) ||
+    if (!obj || !add_rows(obj, NULL, s->rules, s->n_rules) ||
         !cJSON_AddNumberToObject(obj, "lastUpdate", s->last_update) ||
         !add_text(obj, "url", s->url)) {
         cJSON_Delete(obj);
@@ -127,7 +158,7 @@ cJSON *mt_sub_preview_json(mt_sub_rule_t *const *rules, size_t n, bool summary)
     cJSON *out = cJSON_CreateObject();
     if (!out) { return NULL; }
     if (!summary) {
-        if (!add_sub_rules(out, rules, n)) { goto fail; }
+        if (!add_rows(out, NULL, rules, n)) { goto fail; }
         return out;
     }
     if (!cJSON_AddNumberToObject(out, "count", (double)n)) { goto fail; }

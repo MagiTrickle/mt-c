@@ -333,6 +333,15 @@ static void group_body(size_t iterations, bool compact)
         CHECK(changes && change && cJSON_AddItemToArray(changes, change));
         CHECK(cJSON_AddItemToObject(change, "previous", mt_rule_json(g->rules[last])));
         CHECK(cJSON_ReplaceItemInObject(change, "enable", cJSON_CreateFalse()));
+    } else {
+        /* Large response arrays can be pre-encoded. Feed the handler a
+         * parsed request tree on both revisions, outside the timer. */
+        char *wire = mt_json_dump(body);
+        CHECK(wire);
+        cJSON_Delete(body);
+        body = cJSON_Parse(wire);
+        free(wire);
+        CHECK(body);
     }
     begin();
     for (size_t i = 0; i < iterations; i++) {

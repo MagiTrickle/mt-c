@@ -21,7 +21,7 @@ SOURCES = [
     "src/rules/match.c", "src/rules/wildcard.c", "src/rules/snapshot.c",
     "src/subscriptions/subparse.c", "src/subscriptions/runtime.c", "src/netfilter/ipset.c",
     "src/logging/log.c", "src/config/id.c", "src/config/models.c", "src/api/json.c",
-    "src/util/lookup.c", "src/util/err.c", "src/util/rand.c", "tests/unit/fake_ipset_nl.c",
+    "src/util/bytebuf.c", "src/util/lookup.c", "src/util/err.c", "src/util/rand.c", "tests/unit/fake_ipset_nl.c",
 ]
 FLAGS = [
     "-std=c11", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
