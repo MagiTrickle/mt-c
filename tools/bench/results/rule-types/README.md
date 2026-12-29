@@ -287,6 +287,89 @@ These results cover an unchanged file. A DNS rule change, a different
 priority or new content behind a local list can require a fresh matcher.
 On a device near its memory limit this may require stopping the service.
 
+### Sharing exact names and avoiding flash writes
+
+The following measurements are separate paired experiments on x86-64.
+Each cell is the median of three runs per variant. CPU times exclude
+scheduling delays, which were substantial with several QEMU guests active.
+The cases use the same generator and compact inputs as the previous table.
+The `router` group has 1.56 million exact rules, 160,000 simple masks,
+160,000 keywords, 20,000 regexes, 40,000 other globs, 40,000 IPv4 networks
+and 20,000 IPv6 networks. It has no namespace rules.
+
+[Exact row references](host-exact-refs.csv) compare the previous matcher
+with the matcher retaining immutable domain rows. Every cold run adds
+8,192 hits and 8,192 misses to the 69 ordinary checks. For indices
+`j = 1..8192`, use domain number `(j * 104729) % domain_count`, its ID
+and an uppercase or `www.` variant on alternating iterations. Reload
+runs use the original 69 checks before and after the reload.
+
+| Group | Rows | Cold peak before → after (MiB) | Reload peak before → after (MiB) |
+| --- | ---: | ---: | ---: |
+| no-namespace | 100,000 | 17.9 → 16.2 | 19.5 → 17.8 |
+| no-namespace | 2,000,000 | 251.4 → 218.5 | 274.7 → 237.8 |
+| router | 2,000,000 | 253.6 → 210.1 | 277.0 → 229.7 |
+
+[Save trials](host-save.csv) check file identity as well as content.
+Use `bench-rule-types CONFIG CASES DESTINATION` with a private mode 0600
+copy at the destination. Start each run with either the same bytes,
+a changed priority in the header, or the enabled flag inverted on the
+last row. Both writers had to reproduce the original SHA-256. In the
+comparison variant only the identical case kept the inode. For two
+million rows it took 978 ms of CPU versus 2,913 ms for a rewrite.
+The comparison adds work when contents change. The header case took
+2,963 ms versus 2,284 ms, and the last flag took 4,252 ms versus 2,998 ms.
+These times cover saving alone. A replacement still needs space for
+a second file and a durable rename.
+
+### Refreshing subscriptions and cached routes
+
+[Subscription parsing](host-fetch.csv) uses
+`bench-large-rules fetch plain|packed OLD_FEED NEW_FEED` with
+`rule_types.py feed SHAPE 100000`. Use the same input twice, then repeat
+with `--first 1` for the second input. The no-namespace case kept 100,000
+IDs on an identical refresh and 99,993 on a shift. The median peak
+fell from 42.7 to 33.5 MiB in both cases. The packed variant also kept
+the unchanged row objects. This comparison excludes network transfer.
+
+[Cached DNS results](host-warm-cache.csv) use
+`bench-rule-cache CONFIG CASES ordered` and `indexed` as the first
+variant in alternating trials. Each process compares both projections
+and checks addresses and TTLs. For the two-million-row router fixture
+with 69 names and 21 dynamic addresses, median CPU time for this step
+fell from 3,901 to 86 ms. Full reload includes reading the configuration,
+validation and kernel routing work outside these timers.
+
+### Sending a full group or subscription through HTTP
+
+The [paired response trials](host-responses.csv) include the loaded
+model, matcher and serialization. A fresh process handles each arm.
+The streaming arm counts the exact content length, retains row references
+and emits the complete body in bounded chunks. Length, CRC32, DNS hits
+and misses have to agree on every run. Preparation time ends when the
+size is known. Total CPU includes preparation and consuming all bytes,
+excluding socket I/O and browser parsing.
+
+| Collection | Rows | Body (bytes) | Peak before → after (MiB) | Preparation after (ms) | Total CPU before → after (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Group, no-namespace | 100,000 | 9,113,543 | 33.8 → 17.0 | 6.9 | 110.5 → 16.7 |
+| Subscription, no-namespace | 100,000 | 9,025,490 | 35.9 → 19.0 | 5.7 | 131.4 → 17.8 |
+| Group, router | 2,000,000 | 183,800,673 | 564.6 → 225.3 | 354.3 | 4,509.7 → 805.4 |
+
+Run from the repository root on a host with enough memory for both
+encoders and temporary space for the generated YAML.
+
+```sh
+make -C src/backend-c all bench_rule_types bench_rule_cache bench_large_rules
+python3 -B tools/bench/rule_store_io.py --responses --shapes no-namespace
+python3 -B tools/bench/rule_store_io.py --responses --collection group --rows 2000000 --shapes router
+```
+
+The rules-only endpoint omits group metadata. Set `BENCH_RULES_ONLY=1`
+and `BENCH_RESPONSE=stream` directly on `bench-rule-types CONFIG CASES`
+to reproduce its 183,800,569-byte payload. HTTP request limits still
+apply to imports and edits. The WebUI must hold the decoded array.
+
 ### Sizes of alternative rule encodings
 
 Run the size comparison on the host with Python 3.12.14 and zlib 1.3.2.
