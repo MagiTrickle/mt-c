@@ -97,6 +97,30 @@ class RuleStoreTest(unittest.TestCase):
             self.convert(self.input, self.output, "compact", False)
             self.assertFalse(self.output.exists())
 
+    def test_differential_fixtures_match_the_existing_normalized_exports(self):
+        differential = BINARY.parents[2] / "tests/differential"
+        configtool = BINARY.with_name("mt-configtool")
+        fixtures = sorted((differential / "fixtures").glob("*.yaml"))
+        self.assertTrue(fixtures)
+        for fixture in fixtures:
+            with self.subTest(name=fixture.name):
+                golden = differential / "golden/config-fixtures" / (fixture.stem + ".golden.yaml")
+                expected = golden.read_bytes()
+                # A runtime load ignores unknown fields. During conversion
+                # a foreign app section must never silently disappear.
+                invalid = expected.strip() == b"ERROR"
+                unknown = fixture.name == "06-unknown-fields.yaml"
+                if invalid or unknown:
+                    self.convert(fixture, self.output, "compact", False)
+                    self.assertFalse(self.output.exists())
+                    if invalid:
+                        continue
+                self.convert(golden if unknown else fixture, self.output, "compact")
+                actual = subprocess.check_output([configtool, "resave", self.output, "0.99.0"],
+                                                 timeout=30)
+                self.assertEqual(actual, expected)
+                self.output.unlink()
+
     def test_exact_metadata_and_field_boundaries(self):
         limit = 8 * 1024 * 1024
         header = HEADER + b"#" + b" " * (limit - len(HEADER) - 1)
