@@ -57,8 +57,12 @@ installed into apk's system-wide `/etc/apk/keys` trust store. `--keys-dir`
 replaces apk's normal key set for this transaction, so the updater trusts only
 the local MagiTrickle package; its declared dependencies must already be
 installed by the package/feed installation path. Signed manifests authenticate
-both package formats before handoff. The shell restarts the existing init service
-on success, and removes its private temporary package. On failure, if the
+both package formats before handoff. On success the shell normally restarts
+the existing init service. On Keenetic the package's own postinst may already
+have restarted it. If the one running PID changed and now executes the
+installed binary, the shell calls `start` to check routing readiness without
+interrupting DNS a second time. A failed check still fails the update.
+The shell removes its private temporary package. On failure, if the
 `magitrickled` process has disappeared, it makes one best-effort `start` through
 the same init script while preserving the original installation failure. It
 does not restart a daemon which is still running. There is no `mt-c-updater`

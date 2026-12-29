@@ -42,6 +42,9 @@
  * Use Entware's own shell, with no fallback to the incompatible wrapper. */
 #define INSTALL_SHELL "/opt/bin/sh"
 #define INIT_SCRIPT "/opt/etc/init.d/S99magitrickle"
+#ifndef MT_UPDATE_DAEMON_PATH
+#define MT_UPDATE_DAEMON_PATH "/opt/bin/magitrickled"
+#endif
 #ifndef RELEASE_VERIFY_TOOL
 #define RELEASE_VERIFY_TOOL "/opt/bin/openssl"
 #endif
@@ -435,6 +438,9 @@ static const char install_command[] =
     "command -v tail >/dev/null || exit 127\n"
     ": >\"$6/output.tmp\" || exit 1\n"
     "{\n"
+#if defined(MT_PLATFORM_ENTWARE) && defined(MT_ENTWARE_KN)
+    "  before=$(pidof \"" MT_UPDATE_PROCESS_NAME "\" 2>/dev/null) || before=\n"
+#endif
     "  if [ \"$5\" = apk ]; then\n"
     "    \"$1\" --keys-dir \"$7\" add \"$2\"\n"
     "  else\n"
@@ -442,7 +448,20 @@ static const char install_command[] =
     "  fi\n"
     "  result=$?; phase=install\n"
     "  if [ \"$result\" -eq 0 ]; then\n"
-    "    phase=restart; \"$3\" restart; result=$?\n"
+    "    phase=restart; action=restart\n"
+#if defined(MT_PLATFORM_ENTWARE) && defined(MT_ENTWARE_KN)
+    /* Entware postinst may already have completed the restart. Keenetic
+     * start checks routing readiness even when a daemon is running. Only
+     * reuse a single new process executing the installed file. */
+    "    after=$(pidof \"" MT_UPDATE_PROCESS_NAME "\" 2>/dev/null) || after=\n"
+    "    case \"$before:$after\" in\n"
+    "      :*|*:|*[!0-9:]*) ;;\n"
+    "      *) if [ \"$before\" != \"$after\" ] && [ \"/proc/$after/exe\" -ef \"" MT_UPDATE_DAEMON_PATH "\" ]; then\n"
+    "           action=start\n"
+    "         fi ;;\n"
+    "    esac\n"
+#endif
+    "    \"$3\" \"$action\"; result=$?\n"
     "  elif ! pidof \"" MT_UPDATE_PROCESS_NAME "\" >/dev/null 2>&1; then\n"
     /* A failing maintainer hook may already have stopped the service. Try its
      * normal start once without replacing the original package-manager result. */

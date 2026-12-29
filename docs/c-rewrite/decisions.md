@@ -5909,6 +5909,16 @@ socket before the signal earns no extra time. Never force a kill or launch a
 second daemon while the old one is present. A failed signal with a
 live process fails the restart immediately.
 
+Both signed WebUI hops on the emulated KN-1910 recorded two full shutdowns
+and starts. Entware postinst had already restarted the service before the
+installer shell requested its own restart. With two million rows this can
+add several minutes without DNS. On Keenetic only, record the daemon PID
+before opkg. If both observations show one PID, the PID changed and
+`/proc/PID/exe` refers to the installed executable, use the init script's
+idempotent `start` for the final routing check. A failed check still reports
+the restart error. Use `restart` in all ambiguous cases. A failed opkg
+retains its original error and the existing missing-service recovery.
+
 An additional stress test delayed exec by 70 s on a busy KN-3812 emulator.
 One run exceeded 120 s before a response and a second run succeeded.
 The margin applies only while a new process loads its initial state.

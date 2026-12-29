@@ -438,6 +438,11 @@ Source: root Makefile, `files/**`, CI workflow.
   socket seen before SIGTERM is gone, the limit becomes 180 s from
   the original signal. A failed signal with a live process or a shutdown timeout
   prevents a second instance from starting.
+  On a successful WebUI package installation, a single replacement PID
+  executing the installed binary can satisfy the updater's final restart
+  through the same init script's idempotent `start` and routing check.
+  An unchanged process, multiple PIDs or an unverifiable executable still
+  require `restart`.
   A new process normally has 180 s to bind the status socket or respond
   on an existing path. If two samples of the open configuration file
   show an increasing read position, the deadline moves to 360 s from

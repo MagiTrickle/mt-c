@@ -13,6 +13,7 @@
 /* The shell receives the unique result directory as $6. Scope pidof
  * to this handoff, even across simultaneous runs of the same suite. */
 #define MT_UPDATE_PROCESS_NAME "mt-up-${6##*-}"
+#define MT_UPDATE_DAEMON_PATH "$6/installed"
 static char test_release_verify_tool[PATH_MAX];
 static char test_release_keys_dir[PATH_MAX];
 static char test_release_public_key[PATH_MAX];
@@ -183,8 +184,10 @@ static pid_t healthy_daemon(const char *root) {
     return pid;
 }
 
+enum daemon_fixture { ABSENT, UNCHANGED, REPLACED, WRONG_EXECUTABLE };
+
 static void handoff(bool apk, int manager_status, int init_status, unsigned closed_stdio, bool noisy,
-                    bool keep_running) {
+                    enum daemon_fixture service) {
     char root[] = "/tmp/mt-package-handoff-XXXXXX";
     assert(mkdtemp(root));
     int dir = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -222,7 +225,8 @@ static void handoff(bool apk, int manager_status, int init_status, unsigned clos
         "  restart) touch '%s'; echo service-restart-diagnostics >&2;;\n"
         "  *) exit 99;;\nesac\nexit %d\n", started, restarted, init_status);
     script(init, text);
-    pid_t healthy = keep_running ? healthy_daemon(root) : 0;
+    assert(symlinkat(service == WRONG_EXECUTABLE ? manager : "/bin/sleep", dir, "installed") == 0);
+    pid_t healthy = service != ABSENT ? healthy_daemon(root) : 0;
     int notice[2];
     assert(pipe2(notice, O_CLOEXEC) == 0);
     pid_t daemon = fork();
@@ -257,6 +261,12 @@ static void handoff(bool apk, int manager_status, int init_status, unsigned clos
     int lock = open_lock(dir);
     assert(lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == -1);
     assert(errno == EAGAIN || errno == EWOULDBLOCK);
+    if (service == REPLACED || service == WRONG_EXECUTABLE) {
+        /* Simulate a successful postinst which already restarted the service. */
+        assert(kill(healthy, SIGTERM) == 0);
+        assert(waitpid(healthy, &status, 0) == healthy && WIFSIGNALED(status));
+        healthy = healthy_daemon(root);
+    }
     script(gate, "continue\n");
     bool unlocked = false;
     for (unsigned i = 0; i < 500; i++) {
@@ -264,9 +274,13 @@ static void handoff(bool apk, int manager_status, int init_status, unsigned clos
         usleep(10000);
     }
     assert(unlocked);
-    assert(access(restarted, F_OK) == (manager_status ? -1 : 0));
-    bool recovery_start = manager_status != 0 && !keep_running;
-    assert(access(started, F_OK) == (recovery_start ? 0 : -1));
+    bool check_only = false;
+#if defined(MT_PLATFORM_ENTWARE) && defined(MT_ENTWARE_KN)
+    check_only = service == REPLACED && !manager_status;
+#endif
+    bool recovery_start = manager_status != 0 && service == ABSENT;
+    assert(access(restarted, F_OK) == (manager_status || check_only ? -1 : 0));
+    assert(access(started, F_OK) == (recovery_start || check_only ? 0 : -1));
     install_result_t saved = {0};
     assert(read_install_result(dir, &saved) == 1);
     assert(!strcmp(saved.job.job_id, job.job_id) && !strcmp(saved.job.tag, job.tag));
@@ -275,8 +289,8 @@ static void handoff(bool apk, int manager_status, int init_status, unsigned clos
     assert(saved.exit_code == (manager_status ? manager_status : init_status));
     assert(!strcmp(saved.stage, saved.exit_code ? "failed" : "succeeded"));
     assert(strstr(saved.output, "package-manager-progress") && strstr(saved.output, "package-manager-diagnostics"));
-    if (recovery_start) { assert(strstr(saved.output, "service-start-diagnostics")); }
-    if (!manager_status) { assert(strstr(saved.output, "service-restart-diagnostics")); }
+    if (recovery_start || check_only) { assert(strstr(saved.output, "service-start-diagnostics")); }
+    if (!manager_status && !check_only) { assert(strstr(saved.output, "service-restart-diagnostics")); }
     assert(strlen(saved.output) <= UPDATE_OUTPUT_LIMIT);
     if (noisy) { assert(strlen(saved.output) == UPDATE_OUTPUT_LIMIT); }
     if (manager_status) { assert(!strcmp(saved.error, "Package installation failed")); }
@@ -292,6 +306,7 @@ static void handoff(bool apk, int manager_status, int init_status, unsigned clos
     }
     close(lock);
     unlink(manager); unlink(init); unlink(ready); unlink(gate); unlink(restarted); unlink(started);
+    assert(unlinkat(dir, "installed", 0) == 0);
     assert(unlinkat(dir, "attempt", 0) == 0);
     assert(unlinkat(dir, "result", 0) == 0);
     assert(unlinkat(dir, "output", 0) == 0);
@@ -415,20 +430,24 @@ int main(void) {
     assert(strcmp(INSTALL_SHELL, "/bin/sh") == 0);
 #endif
     for (unsigned mask = 0; mask < 8; mask++) {
-        handoff(false, 0, 0, mask, false, false);
-        handoff(true, 0, 0, mask, false, false);
+        handoff(false, 0, 0, mask, false, ABSENT);
+        handoff(true, 0, 0, mask, false, ABSENT);
     }
     /* A missing service gets start after manager failure. Neither successful
      * nor failed recovery may hide the original manager exit/error. */
-    handoff(false, 7, 0, 0, true, false);
-    handoff(true, 7, 0, 1, false, false);
-    handoff(false, 7, 23, 0, false, false);
-    handoff(true, 7, 23, 0, false, false);
+    handoff(false, 7, 0, 0, true, ABSENT);
+    handoff(true, 7, 0, 1, false, ABSENT);
+    handoff(false, 7, 23, 0, false, ABSENT);
+    handoff(true, 7, 23, 0, false, ABSENT);
     /* A still-running service is left alone on early package rejection. */
-    handoff(false, 7, 23, 0, false, true);
-    handoff(true, 7, 23, 0, false, true);
-    handoff(false, 0, 23, 0, false, false);
-    handoff(true, 0, 23, 0, false, false);
+    handoff(false, 7, 23, 0, false, UNCHANGED);
+    handoff(true, 7, 23, 0, false, UNCHANGED);
+    handoff(false, 0, 23, 0, false, ABSENT);
+    handoff(true, 0, 23, 0, false, ABSENT);
+    handoff(false, 0, 0, 0, false, UNCHANGED);
+    handoff(false, 0, 0, 0, false, WRONG_EXECUTABLE);
+    handoff(false, 0, 0, 0, false, REPLACED);
+    handoff(false, 0, 23, 0, false, REPLACED);
     repeated_failure_cleanup(false, 7);
     repeated_failure_cleanup(true, 7);
     repeated_failure_cleanup(false, 0);
