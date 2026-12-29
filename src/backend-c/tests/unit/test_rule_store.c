@@ -349,6 +349,39 @@ TEST compact_large_fields_truncation_and_failed_save_preserve_original(void)
     PASS();
 }
 
+TEST large_id_check_covers_zero_repeated_halves_and_bucket_boundaries(void)
+{
+    const size_t n = 131073;
+    mt_rule_t *rows = calloc(n, sizeof(*rows));
+    mt_rule_t **pointers = calloc(n, sizeof(*pointers));
+    ASSERT(rows && pointers);
+    mt_group_t g = {.rules = pointers, .n_rules = n};
+    for (size_t i = 0; i < n; i++) {
+        uint32_t key = (uint32_t)i;
+        memcpy(rows[i].id.b, &key, sizeof(key));
+        pointers[i] = &rows[i];
+    }
+    ASSERT_EQ(MT_OK, mt_group_check_rule_ids(&g));
+    rows[n - 1].id = rows[0].id;
+    ASSERT_EQ(MT_ERR_EXIST, mt_group_check_rule_ids(&g));
+    for (size_t i = 0; i < n; i++) {
+        uint32_t key = UINT32_MAX - (uint32_t)i * UINT32_C(2654435761);
+        memcpy(rows[i].id.b, &key, sizeof(key));
+    }
+    ASSERT_EQ(MT_OK, mt_group_check_rule_ids(&g));
+    rows[65536].id = rows[0].id;
+    g.n_rules = 65536;
+    ASSERT_EQ(MT_OK, mt_group_check_rule_ids(&g));
+    g.n_rules++;
+    ASSERT_EQ(MT_ERR_EXIST, mt_group_check_rule_ids(&g));
+    g.n_rules = n;
+    rows[65536].id = rows[n - 1].id;
+    ASSERT_EQ(MT_ERR_EXIST, mt_group_check_rule_ids(&g));
+    free(pointers);
+    free(rows);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -357,6 +390,7 @@ int main(int argc, char **argv)
     RUN_TEST(compact_retains_profiles_hosts_and_platform_settings);
     RUN_TEST(compact_cache_detaches_only_changed_rows);
     RUN_TEST(compact_reload_only_retains_identical_records_in_the_same_panel);
+    RUN_TEST(large_id_check_covers_zero_repeated_halves_and_bucket_boundaries);
     RUN_TEST(compact_roundtrip_preserves_order_ids_flags_and_override_semantics);
     RUN_TEST(compact_large_fields_truncation_and_failed_save_preserve_original);
     GREATEST_MAIN_END();

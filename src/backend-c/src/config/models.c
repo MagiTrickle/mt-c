@@ -250,8 +250,57 @@ mt_err_t mt_group_collect_rule_ids(const mt_group_t *group, mt_id_set_t *ids, bo
     return err;
 }
 
+static uint16_t id_half(const uint8_t *p)
+{
+    uint16_t value;
+    memcpy(&value, p, sizeof(value));
+    return value;
+}
+
+/* Validation needs no persistent lookup table. Partition four-byte IDs
+ * by the first two bytes and store just their other halves. The per-bucket
+ * stamp handles zero like any other value and avoids clearing a 64K table
+ * between buckets. Equality of both halves is independent of byte order. */
+static mt_err_t check_large_group_ids(const mt_group_t *group)
+{
+    enum { BUCKETS = 65536 };
+    size_t n = group->n_rules;
+#if SIZE_MAX > UINT32_MAX
+    if (n > UINT32_MAX) { return MT_ERR_NOMEM; }
+#endif
+    if (n > SIZE_MAX / sizeof(uint16_t)) { return MT_ERR_NOMEM; }
+    uint32_t *offsets = calloc(BUCKETS, sizeof(*offsets));
+    uint32_t *seen = calloc(BUCKETS, sizeof(*seen));
+    uint16_t *halves = malloc(n * sizeof(*halves));
+    mt_err_t err = MT_ERR_NOMEM;
+    if (!offsets || !seen || !halves) { goto done; }
+    for (size_t i = 0; i < n; i++) {
+        offsets[id_half(group->rules[i]->id.b)]++;
+    }
+    for (size_t i = 1; i < BUCKETS; i++) { offsets[i] += offsets[i - 1]; }
+    for (size_t i = 0; i < n; i++) {
+        const uint8_t *p = group->rules[i]->id.b;
+        halves[--offsets[id_half(p)]] = id_half(p + 2);
+    }
+    err = MT_ERR_EXIST;
+    for (uint32_t i = 0; i < BUCKETS; i++) {
+        size_t end = i + 1 < BUCKETS ? offsets[i + 1] : n;
+        for (size_t j = offsets[i]; j < end; j++) {
+            if (seen[halves[j]] == i + 1) { goto done; }
+            seen[halves[j]] = i + 1;
+        }
+    }
+    err = MT_OK;
+done:
+    free(halves);
+    free(seen);
+    free(offsets);
+    return err;
+}
+
 mt_err_t mt_group_check_rule_ids(const mt_group_t *group)
 {
+    if (group->n_rules > 65536) { return check_large_group_ids(group); }
     mt_id_set_t ids = {0};
     mt_err_t err = mt_group_collect_rule_ids(group, &ids, true);
     mt_id_set_clear(&ids);
