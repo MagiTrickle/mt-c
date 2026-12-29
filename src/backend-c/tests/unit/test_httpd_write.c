@@ -143,9 +143,11 @@ TEST delayed_maintenance_probes_an_idle_event_stream_before_timing_out(void)
             ASSERT(!s->writable);
             ASSERT(recv(pair[1], buf, sizeof(buf), 0) > 0);
             s->last_progress_ms -= MT_HTTPD_IDLE_TIMEOUT_MS;
+            /* After a synchronous save even the next maintenance tick
+             * can get dispatched before the requested writable event. */
             stream_maintenance(loop, s);
-            ASSERT(server->conns == c && s->writable && s->heartbeat_due);
-            on_stream_io(loop, pair[0], EPOLLOUT, c);
+            stream_maintenance(loop, s);
+            ASSERT(server->conns == c);
             ssize_t n = recv(pair[1], buf, sizeof(buf) - 1, 0);
             ASSERT(n > 0);
             buf[n] = '\0';
@@ -155,8 +157,20 @@ TEST delayed_maintenance_probes_an_idle_event_stream_before_timing_out(void)
             s->last_progress_ms -= MT_HTTP_STREAM_HEARTBEAT_MS;
             stream_maintenance(loop, s);
             ASSERT(server->conns == c && s->heartbeat_due);
+            /* A scheduled heartbeat was still writable when the loop
+             * got stuck in another handler. Give it a real send attempt. */
+            s->last_progress_ms -= MT_HTTPD_IDLE_TIMEOUT_MS;
+            stream_maintenance(loop, s);
+            ASSERT(server->conns == c && !s->heartbeat_due);
+            ASSERT(recv(pair[1], buf, sizeof(buf), 0) > 0);
+            s->last_progress_ms -= MT_HTTP_STREAM_HEARTBEAT_MS;
+            stream_maintenance(loop, s);
+            ASSERT(server->conns == c && s->heartbeat_due);
         }
         /* An unsent header or overdue heartbeat still closes the socket. */
+        char pad[4096] = {0};
+        while (send(pair[0], pad, sizeof(pad), MSG_NOSIGNAL) > 0) {}
+        ASSERT(errno == EAGAIN || errno == EWOULDBLOCK);
         s->last_progress_ms -= MT_HTTPD_IDLE_TIMEOUT_MS;
         stream_maintenance(loop, s);
         ASSERT(!server->conns && !server->n_streams);
