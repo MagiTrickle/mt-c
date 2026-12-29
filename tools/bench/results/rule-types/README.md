@@ -757,6 +757,10 @@ DNS and prefix checks. The revised script starts the routing wait when a
 new socket appears, including on the last startup poll. A pre-existing
 socket alone cannot start that second wait.
 
+The 100,000-domain case on KN-1910 also exceeded its original
+180-second wait in phase 192. The same process subsequently passed.
+Phase 199 repeats this test with the revised init script.
+
 Phases 189–191 checked 100,000 mixed subscription rows on KN-3812 and
 50,000 on KN-1910. Both first responses were truncated despite successful
 persistence. The clients reported 1,175,832 and 3,491,443 missing bytes
@@ -771,6 +775,39 @@ per family with the default kernel limit. At overflow, the previous
 For example, two million editable rows at the no-namespace ratio would
 require 200,000 IPv4 and 100,000 IPv6 networks in one group. The
 in-memory test cannot demonstrate that those kernel sets would fit.
+
+#### Repeated live tests after the first fixes
+
+The `updated` rows are cumulative tests on three revisions. Start with
+[5671a6e](https://github.com/MagiTrickle/mt-c/actions/runs/52512989453)
+on both machines. On KN-3812, phases 219 and higher use
+[bd81447](https://github.com/MagiTrickle/mt-c/actions/runs/52534544965).
+On KN-1910, phases 213–215 and 219–221 use
+[8e80a0e](https://github.com/MagiTrickle/mt-c/actions/runs/52562212140).
+Phase numbers identify the address block, not the order of execution.
+
+| Phases | Collection and mix | Complete HTTP response after shifting each type |
+|---|---|---:|
+| 210–212 | Group without namespaces | 9,113,446 bytes |
+| 213–215 | Subscription without namespaces | 9,025,506 bytes |
+| 216–218 | Mixed group | 9,238,927 bytes |
+| 219–221 | Mixed subscription | 9,251,987 bytes |
+
+Both routers kept 99,993 IDs in each 100,000-row run. Read responses
+slowly in 32 KiB blocks and check the saved rows after restart. For
+KN-3812 the original mixed sync disconnected before sending headers.
+The table includes the successful repeat after the update. On KN-1910
+one attempt with a slow local feed returned 502. The previous 100,000
+rules survived. The repeat used a one-shot HTTP server with the feed
+already open on the guest, serving the same bytes via sendfile.
+
+Phases 224–230 repeat the two kernel set limits. Phases 232–235
+exercise 100,000 simple wildcards, 100,000 keywords, 100,000 more
+complex globs and 10,000 regexes separately. In phase 232 KN-1910
+exceeded the intermediate 360-second startup allowance. Record that
+exception even though the same process later served the complete
+response and passed DNS checks. A later run with the progress-aware
+init script on that guest passed without a manual restart.
 
 ### Two million editable rows on a running router
 
