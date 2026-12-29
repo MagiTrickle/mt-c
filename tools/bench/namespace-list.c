@@ -1,6 +1,8 @@
 /* Compile with make bench_namespace_list. Feed "generate" output to
  * tools/compile_namespace.py, then run "check FILE" on the target.
- * Optional starting offset 1 exercises a one-rule change on reload.
+ * Starting offsets 1 and 2 move the window by one and two names.
+ * For multiple files, run "check-parts OFFSET FILE...".
+ * "check-range FILE FIRST LENGTH" probes part of a full COUNT-key file.
  * DIVERSE=1 selects 65,521 distinct suffixes in both modes.
  * SCATTER=1 uses the same suffixes with 16 hex digits per host.
  * An explicit COUNT uses eight digits. "sorted" streams the single-zone
@@ -25,6 +27,13 @@ static double seconds(void)
 {
     struct timespec ts;
     CHECK(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static double cpu_seconds(void)
+{
+    struct timespec ts;
+    CHECK(clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) == 0);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
@@ -66,46 +75,58 @@ static void generate(unsigned first)
     CHECK(fflush(stdout) == 0);
 }
 
-static void check_file(const char *path, unsigned first)
+static void check_files(char **paths, size_t files, unsigned first, unsigned length)
 {
-    mt_rule_t rule = {.type = MT_RULE_NAMESPACE_LIST, .rule = "large", .enable = true,
-                      .id = {{0x11, 0x22, 0x33, 0x44}}};
-    mt_rule_t *rules[] = {&rule};
-    mt_group_t group = {.name = "benchmark", .enable = true, .rules = rules, .n_rules = 1};
+    mt_rule_t items[32] = {0};
+    mt_rule_t *rules[32];
+    CHECK(files && files <= sizeof(items) / sizeof(items[0]));
+    mt_group_t group = {.name = "benchmark", .enable = true, .rules = rules, .n_rules = files};
     mt_group_t *groups[] = {&group};
     mt_config_t config = {.groups = groups, .n_groups = 1};
     double start = seconds();
-    CHECK(mt_namespace_index_load(path, &rule.namespace_index) == MT_OK);
-    CHECK(mt_namespace_index_count(rule.namespace_index) == count);
+    size_t total = 0;
+    for (size_t j = 0; j < files; j++) {
+        rules[j] = &items[j];
+        items[j] = (mt_rule_t){.type = MT_RULE_NAMESPACE_LIST, .rule = "large", .enable = true,
+                               .id = {{0x11, 0x22, 0x33, (uint8_t)(0x44 + j)}}};
+        CHECK(mt_namespace_index_load(paths[j], &items[j].namespace_index) == MT_OK);
+        total += mt_namespace_index_count(items[j].namespace_index);
+    }
+    CHECK(total == count);
     mt_ruleset_snapshot_t *snap = mt_ruleset_snapshot_build(&config);
     CHECK(snap && snap->n_groups == 1);
     /* Release the model before querying the production snapshot. */
-    mt_namespace_index_release(rule.namespace_index);
-    rule.namespace_index = NULL;
+    for (size_t j = 0; j < files; j++) {
+        mt_namespace_index_release(items[j].namespace_index);
+        items[j].namespace_index = NULL;
+    }
     mt_matcher_t *matcher = snap->groups[0]->matcher;
     double loaded = seconds();
     printf("validated and published %u keys in %.3f s\n", count, loaded - start);
     fflush(stdout);
+    double cpu_start = cpu_seconds();
     unsigned next_report = 5000000;
-    for (unsigned i = first; i < first + count; i++) {
+    for (unsigned i = first; i < first + length; i++) {
         char name[64];
         int n = name_for(name, sizeof(name), i);
         CHECK(n > 4 && (size_t)n < sizeof(name));
         const mt_id_t *id = mt_matcher_find_rule(matcher, name + 4);
-        CHECK(id && mt_id_equal(*id, rule.id));
+        CHECK(id);
+        size_t which = (size_t)id->b[3] - 0x44;
+        CHECK(which < files && mt_id_equal(*id, items[which].id));
         if ((i - first) % 100 == 0) { CHECK(mt_matcher_match(matcher, name)); }
         name[4] = 'x';
         CHECK(!mt_matcher_match(matcher, name + 4));
-        if (i - first + 1 == next_report && next_report < count) {
-            fprintf(stderr, "checked %u of %u keys\n", next_report, count);
+        if (i - first + 1 == next_report && next_report < length) {
+            fprintf(stderr, "checked %u of %u keys\n", next_report, length);
             next_report += 5000000;
         }
     }
-    double done = seconds();
+    double cpu = cpu_seconds() - cpu_start, done = seconds();
     struct rusage usage;
     CHECK(getrusage(RUSAGE_SELF, &usage) == 0);
-    printf("PASS first=%u hits=%u subdomains=%u misses=%u lookup_s=%.3f peak_kib=%ld\n",
-           first, count, (count + 99) / 100, count, done - loaded, usage.ru_maxrss);
+    printf("PASS first=%u hits=%u subdomains=%u misses=%u lookup_s=%.3f peak_kib=%ld cpu_s=%.3f\n",
+           first, length, (length + 99) / 100, length, done - loaded, usage.ru_maxrss, cpu);
     mt_ruleset_snapshot_free(snap);
 }
 
@@ -158,17 +179,38 @@ int main(int argc, char **argv)
         width = 8;
     }
     if (argc < 2) { return 2; }
+    if (!strcmp(argv[1], "check-range")) {
+        if (argc != 5 || !*argv[3]) { return 2; }
+        char *end;
+        unsigned long first = strtoul(argv[3], &end, 10);
+        if (*end || first > count + 1ul) { return 2; }
+        unsigned long length = strtoul(argv[4], &end, 10);
+        if (*end || !length || length > count || first + length > count + 2ul) { return 2; }
+        check_files(argv + 2, 1, (unsigned)first, (unsigned)length);
+        return 0;
+    }
+    if (!strcmp(argv[1], "check-parts")) {
+        if (argc < 4 || (strcmp(argv[2], "0") && strcmp(argv[2], "1") && strcmp(argv[2], "2"))) {
+            return 2;
+        }
+        check_files(argv + 3, (size_t)argc - 3, (unsigned)(argv[2][0] - '0'), count);
+        return 0;
+    }
     bool sorted = !strcmp(argv[1], "sorted");
     if (sorted && (diverse || !limit)) { return 2; }
     bool generate_mode = sorted || !strcmp(argv[1], "generate");
     if (!generate_mode && strcmp(argv[1], "check")) { return 2; }
     int base = generate_mode ? 2 : 3;
-    if (argc != base && (argc != base + 1 || strcmp(argv[base], "1"))) { return 2; }
-    unsigned first = argc == base ? 0u : 1u;
+    unsigned first = 0;
+    if (argc == base + 1) {
+        if (!strcmp(argv[base], "1")) { first = 1; }
+        else if (!sorted && !strcmp(argv[base], "2")) { first = 2; }
+        else { return 2; }
+    } else if (argc != base) { return 2; }
     if (sorted) {
         emit_sorted(first, 0, 1);
         CHECK(fflush(stdout) == 0);
     } else if (generate_mode) { generate(first); }
-    else { check_file(argv[2], first); }
+    else { check_files(argv + 2, 1, first, count); }
     return 0;
 }
