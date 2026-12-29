@@ -727,7 +727,34 @@ TEST fifty_thousand_group_rules_full_compact_strict_and_persist(void) {
     ASSERT_EQ(200, do_request("POST", "/api/v1/groups/aabbccdd/rules", "{\"rule\":\"last.example\",\"type\":\"namespace\",\"enable\":true}", NULL));
     ASSERT_EQ(200, do_request("GET", "/api/v1/groups/aabbccdd/rules", NULL, &out));
     ASSERT_EQ(50001, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(out, "rules")));
-    cJSON_Delete(out); harness_stop(h); PASS();
+    char *expected = cJSON_PrintUnformatted(out);
+    ASSERT(expected);
+    cJSON_Delete(out);
+
+    /* Leave an entire reply unread while another client removes the live
+     * group. The original client must still receive its full snapshot. */
+    int slow = connect_tcp(test_port);
+    ASSERT(slow >= 0);
+    struct timeval timeout = {30, 0};
+    int window = 128 * 1024;
+    ASSERT_EQ(0, setsockopt(slow, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+    ASSERT_EQ(0, setsockopt(slow, SOL_SOCKET, SO_RCVBUF, &window, sizeof(window)));
+    const char get[] = "GET /api/v1/groups/aabbccdd/rules HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    ASSERT_EQ((ssize_t)(sizeof(get) - 1), send(slow, get, sizeof(get) - 1, MSG_NOSIGNAL));
+    char first;
+    ASSERT_EQ(1, recv(slow, &first, 1, MSG_PEEK));
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups", "{\"groups\":[]}", NULL));
+    ASSERT_EQ(404, do_request("GET", "/api/v1/groups/aabbccdd/rules", NULL, NULL));
+    size_t cap = strlen(expected) + 1024;
+    char *response = malloc(cap);
+    ASSERT(response);
+    ASSERT(recv_response(slow, response, cap) > 0);
+    close(slow);
+    ASSERT_EQ(200, status_code_of(response));
+    ASSERT_EQ(0, strcmp(expected, body_of(response)));
+    cJSON_free(expected);
+    free(response);
+    harness_stop(h); PASS();
 }
 
 TEST compact_reply_only_reuses_the_confirmed_group_revision(void) {

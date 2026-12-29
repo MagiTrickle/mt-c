@@ -14,6 +14,7 @@
 #include "magitrickle/rand.h"
 
 #include "rule_request.h"
+#include "rules_output.h"
 
 /* ---- request body -> models (converters.go equivalents) -------------------- */
 
@@ -265,7 +266,7 @@ static const char *revision_text(uint64_t revision, char text[17]) {
 /* A fresh model starts without a revision. Reusing the exact live group
  * keeps its revision. Batch the initial random seed across one response. */
 static cJSON *groups_json(mt_groups_ctx_t *ctx, bool with_rules, bool compact,
-                          const uint64_t *bases) {
+                          const uint64_t *bases, mt_rows_output_t **rows) {
     cJSON *out = cJSON_CreateObject();
     cJSON *arr = out ? cJSON_AddArrayToObject(out, "groups") : NULL;
     if (!arr) { cJSON_Delete(out); return NULL; }
@@ -279,7 +280,7 @@ static cJSON *groups_json(mt_groups_ctx_t *ctx, bool with_rules, bool compact,
         }
         bool versioned = compact && g->rules_revision;
         bool omit = versioned && bases && bases[i];
-        cJSON *group = mt_group_json(g, with_rules && !omit);
+        cJSON *group = mt_group_output(g, with_rules && !omit, rows);
         char text[17];
         if (!mt_json_append(arr, group) ||
             (versioned && !cJSON_AddStringToObject(group, "rulesRevision", revision_text(g->rules_revision, text))) ||
@@ -293,7 +294,9 @@ static cJSON *groups_json(mt_groups_ctx_t *ctx, bool with_rules, bool compact,
 
 static void handle_get_groups(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     bool with_rules = mt_http_req_query_is_true(req, "with_rules");
-    mt_http_res_write_json(res, 200, groups_json(ud, with_rules, with_rules && compact_rules(req), NULL));
+    mt_rows_output_t *rows = NULL;
+    cJSON *out = groups_json(ud, with_rules, with_rules && compact_rules(req), NULL, &rows);
+    mt_rows_send(res, NULL, 200, out, rows);
 }
 
 static void handle_put_groups(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
@@ -363,7 +366,8 @@ static void handle_put_groups(mt_http_req_t *req, mt_http_res_t *res, void *ud) 
         return;
     }
     mt_err_t save = save_if_requested(ctx, req);
-    cJSON *out = groups_json(ctx, true, compact && save == MT_OK, bases);
+    mt_rows_output_t *rows = NULL;
+    cJSON *out = groups_json(ctx, true, compact && save == MT_OK, bases, &rows);
     free(bases);
     if (save != MT_OK) {
         /* Keep the canonical edit baseline, including new IDs, on disk failure. */
@@ -373,10 +377,20 @@ static void handle_put_groups(mt_http_req_t *req, mt_http_res_t *res, void *ud) 
             cJSON_Delete(out);
             out = NULL;
         }
-        mt_http_res_write_json(res, 500, out);
-        return;
     }
-    mt_http_res_write_json(res, 200, out);
+    mt_rows_send(res, NULL, save == MT_OK ? 200 : 500, out, rows);
+}
+
+static void send_group(mt_http_res_t *res, const mt_group_t *g, bool with_rules) {
+    mt_rows_output_t *rows = NULL;
+    cJSON *out = mt_group_output(g, with_rules, &rows);
+    mt_rows_send(res, NULL, 200, out, rows);
+}
+
+static void send_group_rules(mt_http_res_t *res, const mt_group_t *g) {
+    mt_rows_output_t *rows = NULL;
+    cJSON *out = mt_group_rules_output(g, &rows);
+    mt_rows_send(res, NULL, 200, out, rows);
 }
 
 static void handle_create_group(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
@@ -400,7 +414,7 @@ static void handle_create_group(mt_http_req_t *req, mt_http_res_t *res, void *ud
         mt_http_res_write_error(res, err == MT_ERR_EXIST ? 409 : 500, mt_err_str(err));
         return;
     }
-    mt_http_res_write_json(res, 200, mt_group_json(group, true)); /* still valid: no free on success */
+    send_group(res, group, true);
     maybe_save(ctx, req, res);
 }
 
@@ -409,7 +423,7 @@ static void handle_get_group(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     mt_ruleset_t *rs;
     if (!resolve_group(ctx, req, res, &rs)) { return; }
     bool with_rules = mt_http_req_query_is_true(req, "with_rules");
-    mt_http_res_write_json(res, 200, mt_group_json(mt_ruleset_group(rs), with_rules));
+    send_group(res, mt_ruleset_group(rs), with_rules);
 }
 
 static void handle_put_group(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
@@ -434,7 +448,7 @@ static void handle_put_group(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     }
     err = mt_app_replace_group_contents(ctx->app, rs, built);
     if (err != MT_OK) { mt_http_res_write_error(res, 500, mt_err_str(err)); return; }
-    mt_http_res_write_json(res, 200, mt_group_json(live, true));
+    send_group(res, live, true);
     maybe_save(ctx, req, res);
 }
 
@@ -455,7 +469,7 @@ static void handle_get_rules(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     mt_ruleset_t *rs;
     if (!resolve_group(ctx, req, res, &rs)) { return; }
     const mt_group_t *g = mt_ruleset_group(rs);
-    mt_http_res_write_json(res, 200, mt_group_rules_json(g));
+    send_group_rules(res, g);
 }
 
 static void handle_put_rules(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
@@ -488,7 +502,7 @@ static void handle_put_rules(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     err = mt_app_replace_group_rules(ctx->app, rs, built.rules, built.n_rules);
     if (err != MT_OK) { mt_http_res_write_error(res, 500, mt_err_str(err)); return; }
 
-    mt_http_res_write_json(res, 200, mt_group_rules_json(group));
+    send_group_rules(res, group);
     maybe_save(ctx, req, res);
 }
 

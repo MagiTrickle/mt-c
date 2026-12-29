@@ -154,6 +154,7 @@ NETFILTER_SRCS := \
 API_SRCS := \
     src/api/json.c \
     src/api/rules_json.c \
+    src/api/rules_output.c \
     src/api/httpd.c \
     src/api/auth.c \
     src/api/app.c \

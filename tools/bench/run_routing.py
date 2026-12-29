@@ -62,6 +62,9 @@ def build(tree, binary, journal):
         flags.append("-DLEGACY_SUB_REFRESH")
     if (tree / "src/api/rules_json.c").exists():
         sources.append("src/api/rules_json.c")
+        if (tree / "src/api/rules_output.c").exists():
+            sources.append("src/api/rules_output.c")
+            inputs.append("src/api/rules_output.h")
         inputs.append("src/api/groups.c")
         adapters.append(str(HARNESS.with_name("subscription_request.c")))
     else:
