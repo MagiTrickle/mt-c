@@ -674,6 +674,60 @@ For example, two million editable rows at the no-namespace ratio would
 require 200,000 IPv4 and 100,000 IPv6 networks in one group. The
 in-memory test cannot demonstrate that those kernel sets would fit.
 
+### Two million editable rows on a running router
+
+[router-editable-2m.csv](router-editable-2m.csv) follows the full
+`router` group described above. Generate the same compact file as for
+the [HTTP benchmark](../../http-latency/README.md), copy it to the
+guest and compare SHA-256. Run `magitrickled --check-config FILE` with
+the virtual memory limit in the table. Install the file with the daemon
+stopped. Use disposable guests with the test DNS upstream and ipset
+checks from [the live suite](#router-emulator-measurements-with-editable-rules).
+Each probe here covers 52 UDP and 17 TCP questions, including 21 matches,
+and all 40,000 IPv4 and 20,000 IPv6 permanent prefixes.
+
+* KN-1910 declined the 30,109,166-byte file at the model budget check.
+  This is different from using eight local lists alongside 50,000
+  editable rows, which fits on the same machine.
+* KN-3812 loaded all two million rows. The first daemon save changed
+  the file to 28,641,854 bytes. A priority change under memory pressure
+  was refused. The previous routes and answers survived. After restoring
+  the file, an early restart hit the service deadline. A later upgrade
+  from `74ffcd1` to `5fd02f0` hit the shutdown deadline and required
+  `opkg configure mt-c`. After recovery the process reached HTTP 204,
+  passed the DNS and prefix checks and saved without replacing the file.
+* Repeat the upgrade on a running daemon. Check package status, compare
+  the installed binary and `/proc/PID/exe` with the IPK, check the init
+  script, repeat the probes and compare the configuration SHA-256 and
+  inode across another save. Both `8e80a0e` and `82697a9` upgraded directly
+  in these trials, in 206 and 365 seconds. The latter process high-water
+  mark was 225,332 KiB. Kernel allocations are additional.
+
+Wall times include host scheduling. The QEMU process times include
+other activity in the guest. Load varied substantially between runs.
+The table records individual observations, including failures, and
+does not establish a speedup between package versions.
+
+To check the event stream, open `GET /api/v1/logs/stream`, wait for the
+ready event and a heartbeat, and issue one or three concurrent
+`POST /api/v1/system/config/save` requests. Keep reading the same TCP
+connection until two further heartbeats arrive after all responses.
+Use a client timeout longer than the entire operation. The following
+wall times cover the HTTP saves on KN-3812 with this group.
+
+| Build | Requests | Wall time (s) | Stream |
+| --- | ---: | ---: | --- |
+| `8e80a0e` | 1 | 22.236 | Open, below the 30 s idle deadline |
+| `8e80a0e` | 1 | 62.169 | Closed |
+| `8e80a0e` | 1 | 39.254 | Open |
+| `8e80a0e` | 3 | 92.446 | Open |
+| `82697a9` | 3 | 112.915 | Open |
+
+The intermittent failure depended on whether maintenance preceded
+the writable event. A unit test exercises that order deterministically.
+The last run also preserved the PID, inode and configuration digest.
+An open connection can still have long pauses between heartbeats.
+
 ### Signed WebUI updates and manual storage selection
 
 [router-web-storage.csv](router-web-storage.csv) records two disposable
