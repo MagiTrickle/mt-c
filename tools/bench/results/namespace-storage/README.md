@@ -40,6 +40,15 @@ wrapper and the 20-byte index header. The compiler still rejects oversize
 files. For a 2M run, check the payload against the actual compiled file.
 A 100M run of this tool measures storage requirements only.
 
+| 100M names across 65,521 suffixes | Raw DEFLATE (MiB) | Index (MiB) | First page over 64 MiB ends at |
+| --- | ---: | ---: | ---: |
+| Sequential host numbers | 325.54 | 886.46 | 7,226,368 |
+| 16 hex digits per host | 905.04 | 1,594.34 | 4,016,640 |
+
+These are streaming counts over all 100M generated names for each case.
+Neither shape could be loaded into either guest. Splitting into files
+does not lift the aggregate memory limit.
+
 ## Editable rules and the filesystem
 
 [Editable configuration](editable.csv) uses the normal save and load paths
@@ -77,7 +86,7 @@ For a separate out-of-space test, mount a disposable 128 KiB tmpfs in
 a guest. Run each writer in that empty directory with a fresh target.
 The save must fail. Check that the only remaining file is the original
 empty plaintext seed or a valid gzip member containing the single line
-`configVersion: 0.8.8`. All four cases passed on KN-3812. This checks
+`configVersion: 0.8.8`. All four cases passed on both models. This checks
 replacement and cleanup without filling the guest's real system volume.
 
 [Host codec comparison](codecs.csv) gives a separate estimate of the
@@ -94,6 +103,59 @@ the two fields in columns took 1,807,039 bytes for the scatter fixture.
 The group and subscription YAML took 2,290,566 and 2,251,887 bytes
 respectively. The opt-in gzip setting keeps those other fields and
 allows recovery with a standard decompressor.
+
+## Staging only the changed ranges
+
+[File measurements](parts.csv) cover three consecutive windows of two
+million hex names. `first` is the lower bound of the window, `write` means
+the file differed byte for byte from the preceding generation. These files
+are independent compact indexes. The desktop compiler keeps the original
+cut points in `bounds.txt` even if an individual cut key disappears.
+Leave this file on the build machine.
+
+| First | Changed files | Additional file bytes | Additional index bytes | Peak files (MiB) | Peak indexes (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 8 | 20,968,592 | 36,963,270 | 20.00 | 35.25 |
+| 1 | 1 | 2,621,499 | 4,620,914 | 22.50 | 39.66 |
+| 2 | 2 | 5,242,837 | 9,241,625 | 25.00 | 44.06 |
+
+The peak sums the previous files or indexes and all changed replacements.
+It excludes headers in RAM, the process, filesystem overhead and the
+small config file. The first update deletes host zero and adds host
+2000000 within the first range. The second removes host one from part 1
+and adds host 2000001 in part 2. They have 249,999 and 250,001 names after
+the second update. A widespread change can still require two complete
+generations. Splitting a policy adds one matcher entry per range.
+
+For comparison, distributing the original names by CRC32 of the entire
+lowercase domain modulo the part count needed 38.59, 39.83 and 40.82 MiB
+of indexes for 8, 12 and 16 parts. In the first update two parts changed
+in each case. Reserving the old sizes of those two parts as an estimate
+for their replacements gave 48.23, 46.48 and 45.92 MiB respectively.
+Hashing just the zone and suffix into eight parts gave 35.41 and 44.27
+MiB. This last method puts every key under a single suffix into one
+part for the shared-suffix fixture. To reproduce these estimates, feed
+`generated_keys(2000000, True)` from `namespace-storage.py` into separate
+buckets in the original order. Hash `line[:-1][::-1]` or its bytes after
+the first dot. For each bucket strip newlines and sum the length of
+every record from `compact_pages` plus four bytes per page. The production
+compiler uses ordered ranges.
+
+With the same `bench` and `work` as below, run the three builds on a computer.
+
+```sh
+export SCATTER=1
+"$bench" generate |
+    python3 tools/compile_namespace.py --compact --parts 8 /dev/stdin "$work/parts0"
+for i in 1 2; do
+    "$bench" generate "$i" |
+        python3 tools/compile_namespace.py --compact --previous "$work/parts$((i-1))" /dev/stdin "$work/parts$i"
+done
+for i in 0 1 2; do
+    "$bench" check-parts "$i" "$work/parts$i"/*.mtn
+done
+unset SCATTER
+```
 
 ## Reproducing the indexes
 
