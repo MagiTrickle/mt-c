@@ -2,6 +2,7 @@
 """Standalone format and CLI tests for compile_namespace.py."""
 
 import binascii
+import gzip
 import os
 from pathlib import Path
 import struct
@@ -53,6 +54,84 @@ class CompileNamespaceTest(unittest.TestCase):
             self.assertEqual(previous, key)
             pos += tail
         self.assertEqual(pos, len(payload))
+
+    def read_compact(self):
+        raw = gzip.decompress(self.output.read_bytes())
+        magic, count, size, crc = struct.unpack_from("<8sIII", raw)
+        self.assertEqual(magic, b"MTNSIDX2")
+        body = raw[20:]
+        self.assertEqual(len(body), size)
+        self.assertEqual(binascii.crc32(body), crc)
+        pages, links, names = [], [], []
+        pos = 0
+        while len(names) < count:
+            length = body[pos]
+            stem = body[pos + 1:pos + 1 + length]
+            pos += 1 + length
+            link, = struct.unpack_from("<I", body, pos)
+            links.append(link)
+            pos += 4
+            if link:
+                tails = pages[link - 1]
+            else:
+                n = min(count - len(names), 512)
+                runs = (n + 15) // 16
+                offsets = struct.unpack_from(f"<{runs}I", body, pos)
+                pos += 4 * runs
+                start = pos
+                tails = []
+                for i in range(n):
+                    prefix, size = body[pos:pos + 2]
+                    if not i % 16:
+                        self.assertEqual(prefix, 0)
+                        self.assertEqual(pos - start, offsets[i // 16])
+                    pos += 2
+                    tails.append((tails[-1][:prefix] if prefix else b"") + body[pos:pos + size])
+                    pos += size
+            pages.append(tails)
+            names.extend((stem + t)[::-1] for t in tails)
+        self.assertEqual(count, len(names))
+        self.assertEqual(pos, len(body))
+        return names, links
+
+    def test_compact_only_removes_covered_dot_boundaries(self):
+        names = [b"a", b"a", b"x.a", b"x.y.a", b"-a", b"b.-a", b"_a", b"aa",
+                 b"example.com", b"EXAMPLE.COM", b"x.Example.com", b"badexample.com"]
+        self.source.write_bytes(b"\n".join(names))
+        compiler.compile_index(self.source, self.output, compact=True)
+        self.assertEqual(self.read_compact()[0], sorted(
+            [b"a", b"-a", b"_a", b"aa", b"example.com", b"badexample.com"], key=lambda s: s[::-1]
+        ))
+
+    def test_compact_presorted_references_and_partial_page(self):
+        names = [f"h{i:03d}.{zone}".encode() for zone in "abc" for i in range(512)]
+        names.append(b"x.d")
+        ordered = sorted(names, key=lambda s: s[::-1])
+        self.source.write_bytes(b"\n".join(reversed(names)))
+        compiler.compile_index(self.source, self.output, compact=True)
+        self.assertEqual(self.read_compact(), (ordered, [0, 1, 1, 0]))
+        expected = self.output.read_bytes()
+        with self.assertRaisesRegex(ValueError, "reversed domain order"):
+            compiler.compile_index(self.source, self.output, compact=True, presorted=True)
+        self.assertEqual(self.output.read_bytes(), expected)
+        self.source.write_bytes(b"\n".join(v for name in ordered for v in (name, name.upper())))
+        compiler.compile_index(self.source, self.output, compact=True, presorted=True)
+        self.assertEqual(self.output.read_bytes(), expected)
+        with patch.object(compiler, "DICT_LIMIT", 0):
+            compiler.compile_index(self.source, self.output, compact=True)
+        self.assertEqual(self.read_compact(), (ordered, [0, 0, 0, 0]))
+
+    def test_compact_limits_and_output_preserved(self):
+        self.output.write_bytes(b"old")
+        self.source.write_bytes(b"a\nb\n")
+        for limit in ("MAX_COMPACT_KEYS", "MAX_PAYLOAD"):
+            with patch.object(compiler, limit, 1), self.assertRaises(ValueError):
+                compiler.compile_index(self.source, self.output, compact=True)
+            self.assertEqual(self.output.read_bytes(), b"old")
+        self.source.write_bytes(b"# nothing\n")
+        with self.assertRaisesRegex(ValueError, "no domains"):
+            compiler.compile_index(self.source, self.output, compact=True)
+        self.assertEqual(set(self.directory.iterdir()), {self.source, self.output})
 
     def test_cli_format_comments_case_and_no_final_newline(self):
         data = b" \t# ignore me\r\n\r\nABC.test \r\n  TEST\nabc.Test\nZ.Test"

@@ -56,6 +56,8 @@ func snapshot() map[string]bool {
 
 const zones = 65521
 
+var digits = 7
+
 // Independent suffix check for generated positive and negative expectations.
 // Parse the two trailing labels before .test and reject padding or zone mismatches.
 func expected(name string, lo, hi int, diverse bool) bool {
@@ -72,7 +74,7 @@ func expected(name string, lo, hi int, diverse bool) bool {
 		return false
 	}
 	host := labels[n-3]
-	if len(host) != 8 || host[0] != 'h' {
+	if len(host) < digits+1 || host[0] != 'h' {
 		return false
 	}
 	for _, d := range host[1:] {
@@ -81,7 +83,7 @@ func expected(name string, lo, hi int, diverse bool) bool {
 		}
 	}
 	v, err := strconv.Atoi(host[1:])
-	if err != nil || v < lo || v >= hi {
+	if err != nil || v < lo || v >= hi || host != fmt.Sprintf("h%0*d", digits, v) {
 		return false
 	}
 	if !diverse {
@@ -98,7 +100,12 @@ func main() {
 	check(len(os.Args) == 4 || (len(os.Args) == 5 && os.Args[4] == "--selftest"), "usage: probe PHASE(1..254) FIRST EXCLUSIVE_END [--selftest]")
 	self := len(os.Args) == 5 && os.Args[4] == "--selftest"
 	phase, lo, hi := parse(os.Args[1]), parse(os.Args[2]), parse(os.Args[3])
-	check(phase >= 1 && phase <= 254 && lo >= 0 && hi >= lo && hi <= 10000000, "invalid phase or range")
+	maxID := 9999999
+	if os.Getenv("WIDE") == "1" {
+		digits = 8
+		maxID = 100000000
+	}
+	check(phase >= 1 && phase <= 254 && lo >= 0 && hi >= lo && hi <= maxID+1, "invalid phase or range")
 	profile := os.Getenv("DIVERSE")
 	check(profile == "" || profile == "0" || profile == "1", "DIVERSE must be 0 or 1")
 	diverse := profile == "1"
@@ -108,7 +115,7 @@ func main() {
 		}
 		return "bench.test"
 	}
-	domainFor := func(v int) string { return fmt.Sprintf("h%07d.%s", v, suffix(v)) }
+	domainFor := func(v int) string { return fmt.Sprintf("h%0*d.%s", digits, v, suffix(v)) }
 	selected := func(v int) bool { return v >= lo && v < hi }
 	samples := []sample{}
 	answers := map[string]net.IP{}
@@ -132,20 +139,20 @@ func main() {
 		// Check a deliberately mismatched zone via both snapshot and ipset test.
 		add("h1999999."+suffix(2000000), false)
 	}
-	for _, domain := range []string{"notcontrol.test", "xcontrol.test", suffix(0), "x" + domainFor(1999999), domainFor(0) + ".invalid", "h1999999.test", "h00000000." + suffix(0), domainFor(2000001) + ".invalid"} {
+	for _, domain := range []string{"notcontrol.test", "xcontrol.test", suffix(0), "x" + domainFor(1999999), domainFor(0) + ".invalid", "h1999999.test", "h" + strings.Repeat("0", digits+1) + "." + suffix(0), domainFor(2000001) + ".invalid"} {
 		add(domain, false)
 	}
 	add("www.control.test", true)
-	edges := []int{0, 1, 2, 9, 10, 63, 64, 255, 256, 1023, 1024, 999999, 1000000, 1999998, 1999999, 2000000, 2000001, lo - 1, lo, hi - 1, hi}
+	edges := []int{0, 1, 2, 9, 10, 63, 64, 255, 256, 511, 512, 513, 1023, 1024, 999999, 1000000, 1999998, 1999999, 2000000, 2000001, lo - 1, lo, hi - 1, hi}
 	if diverse {
 		// Same host in a neighboring, otherwise valid zone; repeated zone
 		// numbers at a modulo boundary; and proper suffixes of valid names.
 		edges = append(edges, zones-1, zones, zones+1, 2*zones-1, 2*zones, 2*zones+1)
 		for _, v := range []int{0, 1, zones - 1, zones, zones + 1, 2 * zones, 999999, 1999999, 2000000, lo, hi - 1} {
-			if v < 0 || v > 9999999 {
+			if v < 0 || v > maxID {
 				continue
 			}
-			wrong := fmt.Sprintf("h%07d.%s", v, suffix(v+1))
+			wrong := fmt.Sprintf("h%0*d.%s", digits, v, suffix(v+1))
 			add(wrong, false)
 			add("www."+wrong, false)
 			add(suffix(v), false)
@@ -155,7 +162,7 @@ func main() {
 		}
 	}
 	for _, v := range edges {
-		if v < 0 || v > 9999999 {
+		if v < 0 || v > maxID {
 			continue
 		}
 		host := domainFor(v)
@@ -217,6 +224,13 @@ func main() {
 		fmt.Println("DIVERSE=1 ZONES=65521")
 	}
 	fmt.Printf("PHASE=%d RANGE=[%d,%d) SAMPLES=%d\n", phase, lo, hi, len(samples))
+	// Keep one UDP source port per phase. Creating a socket for every question
+	// can collide with an earlier conntrack entry in the guest. Keep TCP
+	// independent, and surface every transport error without retrying.
+	u := dns.Client{Net: "udp", Timeout: 6 * time.Second}
+	conn, err := u.Dial(target)
+	must(err)
+	defer conn.Close()
 	started := time.Now()
 	hits, ntcp := 0, 0
 	for i, s := range samples {
@@ -228,7 +242,12 @@ func main() {
 		c := dns.Client{Net: proto, Timeout: 6 * time.Second}
 		q := new(dns.Msg)
 		q.SetQuestion(s.name, dns.TypeA)
-		r, _, e := c.Exchange(q, target)
+		var r *dns.Msg
+		if proto == "udp" {
+			r, _, e = u.ExchangeWithConn(q, conn)
+		} else {
+			r, _, e = c.Exchange(q, target)
+		}
 		check(e == nil, "query #%d %s %s: %v", i, proto, s.name, e)
 		check(r.Rcode == dns.RcodeSuccess && len(r.Answer) == 1, "unexpected answer for %s: %v", s.name, r)
 		a, ok := r.Answer[0].(*dns.A)

@@ -1,31 +1,40 @@
 #include "magitrickle/namespace_index.h"
+#include "magitrickle/file_input.h"
+#include "magitrickle/large_alloc.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdatomic.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zlib.h>
 
 enum {
     HEADER_SIZE = 20,
     MAX_KEYS = 2000000,
+    MAX_COMPACT_KEYS = 100000000,
     MAX_PAYLOAD = 64 * 1024 * 1024,
     MAX_NAME = 253,
     RESTART = 16,
+    PAGE_KEYS = 512,
+    PAGE_RUNS = PAGE_KEYS / RESTART,
+    MAX_PAGES = (MAX_COMPACT_KEYS + PAGE_KEYS - 1) / PAGE_KEYS,
 };
 
+_Static_assert(MAX_PAGES >= MAX_KEYS / RESTART, "budget must cover either offset table");
+
 /* One allocation. Keep the file's front-coded keys as-is, adding only one
- * offset per independently decodable run. All fields except refs are
+ * offset per run (flat) or page (compact). All fields except refs are
  * immutable after publication. */
 struct mt_namespace_index {
     atomic_uint refs;
     uint32_t count;
     uint32_t runs;
     uint32_t min_length;
+    bool compact;
     size_t storage;
     const uint8_t *payload;
     uint32_t offsets[];
@@ -34,7 +43,7 @@ struct mt_namespace_index {
 /* Bound all loads together, including partially read files and snapshots
  * still held by readers. Leave room for replacing one maximum-sized set. */
 #define INDEX_BUDGET (2u * (sizeof(mt_namespace_index_t) + MAX_PAYLOAD + \
-                           (MAX_KEYS / RESTART) * sizeof(uint32_t)))
+                           MAX_PAGES * sizeof(uint32_t)))
 static atomic_size_t live_bytes;
 
 static size_t index_budget(void)
@@ -70,116 +79,192 @@ static uint32_t read_le32(const uint8_t *p)
            (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
-/* CRC-32/ISO-HDLC (zlib). A local table avoids shared initialization and
- * a bit-at-a-time loop over the entire list on slow CPUs. */
-static uint32_t payload_crc32(const uint8_t *p, size_t len)
-{
-    uint32_t table[256];
-    for (uint32_t i = 0; i < 256; i++) {
-        uint32_t v = i;
-        for (unsigned j = 0; j < 8; j++) {
-            v = (v >> 1) ^ ((v & 1u) ? UINT32_C(0xedb88320) : 0u);
-        }
-        table[i] = v;
-    }
-    uint32_t crc = UINT32_MAX;
-    for (size_t i = 0; i < len; i++) {
-        crc = (crc >> 8) ^ table[(crc ^ p[i]) & 255u];
-    }
-    return ~crc;
-}
-
 static int compare(const uint8_t *a, size_t na, const uint8_t *b, size_t nb)
 {
     int cmp = memcmp(a, b, na < nb ? na : nb);
     return cmp ? cmp : (na > nb) - (na < nb);
 }
 
-/* Reversed names obey the same label grammar. Save the running label
- * length at each byte so even long common prefixes are validated once. */
+/* A compact page has a common stem, a 1-based reference (zero means
+ * inline), and for inline pages, a LE32 offset per 16-key run followed
+ * by front-coded tails. Only full pages may refer to other full pages.
+ * References always point directly to previously validated inline data. */
+static const uint8_t *page_at(const mt_namespace_index_t *index, uint32_t page)
+{
+    return index->payload + index->offsets[page];
+}
+
+static const uint8_t *page_table(const mt_namespace_index_t *index, const uint8_t *page)
+{
+    uint32_t link = read_le32(page + 1 + page[0]);
+    if (link) { page = page_at(index, link - 1); }
+    return page + 5 + page[0];
+}
+
+/* Compare a stem and the first tail in a run without joining the strings. */
+static int compare_start(const uint8_t *page, const uint8_t *record,
+                         const uint8_t *key, size_t len)
+{
+    size_t stem = page[0];
+    int cmp = memcmp(page + 1, key, len < stem ? len : stem);
+    if (cmp || len <= stem) { return cmp ? cmp : 1; }
+    return compare(record + 2, record[1], key + stem, len - stem);
+}
+
+typedef struct {
+    uint8_t key[MAX_NAME];
+    uint8_t labels[MAX_NAME + 1];
+    size_t length;
+} previous_t;
+
+/* Record the running label length so a long common prefix only needs
+ * validating once, including at the join between a stem and a tail. */
+static bool extend(previous_t *prev, size_t prefix, const uint8_t *part, size_t n)
+{
+    if (prefix + n > MAX_NAME) { return false; }
+    uint8_t label = prev->labels[prefix];
+    for (size_t j = 0; j < n; j++) {
+        uint8_t c = part[j];
+        if (c == '.') {
+            if (!label) { return false; }
+            label = 0;
+        } else {
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                  c == '-' || c == '_') || ++label > 63) { return false; }
+        }
+        prev->key[prefix + j] = c;
+        prev->labels[prefix + j + 1] = label;
+    }
+    prev->length = prefix + n;
+    return true;
+}
+
+/* Shared record grammar for the original index and the inline pages.
+ * A compact page carries run offsets on disk, a flat index builds them. */
+static bool check_records(mt_namespace_index_t *index, previous_t *prev, size_t stem,
+                          uint32_t count, const uint8_t *table, const uint8_t **cursor,
+                          const uint8_t *end)
+{
+    const uint8_t *start = *cursor, *p = start;
+    for (uint32_t i = 0; i < count; i++) {
+        if (end - p < 2) { return false; }
+        if (i % RESTART == 0) {
+            if (p[0]) { return false; }
+            if (table) {
+                uint32_t offset = read_le32(table + sizeof(uint32_t) * (i / RESTART));
+                if (offset != (uint32_t)(p - start)) { return false; }
+            } else {
+                index->offsets[i / RESTART] = (uint32_t)(p - start);
+            }
+        }
+        size_t prefix = stem + p[0], tail = p[1];
+        p += 2;
+        if (!tail || tail > (size_t)(end - p) || prefix > prev->length) { return false; }
+        /* The first key of a compact page is compared before replacing
+         * the previous stem. All other comparisons share prefix bytes. */
+        if (i && compare(prev->key + prefix, prev->length - prefix, p, tail) >= 0) { return false; }
+        if (!extend(prev, prefix, p, tail) || !prev->labels[prev->length]) { return false; }
+        if (prev->length < index->min_length) { index->min_length = (uint32_t)prev->length; }
+        p += tail;
+    }
+    *cursor = p;
+    return true;
+}
+
+/* Reusing a page with the same stem length and final label length preserves
+ * both DNS length constraints and the position of dots at the join. Restore
+ * just its last run to check ordering across the next page boundary. */
+static bool check_reference(previous_t *prev, const uint8_t *source, const uint8_t *table)
+{
+    size_t stem = source[0], label = 0;
+    while (label < stem && source[stem - label] != '.') { label++; }
+    if (prev->labels[stem] != label) { return false; }
+    const uint8_t *data = table + sizeof(uint32_t) * PAGE_RUNS;
+    const uint8_t *p = data + read_le32(data - sizeof(uint32_t));
+    for (unsigned i = 0; i < RESTART; i++) {
+        size_t prefix = stem + p[0], tail = p[1];
+        memcpy(prev->key + prefix, p + 2, tail);
+        prev->length = prefix + tail;
+        p += 2 + tail;
+    }
+    return true;
+}
+
 static bool validate(mt_namespace_index_t *index, size_t size)
 {
-    uint8_t previous[MAX_NAME], labels[MAX_NAME + 1] = {0};
-    size_t pos = 0, prev_len = 0;
+    previous_t prev = {0};
+    const uint8_t *p = index->payload, *end = p + size;
     index->min_length = MAX_NAME;
-    for (uint32_t i = 0; i < index->count; i++) {
-        if (size - pos < 2) { return false; }
-        const uint8_t *record = index->payload + pos;
-        size_t prefix = record[0], tail = record[1];
-        if (i % RESTART == 0) {
-            if (prefix) { return false; }
-            index->offsets[i / RESTART] = (uint32_t)pos;
-        }
-        pos += 2;
-        if (!tail || tail > size - pos || prefix > prev_len || prefix + tail > MAX_NAME) {
+    if (!index->compact) {
+        return check_records(index, &prev, 0, index->count, NULL, &p, end) && p == end;
+    }
+    for (uint32_t i = 0; i < index->runs; i++) {
+        if (end - p < 5 || p[0] >= MAX_NAME || end - p < 5 + p[0]) { return false; }
+        index->offsets[i] = (uint32_t)(p - index->payload);
+        const uint8_t *page = p;
+        size_t stem = *p;
+        p += 1 + stem;
+        uint32_t link = read_le32(p);
+        p += 4;
+        uint32_t count = index->count - i * PAGE_KEYS;
+        if (count > PAGE_KEYS) { count = PAGE_KEYS; }
+        size_t bytes = sizeof(uint32_t) * ((count + RESTART - 1u) / RESTART);
+        const uint8_t *source = NULL;
+        if (link) {
+            if (link > i || count != PAGE_KEYS) { return false; }
+            source = page_at(index, link - 1);
+            if (source[0] != stem || read_le32(source + 1 + stem)) { return false; }
+        } else if (bytes + 2 > (size_t)(end - p)) {
             return false;
         }
-        /* The prefix need not be maximal. Only compare the remaining
-         * bytes, including when checking order across run boundaries. */
-        const uint8_t *suffix = record + 2;
-        if (i && compare(previous + prefix, prev_len - prefix, suffix, tail) >= 0) {
-            return false;
+        const uint8_t *table = source ? source + 5 + stem : p;
+        const uint8_t *first = table + bytes;
+        if (first[1] > (size_t)(end - first - 2)) { return false; }
+        if (i && compare_start(page, first, prev.key, prev.length) <= 0) { return false; }
+        if (!extend(&prev, 0, page + 1, stem)) { return false; }
+        if (source) {
+            if (!check_reference(&prev, source, table)) { return false; }
+        } else {
+            p = first;
+            if (!check_records(index, &prev, stem, count, table, &p, end)) { return false; }
         }
-        uint8_t label = labels[prefix];
-        for (size_t j = 0; j < tail; j++) {
-            uint8_t c = suffix[j];
-            if (c == '.') {
-                if (!label) { return false; }
-                label = 0;
-            } else {
-                if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                      c == '-' || c == '_') || ++label > 63) { return false; }
-            }
-            previous[prefix + j] = c;
-            labels[prefix + j + 1] = label;
-        }
-        if (!label) { return false; }
-        prev_len = prefix + tail;
-        if (prev_len < index->min_length) { index->min_length = (uint32_t)prev_len; }
-        pos += tail;
     }
-    return pos == size;
+    return p == end;
 }
 
-static mt_err_t read_exact(int fd, uint8_t *p, size_t len)
+static mt_err_t read_exact(mt_file_input_t *input, uint8_t *p, size_t len)
 {
-    while (len) {
-        ssize_t n = read(fd, p, len);
-        if (n < 0) {
-            if (errno == EINTR) { continue; }
-            return mt_err_from_errno(errno);
-        }
-        if (!n) { return MT_ERR_PROTO; }
-        p += (size_t)n;
-        len -= (size_t)n;
-    }
-    return MT_OK;
-}
-
-static mt_err_t load_fd(int fd, mt_namespace_index_t **out)
-{
-    struct stat st;
-    if (fstat(fd, &st) < 0) { return mt_err_from_errno(errno); }
-    if (!S_ISREG(st.st_mode)) { return MT_ERR_INVAL; }
-    if (st.st_size < HEADER_SIZE) { return MT_ERR_PROTO; }
-    if (st.st_size > HEADER_SIZE + MAX_PAYLOAD) { return MT_ERR_LIMIT; }
-
-    uint8_t header[HEADER_SIZE];
-    mt_err_t err = read_exact(fd, header, sizeof(header));
+    size_t got;
+    mt_err_t err = mt_file_input_read(input, p, len, &got);
     if (err != MT_OK) { return err; }
-    if (memcmp(header, "MTNSIDX1", 8)) { return MT_ERR_PROTO; }
+    return got == len ? MT_OK : MT_ERR_PROTO;
+}
+
+static mt_err_t load_index(mt_file_input_t *input, off_t length, mt_namespace_index_t **out)
+{
+    uint8_t header[HEADER_SIZE];
+    mt_err_t err = read_exact(input, header, sizeof(header));
+    if (err != MT_OK) { return err; }
+    bool compact = memcmp(header, "MTNSIDX2", 8) == 0;
+    if (!compact && memcmp(header, "MTNSIDX1", 8) != 0) { return MT_ERR_PROTO; }
     uint32_t count = read_le32(header + 8);
     uint32_t size = read_le32(header + 12);
     uint32_t crc = read_le32(header + 16);
-    if (count > MAX_KEYS || size > MAX_PAYLOAD) { return MT_ERR_LIMIT; }
-    if (!count || size < 3u * count || size > (MAX_NAME + 2u) * count ||
-        st.st_size != (off_t)(HEADER_SIZE + size)) { return MT_ERR_PROTO; }
-
-    uint32_t runs = (count + RESTART - 1u) / RESTART;
+    if (count > (compact ? MAX_COMPACT_KEYS : MAX_KEYS) || size > MAX_PAYLOAD) {
+        return MT_ERR_LIMIT;
+    }
+    if (!count || (!input->gzip && length != HEADER_SIZE + (off_t)size)) { return MT_ERR_PROTO; }
+    uint32_t step = compact ? PAGE_KEYS : RESTART;
+    uint32_t runs = (count + step - 1u) / step;
+    if (compact) {
+        if (size < 5u * runs || size > (uint64_t)count * (MAX_NAME + 11u)) { return MT_ERR_PROTO; }
+    } else if (size < 3u * count || size > (MAX_NAME + 2u) * count) {
+        return MT_ERR_PROTO;
+    }
     /* With the limits above the sum fits even on 32-bit targets. */
     size_t storage = sizeof(mt_namespace_index_t) + runs * sizeof(uint32_t) + size;
     if (!reserve_storage(storage)) { return MT_ERR_LIMIT; }
-    mt_namespace_index_t *index = malloc(storage);
+    mt_namespace_index_t *index = mt_large_alloc(storage);
     if (!index) {
         atomic_fetch_sub_explicit(&live_bytes, storage, memory_order_relaxed);
         return MT_ERR_NOMEM;
@@ -188,21 +273,37 @@ static mt_err_t load_fd(int fd, mt_namespace_index_t **out)
     atomic_init(&index->refs, 1);
     index->count = count;
     index->runs = runs;
+    index->compact = compact;
     uint8_t *payload = (uint8_t *)(index->offsets + runs);
     index->payload = payload;
-    err = read_exact(fd, payload, size);
+    err = read_exact(input, payload, size);
     if (err == MT_OK) {
         uint8_t extra;
-        ssize_t n;
-        do { n = read(fd, &extra, 1); } while (n < 0 && errno == EINTR);
-        if (n < 0) { err = mt_err_from_errno(errno); }
-        else if (n || payload_crc32(payload, size) != crc || !validate(index, size)) {
+        size_t got;
+        err = mt_file_input_read(input, &extra, 1, &got);
+        if (err == MT_OK && (got || crc32(0, payload, size) != crc || !validate(index, size))) {
             err = MT_ERR_PROTO;
         }
     }
     if (err != MT_OK) { mt_namespace_index_release(index); return err; }
     *out = index;
     return MT_OK;
+}
+
+static mt_err_t load_file(FILE *file, mt_namespace_index_t **out)
+{
+    struct stat st;
+    if (fstat(fileno(file), &st) < 0) { return mt_err_from_errno(errno); }
+    if (!S_ISREG(st.st_mode)) { return MT_ERR_INVAL; }
+    if (st.st_size < HEADER_SIZE) { return MT_ERR_PROTO; }
+    mt_file_input_t input;
+    mt_err_t err = mt_file_input_begin(&input, file, HEADER_SIZE + MAX_PAYLOAD);
+    if (err != MT_OK) { return err; }
+    /* Leave room for DEFLATE framing on incompressible input. */
+    off_t limit = HEADER_SIZE + MAX_PAYLOAD + (input.gzip ? MAX_PAYLOAD / 64 : 0);
+    err = st.st_size > limit ? MT_ERR_LIMIT : load_index(&input, st.st_size, out);
+    (void)mt_file_input_finish(&input, false); /* load_index checks exact EOF. */
+    return err;
 }
 
 mt_err_t mt_namespace_index_load(const char *path, mt_namespace_index_t **out)
@@ -213,8 +314,14 @@ mt_err_t mt_namespace_index_load(const char *path, mt_namespace_index_t **out)
     /* Don't wait for writers on an accidental FIFO before fstat. */
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) { return mt_err_from_errno(errno); }
-    mt_err_t err = load_fd(fd, out);
-    close(fd);
+    FILE *file = fdopen(fd, "rb");
+    if (!file) {
+        mt_err_t err = mt_err_from_errno(errno);
+        close(fd);
+        return err;
+    }
+    mt_err_t err = load_file(file, out);
+    fclose(file);
     return err;
 }
 
@@ -233,7 +340,7 @@ void mt_namespace_index_release(mt_namespace_index_t *index)
 {
     if (index && atomic_fetch_sub_explicit(&index->refs, 1, memory_order_acq_rel) == 1) {
         size_t storage = index->storage;
-        free(index);
+        mt_large_free(index, storage);
         atomic_fetch_sub_explicit(&live_bytes, storage, memory_order_relaxed);
     }
 }
@@ -243,24 +350,10 @@ size_t mt_namespace_index_count(const mt_namespace_index_t *index)
     return index ? index->count : 0;
 }
 
-/* Find the last restart <= key. The validated payload cannot change during
- * a lookup. Within that run track the number of bytes matching key, so we
- * can skip tails retaining a known mismatch without rebuilding any names. */
-static bool contains(const mt_namespace_index_t *index, const uint8_t *key, size_t len)
+/* Track matching bytes in the selected run to skip known mismatches
+ * without rebuilding any names. */
+static bool scan_run(const uint8_t *p, uint32_t count, const uint8_t *key, size_t len)
 {
-    uint32_t lo = 0, hi = index->runs;
-    while (lo < hi) {
-        uint32_t mid = (lo + hi) / 2;
-        const uint8_t *p = index->payload + index->offsets[mid];
-        int cmp = compare(p + 2, p[1], key, len);
-        if (!cmp) { return true; }
-        if (cmp < 0) { lo = mid + 1; }
-        else { hi = mid; }
-    }
-    if (!lo) { return false; }
-    uint32_t run = lo - 1;
-    const uint8_t *p = index->payload + index->offsets[run];
-    uint32_t count = index->count - run * RESTART;
     size_t matched = 0;
     for (uint32_t i = 0; i < RESTART && i < count; i++) {
         size_t prefix = p[0], tail = p[1];
@@ -277,6 +370,75 @@ static bool contains(const mt_namespace_index_t *index, const uint8_t *key, size
         }
     }
     return false;
+}
+
+static uint32_t page_count(const mt_namespace_index_t *index, uint32_t page)
+{
+    uint32_t n = index->count - page * PAGE_KEYS;
+    return n > PAGE_KEYS ? PAGE_KEYS : n;
+}
+
+/* Find the last page starting at or before key, then do the regular
+ * restart search within its shared tail block. */
+static bool contains_compact(const mt_namespace_index_t *index, const uint8_t *key, size_t len)
+{
+    uint32_t lo = 0, hi = index->runs;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        const uint8_t *page = page_at(index, mid);
+        size_t stem = page[0];
+        int cmp = memcmp(page + 1, key, len < stem ? len : stem);
+        if (!cmp && len > stem) {
+            uint32_t runs = (page_count(index, mid) + RESTART - 1u) / RESTART;
+            const uint8_t *first = page_table(index, page) + sizeof(uint32_t) * runs;
+            cmp = compare(first + 2, first[1], key + stem, len - stem);
+            if (!cmp) { return true; }
+        }
+        if (cmp < 0) { lo = mid + 1; }
+        else { hi = mid; }
+    }
+    if (!lo) { return false; }
+    const uint8_t *page = page_at(index, lo - 1);
+    size_t stem = page[0];
+    if (len <= stem || memcmp(page + 1, key, stem) != 0) { return false; }
+    key += stem;
+    len -= stem;
+    uint32_t count = page_count(index, lo - 1);
+    uint32_t runs = (count + RESTART - 1u) / RESTART;
+    const uint8_t *table = page_table(index, page);
+    const uint8_t *data = table + sizeof(uint32_t) * runs;
+    lo = 1; /* The first run starts below the requested key. */
+    hi = runs;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        const uint8_t *p = data + read_le32(table + sizeof(uint32_t) * mid);
+        int cmp = compare(p + 2, p[1], key, len);
+        if (!cmp) { return true; }
+        if (cmp < 0) { lo = mid + 1; }
+        else { hi = mid; }
+    }
+    uint32_t run = lo - 1;
+    const uint8_t *p = data + read_le32(table + sizeof(uint32_t) * run);
+    return scan_run(p, count - run * RESTART, key, len);
+}
+
+static bool contains(const mt_namespace_index_t *index, const uint8_t *key, size_t len)
+{
+    if (index->compact) { return contains_compact(index, key, len); }
+    uint32_t lo = 0, hi = index->runs;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        const uint8_t *p = index->payload + index->offsets[mid];
+        int cmp = compare(p + 2, p[1], key, len);
+        if (!cmp) { return true; }
+        if (cmp < 0) { lo = mid + 1; }
+        else { hi = mid; }
+    }
+    if (!lo) { return false; }
+    uint32_t run = lo - 1;
+    const uint8_t *p = index->payload + index->offsets[run];
+    uint32_t count = index->count - run * RESTART;
+    return scan_run(p, count, key, len);
 }
 
 bool mt_namespace_index_match(const mt_namespace_index_t *index, const char *name)

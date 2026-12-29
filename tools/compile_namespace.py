@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Compile a plain domain list to a MagiTrickle MTNSIDX1 namespace index."""
+"""Compile a plain domain list to a MagiTrickle namespace index."""
 
 import argparse
 from contextlib import closing, ExitStack
+import gzip
 import heapq
 from itertools import groupby, islice
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import tempfile
 import zlib
@@ -15,6 +17,10 @@ import zlib
 
 HEADER = struct.Struct("<8sIII")
 MAX_KEYS = 2_000_000
+MAX_COMPACT_KEYS = 100_000_000
+PAGE_SIZE = 512
+DICT_LIMIT = 16 * 1024 * 1024
+U32 = struct.Struct("<I")
 MAX_PAYLOAD = 64 * 1024 * 1024
 BLOCK_SIZE = 16
 CHUNK_SIZE = 100_000
@@ -109,15 +115,113 @@ def write_index(keys, output):
     return count, size
 
 
-def compile_index(source, destination):
+def presorted_keys(source):
+    """The producer already sorts by lowercase, byte-reversed domain."""
+    previous = b""
+    for line in read_keys(source):
+        if line < previous:
+            raise ValueError("input is not in reversed domain order")
+        if line != previous:
+            yield line
+            previous = line
+
+
+def uncovered_keys(lines):
+    """Keep ancestors at dot boundaries, only within this one policy."""
+    active = []
+    for line in lines:
+        key = line[:-1]
+        while active and not key.startswith(active[-1]):
+            active.pop()
+        if active and key[len(active[-1])] == ord("."):
+            continue
+        active.append(key)
+        yield key
+
+
+def common_length(a, b):
+    length = 0
+    limit = min(len(a), len(b))
+    while length < limit and a[length] == b[length]:
+        length += 1
+    return length
+
+
+def encode_block(block):
+    # Keep at least one literal byte even when the first key is a prefix.
+    shared = min(len(block[0]) - 1, common_length(block[0], block[-1]))
+    stem = block[0][:shared]
+    starts = bytearray()
+    records = bytearray()
+    previous = b""
+    for i, key in enumerate(block):
+        tail = key[shared:]
+        if i % BLOCK_SIZE:
+            prefix = common_length(previous, tail)
+        else:
+            starts += U32.pack(len(records))
+            prefix = 0
+        records += bytes((prefix, len(tail) - prefix))
+        records += tail[prefix:]
+        previous = tail
+    return stem, bytes(starts + records)
+
+
+def compact_pages(lines):
+    """Emit complete encoded pages, reporting the cumulative logical count."""
+    keys = uncovered_keys(lines)
+    seen = {}
+    count = dictionary_bytes = 0
+    while block := list(islice(keys, PAGE_SIZE)):
+        if count + len(block) > MAX_COMPACT_KEYS:
+            raise ValueError(f"more than {MAX_COMPACT_KEYS} effective domains")
+        stem, body = encode_block(block)
+        # Equal length and final label position mean the same body is
+        # valid at either stem. A reference is always backwards, one hop.
+        signature = (len(stem), stem.rfind(b"."), body)
+        link = seen.get(signature, 0) if len(block) == PAGE_SIZE else 0
+        if not link and len(block) == PAGE_SIZE and dictionary_bytes + len(body) <= DICT_LIMIT:
+            seen[signature] = count // PAGE_SIZE + 1
+            dictionary_bytes += len(body)
+        record = bytes([len(stem)]) + stem + U32.pack(link)
+        if not link:
+            record += body
+        count += len(block)
+        yield count, record
+
+
+def write_compact(lines, output, directory):
+    count = size = crc = 0
+    with tempfile.TemporaryFile(dir=directory) as payload:
+        for count, record in compact_pages(lines):
+            size += len(record)
+            if size > MAX_PAYLOAD:
+                raise ValueError(f"index payload exceeds {MAX_PAYLOAD} bytes before gzip "
+                                 f"at {count} effective domains")
+            payload.write(record)
+            crc = zlib.crc32(record, crc)
+        if not count:
+            raise ValueError("input contains no domains")
+        payload.seek(0)
+        with gzip.GzipFile(filename="", mode="wb", fileobj=output, compresslevel=6, mtime=0) as archive:
+            archive.write(HEADER.pack(b"MTNSIDX2", count, size, crc))
+            shutil.copyfileobj(payload, archive)
+    return count, size
+
+
+def compile_index(source, destination, *, compact=False, presorted=False):
     if destination.exists() and source.samefile(destination):
         raise ValueError("input and output must be different files")
     with tempfile.TemporaryDirectory(dir=destination.parent) as work:
         directory = Path(work)
         candidate = directory / "index.mtn"
         with source.open("rb") as src, candidate.open("wb") as dst:
-            with closing(sorted_keys(src, directory)) as keys:
-                count, size = write_index(keys, dst)
+            ordered = presorted_keys(src) if presorted else sorted_keys(src, directory)
+            with closing(ordered) as keys:
+                if compact:
+                    count, size = write_compact(keys, dst, directory)
+                else:
+                    count, size = write_index(keys, dst)
         os.replace(candidate, destination)
     return count, size
 
@@ -126,12 +230,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, help="one ASCII domain per line, # comments allowed")
     parser.add_argument("output", type=Path, help="destination .mtn file")
+    parser.add_argument("--compact", action="store_true",
+                        help="use gzip and shared blocks, remove covered subdomains (MTNSIDX2)")
+    parser.add_argument("--presorted", action="store_true",
+                        help="verify already sorted input (lowercase, byte-reversed order)")
     args = parser.parse_args()
     try:
-        count, size = compile_index(args.input, args.output)
+        count, size = compile_index(args.input, args.output, compact=args.compact, presorted=args.presorted)
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    print(f"{count} unique domains, {size} payload bytes")
+    if args.compact:
+        resident = size + 4 * ((count + PAGE_SIZE - 1) // PAGE_SIZE)
+        file_size = args.output.stat().st_size
+        print(f"{count} effective domains, {size} payload bytes, {file_size} file bytes")
+        print(f"Two equal versions: {2 * file_size} file bytes, "
+              f"{2 * resident} index bytes in RAM plus overhead")
+    else:
+        print(f"{count} unique domains, {size} payload bytes")
 
 
 if __name__ == "__main__":

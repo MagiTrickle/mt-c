@@ -38,11 +38,18 @@ jobs:
         working-directory: src/backend-c
         run: |
           python3 -B ../../tools/test_compile_namespace.py
+          python3 -B ../../tools/bench/tests/test_namespace_storage.py
           make -j"$(nproc)" CFLAGS_EXTRA=-Werror bench_namespace_list
           export DIVERSE=1
           build/host/bench-namespace-list generate > "$RUNNER_TEMP/names.txt"
           python3 ../../tools/compile_namespace.py "$RUNNER_TEMP/names.txt" "$RUNNER_TEMP/large.mtn"
           build/host/bench-namespace-list check "$RUNNER_TEMP/large.mtn"
+          python3 ../../tools/compile_namespace.py --compact "$RUNNER_TEMP/names.txt" "$RUNNER_TEMP/pages.mtn"
+          build/host/bench-namespace-list check "$RUNNER_TEMP/pages.mtn"
+          unset DIVERSE
+          export COUNT=2000001
+          build/host/bench-namespace-list sorted | python3 ../../tools/compile_namespace.py --presorted --compact /dev/stdin "$RUNNER_TEMP/shared.mtn"
+          build/host/bench-namespace-list check "$RUNNER_TEMP/shared.mtn"
       - name: Check platform payload isolation
         if: matrix.task == 'build-test'
         run: |

@@ -6,6 +6,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #include "magitrickle/namespace_index.h"
 #include "magitrickle/rulesnap.h"
@@ -33,10 +34,11 @@ static void put32(uint8_t *dest, uint32_t n)
 }
 
 /* Recompute CRC even for malformed data to exercise the structural checks. */
-static mt_err_t load_records(const uint8_t *records, size_t len, uint32_t count,
+static mt_err_t load_version(const uint8_t *records, size_t len, uint32_t count, bool compact,
                              mt_namespace_index_t **out)
 {
     uint8_t bytes[4096] = "MTNSIDX1";
+    if (compact) { bytes[7] = '2'; }
     if (len > sizeof(bytes) - 20) { return MT_ERR_IO; }
     put32(bytes + 8, count);
     put32(bytes + 12, (uint32_t)len);
@@ -50,6 +52,112 @@ static mt_err_t load_records(const uint8_t *records, size_t len, uint32_t count,
     put32(bytes + 16, ~crc);
     memcpy(bytes + 20, records, len);
     return load_bytes(bytes, len + 20, out);
+}
+
+static mt_err_t load_records(const uint8_t *records, size_t len, uint32_t count,
+                             mt_namespace_index_t **out)
+{
+    return load_version(records, len, count, false, out);
+}
+
+TEST large_namespace_generations_remain_independent(void)
+{
+    /* Exercise the separate, page-backed allocation path on both success
+     * and failed validation while a previous generation is still live. */
+    enum { KEYS = 32768, SIZE = KEYS * 7 };
+    uint8_t *bytes = calloc(1, 20 + SIZE);
+    ASSERT(bytes);
+    memcpy(bytes, "MTNSIDX1", 8);
+    put32(bytes + 8, KEYS);
+    put32(bytes + 12, SIZE);
+    for (unsigned i = 0; i < KEYS; i++) {
+        uint8_t *record = bytes + 20 + 7 * i;
+        record[1] = 5;
+        unsigned value = i;
+        for (unsigned j = 0; j < 5; j++) {
+            record[6 - j] = (uint8_t)('0' + value % 10);
+            value /= 10;
+        }
+    }
+    put32(bytes + 16, (uint32_t)crc32(0, bytes + 20, SIZE));
+    mt_namespace_index_t *first, *second;
+    ASSERT_EQ(MT_OK, load_bytes(bytes, 20 + SIZE, &first));
+    ASSERT_EQ(MT_OK, load_bytes(bytes, 20 + SIZE, &second));
+    mt_namespace_index_release(first);
+    bytes[16] ^= 1;
+    ASSERT_EQ(MT_ERR_PROTO, load_bytes(bytes, 20 + SIZE, &first));
+    ASSERT(!first);
+    free(bytes);
+    ASSERT(mt_namespace_index_match(second, "00000"));
+    ASSERT(mt_namespace_index_match(second, "sub.76723"));
+    ASSERT_FALSE(mt_namespace_index_match(second, "86723"));
+    mt_namespace_index_release(second);
+    PASS();
+}
+
+TEST compact_pages_roundtrip_and_validation(void)
+{
+    /* 000.a ... 115.a (reversed three-digit suffixes 000 through 511),
+     * then the exact same 512 tails at b. and c., with a short last page. */
+    uint8_t rows[4096] = {2, 'a', '.'};
+    size_t table = 7, pos = table + 32 * 4;
+    for (unsigned i = 0; i < 512; i++) {
+        if (i % 16 == 0) { put32(rows + table + 4 * (i / 16), i * 5); }
+        rows[pos++] = 0;
+        rows[pos++] = 3;
+        rows[pos++] = (uint8_t)('0' + i / 100);
+        rows[pos++] = (uint8_t)('0' + i / 10 % 10);
+        rows[pos++] = (uint8_t)('0' + i % 10);
+    }
+    const size_t second = pos, third = pos + 7;
+    memcpy(rows + second, "\2b.\1\0\0\0", 7);
+    memcpy(rows + third, "\2c.\1\0\0\0", 7);
+    pos += 14;
+    const size_t last = pos;
+    memcpy(rows + pos, "\2d.\0\0\0\0\0\0\0\0\0\1z", 14);
+    pos += 14;
+    mt_namespace_index_t *idx;
+    ASSERT_EQ(MT_OK, load_version(rows, pos, 1537, true, &idx));
+    ASSERT_EQ(1537u, mt_namespace_index_count(idx));
+    for (unsigned i = 0; i < 1000; i++) {
+        char name[32];
+        for (char c = 'a'; c <= 'c'; c++) {
+            snprintf(name, sizeof(name), "www.%u%u%u.%c", i % 10, i / 10 % 10, i / 100, c);
+            ASSERT_EQ(i < 512, mt_namespace_index_match(idx, name + 4));
+            ASSERT_EQ(i < 512, mt_namespace_index_match(idx, name));
+            name[3] = 'x';
+            ASSERT_FALSE(mt_namespace_index_match(idx, name));
+        }
+    }
+    ASSERT(mt_namespace_index_match(idx, "WwW.Z.D"));
+    ASSERT_FALSE(mt_namespace_index_match(idx, "d"));
+    ASSERT_FALSE(mt_namespace_index_match(idx, "000.d"));
+    mt_namespace_index_release(idx);
+    ASSERT_EQ(MT_ERR_LIMIT, load_version(rows, pos, 100000001u, true, &idx));
+    ASSERT_EQ(MT_ERR_PROTO, load_version(rows, pos - 1, 1537, true, &idx));
+    ASSERT_EQ(MT_ERR_PROTO, load_version(rows, pos, 1536, true, &idx));
+    ASSERT_EQ(MT_ERR_PROTO, load_version(rows, last, 1535, true, &idx));
+#define INVALID_BYTE(offset, value) do { \
+    uint8_t old = rows[offset]; rows[offset] = (value); \
+    ASSERT_EQ(MT_ERR_PROTO, load_version(rows, pos, 1537, true, &idx)); \
+    ASSERT(!idx); rows[offset] = old; \
+} while (0)
+    INVALID_BYTE(0, 254);               /* stem exceeds DNS length */
+    INVALID_BYTE(1, '.');               /* empty label */
+    INVALID_BYTE(3, 1);                 /* self reference */
+    INVALID_BYTE(table, 1);             /* first offset */
+    INVALID_BYTE(table + 31 * 4, 9);    /* wrong last restart offset */
+    INVALID_BYTE(table + 32 * 4, 1);    /* prefix on a restart */
+    INVALID_BYTE(table + 32 * 4 + 2, '.'); /* consecutive dots across join */
+    INVALID_BYTE(second + 1, 'a');      /* duplicate page */
+    INVALID_BYTE(second + 1, 'z');      /* out of order before next page */
+    INVALID_BYTE(second + 2, 'x');      /* incompatible label length */
+    INVALID_BYTE(second + 3, 3);        /* forward reference */
+    INVALID_BYTE(third + 3, 2);         /* chain of references */
+    INVALID_BYTE(last + 3, 1);          /* partial page cannot refer */
+    INVALID_BYTE(last + 12, 2);         /* truncated last record */
+#undef INVALID_BYTE
+    PASS();
 }
 
 TEST namespace_boundaries(void)
@@ -208,7 +316,7 @@ TEST malformed_file(void)
     ASSERT_EQ(MT_ERR_PROTO, load_bytes(fixture, sizeof(fixture), &index));
     uint8_t data[sizeof(fixture) - 1];
     memcpy(data, fixture, sizeof(data));
-    data[7] = '2';
+    data[7] = '3';
     ASSERT_EQ(MT_ERR_PROTO, load_bytes(data, sizeof(data), &index));
     memcpy(data, fixture, sizeof(data));
     data[sizeof(data) - 1] = 'g'; /* well-formed, wrong checksum */
@@ -340,6 +448,8 @@ int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(namespace_boundaries);
+    RUN_TEST(compact_pages_roundtrip_and_validation);
+    RUN_TEST(large_namespace_generations_remain_independent);
     RUN_TEST(namespace_snapshot_ownership_and_priority);
     RUN_TEST(namespace_list_identifiers);
     RUN_TEST(full_and_partial_runs);

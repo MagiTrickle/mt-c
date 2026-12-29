@@ -1,4 +1,4 @@
-/* Immutable MTNSIDX1 namespace set. A successful load returns one owned
+/* Immutable MTNSIDX1 or MTNSIDX2 namespace set. A successful load returns one owned
  * reference to a fully checked, resident copy. No file access during lookup. */
 #ifndef MAGITRICKLE_NAMESPACE_INDEX_H
 #define MAGITRICKLE_NAMESPACE_INDEX_H

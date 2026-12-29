@@ -1,7 +1,9 @@
 /* Compile with make bench_namespace_list. Feed "generate" output to
  * tools/compile_namespace.py, then run "check FILE" on the target.
  * Optional starting offset 1 exercises a one-rule change on reload.
- * DIVERSE=1 selects 65,521 distinct suffixes in both modes. */
+ * DIVERSE=1 selects 65,521 distinct suffixes in both modes.
+ * An explicit COUNT uses eight digits. "sorted" streams the single-zone
+ * fixture in compiler order so large tests need no plaintext staging. */
 #include "magitrickle/rulesnap.h"
 
 #include <stdio.h>
@@ -14,7 +16,8 @@
     fprintf(stderr, "failed at line %d: %s\n", __LINE__, #expr); exit(1); \
 } } while (0)
 
-enum { COUNT = 2000000 };
+static unsigned count = 2000000;
+static int width = 7;
 
 static double seconds(void)
 {
@@ -28,14 +31,27 @@ static bool diverse;
 static int name_for(char *name, size_t capacity, unsigned i)
 {
     if (diverse) {
-        return snprintf(name, capacity, "www.h%07u.zone%05u.test", i, i % 65521u);
+        return snprintf(name, capacity, "www.h%0*u.zone%05u.test", width, i, i % 65521u);
     }
-    return snprintf(name, capacity, "www.h%07u.bench.test", i);
+    return snprintf(name, capacity, "www.h%0*u.bench.test", width, i);
+}
+
+static void emit_sorted(unsigned first, unsigned value, unsigned place)
+{
+    if (place == 100000000u) {
+        /* 100000000 starts with eight zeros after byte reversal. */
+        if (!value && first + count > place) { CHECK(puts("h100000000.bench.test") >= 0); }
+        if (value >= first) { CHECK(printf("h%08u.bench.test\n", value) > 0); }
+        return;
+    }
+    for (unsigned d = 0; d < 10 && value < first + count; d++, value += place) {
+        emit_sorted(first, value, place * 10u);
+    }
 }
 
 static void generate(unsigned first)
 {
-    for (unsigned i = first; i < first + COUNT; i++) {
+    for (unsigned i = first; i < first + count; i++) {
         char name[64];
         int n = name_for(name, sizeof(name), i);
         CHECK(n > 4 && (size_t)n < sizeof(name));
@@ -54,7 +70,7 @@ static void check_file(const char *path, unsigned first)
     mt_config_t config = {.groups = groups, .n_groups = 1};
     double start = seconds();
     CHECK(mt_namespace_index_load(path, &rule.namespace_index) == MT_OK);
-    CHECK(mt_namespace_index_count(rule.namespace_index) == COUNT);
+    CHECK(mt_namespace_index_count(rule.namespace_index) == count);
     mt_ruleset_snapshot_t *snap = mt_ruleset_snapshot_build(&config);
     CHECK(snap && snap->n_groups == 1);
     /* Release the model before querying the production snapshot. */
@@ -62,9 +78,9 @@ static void check_file(const char *path, unsigned first)
     rule.namespace_index = NULL;
     mt_matcher_t *matcher = snap->groups[0]->matcher;
     double loaded = seconds();
-    printf("validated and published %d keys in %.3f s\n", COUNT, loaded - start);
+    printf("validated and published %u keys in %.3f s\n", count, loaded - start);
     fflush(stdout);
-    for (unsigned i = first; i < first + COUNT; i++) {
+    for (unsigned i = first; i < first + count; i++) {
         char name[64];
         int n = name_for(name, sizeof(name), i);
         CHECK(n > 4 && (size_t)n < sizeof(name));
@@ -77,22 +93,70 @@ static void check_file(const char *path, unsigned first)
     double done = seconds();
     struct rusage usage;
     CHECK(getrusage(RUSAGE_SELF, &usage) == 0);
-    printf("PASS first=%u hits=%d subdomains=%d misses=%d lookup_s=%.3f peak_kib=%ld\n",
-           first, COUNT, COUNT / 100, COUNT, done - loaded, usage.ru_maxrss);
+    printf("PASS first=%u hits=%u subdomains=%u misses=%u lookup_s=%.3f peak_kib=%ld\n",
+           first, count, (count + 99) / 100, count, done - loaded, usage.ru_maxrss);
     mt_ruleset_snapshot_free(snap);
+}
+
+/* Compare the two real loaders on a plain corpus. Prefixing x might
+ * itself produce another real domain, so use the flat index as oracle. */
+static void compare_files(const char *flat, const char *packed)
+{
+    mt_namespace_index_t *a, *b;
+    CHECK(mt_namespace_index_load(flat, &a) == MT_OK);
+    CHECK(mt_namespace_index_load(packed, &b) == MT_OK);
+    char name[320];
+    unsigned names = 0, near_hits = 0;
+    while (fgets(name + 4, 256, stdin)) {
+        size_t n = strcspn(name + 4, "\r\n");
+        CHECK(n && n <= 253);
+        name[4 + n] = '\0';
+        memcpy(name, "www.", 4);
+        CHECK(mt_namespace_index_match(a, name + 4) && mt_namespace_index_match(b, name + 4));
+        CHECK(mt_namespace_index_match(a, name) && mt_namespace_index_match(b, name));
+        name[3] = 'x';
+        bool hit = mt_namespace_index_match(a, name + 3);
+        CHECK(hit == mt_namespace_index_match(b, name + 3));
+        if (hit) { near_hits++; }
+        memcpy(name + 4 + n, ".invalid", 9);
+        CHECK(mt_namespace_index_match(a, name + 4) == mt_namespace_index_match(b, name + 4));
+        names++;
+    }
+    CHECK(feof(stdin) && !ferror(stdin) && names);
+    printf("PASS names=%u near_hits=%u flat=%zu compact=%zu\n",
+           names, near_hits, mt_namespace_index_count(a), mt_namespace_index_count(b));
+    mt_namespace_index_release(a);
+    mt_namespace_index_release(b);
 }
 
 int main(int argc, char **argv)
 {
+    if (argc == 4 && !strcmp(argv[1], "compare")) {
+        compare_files(argv[2], argv[3]);
+        return 0;
+    }
     const char *shape = getenv("DIVERSE");
     diverse = shape && !strcmp(shape, "1");
+    const char *limit = getenv("COUNT");
+    if (limit) {
+        char *end;
+        unsigned long parsed = strtoul(limit, &end, 10);
+        if (!parsed || *end || parsed > 100000000ul) { return 2; }
+        count = (unsigned)parsed;
+        width = 8;
+    }
     if (argc < 2) { return 2; }
-    bool generate_mode = !strcmp(argv[1], "generate");
+    bool sorted = !strcmp(argv[1], "sorted");
+    if (sorted && (diverse || !limit)) { return 2; }
+    bool generate_mode = sorted || !strcmp(argv[1], "generate");
     if (!generate_mode && strcmp(argv[1], "check")) { return 2; }
     int base = generate_mode ? 2 : 3;
     if (argc != base && (argc != base + 1 || strcmp(argv[base], "1"))) { return 2; }
     unsigned first = argc == base ? 0u : 1u;
-    if (generate_mode) { generate(first); }
+    if (sorted) {
+        emit_sorted(first, 0, 1);
+        CHECK(fflush(stdout) == 0);
+    } else if (generate_mode) { generate(first); }
     else { check_file(argv[2], first); }
     return 0;
 }

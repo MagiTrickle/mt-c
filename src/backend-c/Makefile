@@ -118,7 +118,7 @@ CONFIG_SRCS := \
     src/config/duration.c \
     src/config/id.c \
     src/config/models.c src/config/profiles.c src/config/hosts_models.c \
-    src/util/file_input.c \
+    src/util/file_input.c src/platform/large_alloc.c \
     src/config/yaml_scalar.c \
     src/config/yaml_load.c \
     src/config/yaml_save.c \
