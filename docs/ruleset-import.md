@@ -18,20 +18,18 @@ does **not** create new configurable rule types. mt-c retains the existing
 
 `HOST`, `HOST-SUFFIX`, `HOST-KEYWORD` and `IP6-CIDR` are accepted aliases.
 
-Keyword and source wildcard records map to the **existing `wildcard`** rule
-type, rather than adding keyword/domain-wildcard types. `DOMAIN-KEYWORD,openai`
-is converted to a wildcard equivalent to `*openai*` at runtime. Since mt-c's
-legacy Go-compatible wildcard implementation interprets `.` as any byte and
-compares case-sensitively, imported source records use a small, **runtime-only**
-`@mtc:` pattern marker selecting literal-dot, ASCII case-insensitive glob
-matching. The importer escapes any keyword `*`, `?`, or backslash so they
-stay literal. This marker is never persisted or exposed as a configurable
-rule type. Original user-entered wildcard rules still use the unchanged
-Go-compatible implementation.
+Keyword and source wildcard records map to the existing `wildcard` rule
+type. For example, `DOMAIN-KEYWORD,openai` becomes a runtime pattern
+equivalent to `*openai*`. Both manually entered and imported wildcards
+treat the dot literally. Manual patterns are case-sensitive and treat
+backslashes literally. Imported patterns use a runtime-only `@mtc:`
+marker for ASCII case folding and backslash escaping. The importer
+escapes any keyword `*`, `?` or backslash to keep it literal. An escaped
+operator stays literal even if the DNS presentation name itself contains
+a backslash. The marker is never persisted as a separate rule type.
 
-Neither imported keyword nor source wildcard invokes PCRE2. Among typed
-records, only `DOMAIN-REGEX` uses the regex engine; bare rules retain their
-existing type inference.
+Only `DOMAIN-REGEX` among typed records invokes PCRE2. Bare rules retain
+their existing type inference.
 
 ## Source identity and user overrides
 
@@ -44,9 +42,9 @@ If an imported keyword's type is manually overridden to `namespace`, its
 runtime value is `openai`, not `*openai*`. The WebUI displays the imported
 keyword as `*openai*` when its effective type is `wildcard`.
 
-This changes neither the persisted schema nor the public six-type enum;
-older versions still cannot be assumed to understand typed canonical source
-lines in an exported subscription cache.
+Typed import preserves the subscription schema. Local compiled lists are
+only available to user groups. Older versions might not understand typed
+canonical source lines in an exported subscription cache.
 
 ## Supported text source and validation
 

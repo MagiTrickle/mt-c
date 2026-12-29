@@ -270,6 +270,7 @@ port verbatim). C-verify: DIFF corpus (see regex plan in
 - User groups can reference administrator-installed compiled files.
   `domain-list` matches only exact, case-sensitive names. `namespace-list`
   accepts ASCII case-insensitive names and their dot-boundary subdomains.
+  A dot escaped within a DNS label cannot begin a matching suffix.
   Reject a file of the wrong kind before publishing the group. The journal
   selects an ordinary exact rule, then an ordinary namespace, then the
   first matching list in group order, then wildcard and regex in their

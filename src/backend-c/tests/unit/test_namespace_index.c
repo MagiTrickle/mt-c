@@ -312,6 +312,10 @@ TEST namespace_boundaries(void)
     ASSERT(mt_namespace_index_match(index, "deep.sub.EXAMPLE.foo.com"));
     ASSERT(mt_namespace_index_match(index, "Example.com"));
     ASSERT(mt_namespace_index_match(index, "WwW.EXaMpLE.Com"));
+    ASSERT_FALSE(mt_namespace_index_match(index, "fake\\.example.com"));
+    ASSERT(mt_namespace_index_match(index, "fake\\\\.example.com"));
+    ASSERT_FALSE(mt_namespace_index_match(index, "fake\\\\\\.EXAMPLE.com"));
+    ASSERT(mt_namespace_index_match(index, "a\\.b.foo.com"));
     ASSERT_FALSE(mt_namespace_index_match(index, "xEXAMPLE.COM"));
     ASSERT_FALSE(mt_namespace_index_match(index, "xfoo.com"));
     ASSERT_FALSE(mt_namespace_index_match(index, "foo.com."));

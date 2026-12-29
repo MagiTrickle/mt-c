@@ -95,13 +95,16 @@ static bool domain_wildcard_match(const char *pattern, const char *domain)
         if (*pattern == '*') {
             star = pattern++;
             retry = domain;
-        } else if (*pattern == '?' ||
-                   (unsigned char)*pattern == fold_ascii((unsigned char)*domain)) {
-            pattern++;
-            domain++;
         } else if (*pattern == '\\' && pattern[1] != '\0' &&
                    (unsigned char)pattern[1] == fold_ascii((unsigned char)*domain)) {
             pattern += 2;
+            domain++;
+        } else if (*pattern == '?' ||
+                   ((*pattern != '\\' || pattern[1] == '\0') &&
+                    (unsigned char)*pattern == fold_ascii((unsigned char)*domain))) {
+            /* A nonterminal escape cannot match a backslash in the
+             * presentation name and leave its '*' or '?' as an operator. */
+            pattern++;
             domain++;
         } else if (star) {
             pattern = star + 1;

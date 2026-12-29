@@ -510,6 +510,17 @@ bool mt_namespace_index_in_range(const mt_namespace_index_t *index,
     return memcmp(prefix, index->lower, n) >= 0 && memcmp(prefix, index->upper, n) <= 0;
 }
 
+/* Dots inside a wire label are escaped in DNS presentation names. An
+ * even number of preceding backslashes still leaves a real separator. */
+static bool label_start(const char *name, size_t pos)
+{
+    if (!pos) { return true; }
+    if (name[pos - 1] != '.') { return false; }
+    size_t start = pos - 1;
+    while (start && name[start - 1] == '\\') { start--; }
+    return (pos - 1 - start) % 2 == 0;
+}
+
 bool mt_namespace_index_match(const mt_namespace_index_t *index, const char *name)
 {
     if (!index || !name) { return false; }
@@ -528,7 +539,7 @@ bool mt_namespace_index_match(const mt_namespace_index_t *index, const char *nam
          * may change case while preserving the name (DNS 0x20 encoding). */
         uint8_t c = (uint8_t)name[pos];
         key[i] = c >= 'A' && c <= 'Z' ? (uint8_t)(c + ('a' - 'A')) : c;
-        if (i + 1 >= index->min_length && (!pos || name[pos - 1] == '.') &&
+        if (i + 1 >= index->min_length && label_start(name, pos) &&
             contains(index, key, i + 1)) {
             return true;
         }

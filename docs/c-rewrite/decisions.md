@@ -6001,3 +6001,17 @@ The exact and namespace indexes and the order of local lists are unchanged.
 The measurement notes in [rule types](../../tools/bench/results/rule-types/README.md)
 include generated masks and masks constructed from real domain names.
 A common tail shared by every mask can still require a full scan.
+
+## Escapes in compiled suffixes and typed wildcard sources
+
+A literal dot inside a DNS label is escaped in the presentation name.
+For a compiled namespace suffix, the preceding dot must be a real label
+separator. Count the backslashes before it to distinguish an escaped dot
+from a genuine separator following a literal backslash. Preserve the
+ordinary namespace matcher and its historical byte comparisons.
+
+An imported keyword can contain a literal star or question mark. The
+importer escapes it. Consume that escape and the following byte together
+even when matching a name with its own presentation escapes. Previously
+the first backslash could match by itself, turning the next byte into a
+wildcard. Manual masks still treat backslashes as literal bytes.

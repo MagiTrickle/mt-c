@@ -203,6 +203,13 @@ TEST wildcard_imported_literals(void)
     ASSERT_FALSE(m1(MT_RULE_WILDCARD, "@mtc:ab*bc", "abc"));
     ASSERT(m1(MT_RULE_WILDCARD, "@mtc:AB\\*cd", "ab*CD"));
     ASSERT_FALSE(m1(MT_RULE_WILDCARD, "@mtc:AB\\*cd", "abXYZcd"));
+    ASSERT(m1(MT_RULE_WILDCARD, "@mtc:*a\\*b*", "xA*B.test"));
+    ASSERT(m1(MT_RULE_WILDCARD, "@mtc:*a\\?b*", "xA?B.test"));
+    ASSERT(m1(MT_RULE_WILDCARD, "@mtc:*a\\\\b*", "xA\\B.test"));
+    ASSERT_FALSE(m1(MT_RULE_WILDCARD, "@mtc:*a\\*b*", "xA\\.B.test"));
+    ASSERT_FALSE(m1(MT_RULE_WILDCARD, "@mtc:*a\\?b*", "xA\\.B.test"));
+    ASSERT_FALSE(m1(MT_RULE_WILDCARD, "@mtc:*a\\\\b*", "xA\\\\B.test"));
+    ASSERT(m1(MT_RULE_WILDCARD, "@mtc:*trailing\\", "TRAILING\\"));
     ASSERT(m1(MT_RULE_WILDCARD, "AB\\*cd", "AB\\xyzcd"));
     ASSERT_FALSE(m1(MT_RULE_WILDCARD, "AB\\*cd", "ab\\xyzcd"));
     PASS();
