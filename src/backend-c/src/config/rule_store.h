@@ -18,5 +18,7 @@ typedef mt_err_t (*mt_store_header_fn)(void *ctx, const char *yaml, size_t lengt
 mt_err_t mt_store_read(FILE *file, mt_store_header_fn parse, void *ctx,
                        const mt_config_t *active, bool *require_snapshot_reuse);
 mt_err_t mt_store_write(gzFile out, const mt_config_t *cfg, const void *yaml, size_t length);
+/* Borrow the stream just after a verified MT_STORE_MAGIC. */
+bool mt_store_matches(FILE *body, const mt_config_t *cfg, const void *yaml, size_t length);
 
 #endif

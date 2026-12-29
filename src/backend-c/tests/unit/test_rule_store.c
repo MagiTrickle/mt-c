@@ -349,6 +349,100 @@ TEST compact_large_fields_truncation_and_failed_save_preserve_original(void)
     PASS();
 }
 
+TEST compact_save_compares_the_entire_decoded_stream_before_writing(void)
+{
+    char dir[] = "/tmp/mt-unchanged-XXXXXX", path[128], other[128];
+    ASSERT(mkdtemp(dir));
+    snprintf(path, sizeof(path), "%s/config.yaml", dir);
+    snprintf(other, sizeof(other), "%s/other", dir);
+    const char *text = "configVersion: 0.8\ngroups: [{id: aabbccdd, name: g, rules: []}]\n"
+        "subscriptions: [{id: abcdefab, overrides: [], rules: ["
+        "{id: '12121212', type: domain, rule: old.test, enable: true}]}]\n";
+    mt_config_t cfg, loaded;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, mt_config_load_buffer(&cfg, text, strlen(text)));
+    char large[18001];
+    memset(large, 'x', sizeof(large) - 1);
+    large[sizeof(large) - 1] = '\0';
+    mt_rule_t *rule = mt_rule_new_fields("crosses blocks", MT_RULE_DOMAIN, large);
+    ASSERT(rule);
+    ASSERT_EQ(MT_OK, mt_group_add_rule(cfg.groups[0], rule));
+    ASSERT_EQ(MT_OK, mt_config_export_file(&cfg, MT_CONFIG_VERSION, path, MT_CONFIG_COMPACT));
+    struct stat saved, after;
+    ASSERT_EQ(0, stat(path, &saved));
+    ASSERT_EQ(MT_OK, mt_config_save_file(&cfg, MT_CONFIG_VERSION, path));
+    ASSERT_EQ(0, stat(path, &after));
+    ASSERT_EQ(saved.st_ino, after.st_ino);
+    /* A late difference after a long common prefix must be saved. */
+    ASSERT_EQ(MT_OK, mt_sub_rule_detach(&cfg.subscriptions[0]->rules[0]));
+    cfg.subscriptions[0]->rules[0]->id.b[2] = 0xa7;
+    ASSERT_EQ(MT_OK, mt_config_save_file(&cfg, MT_CONFIG_VERSION, path));
+    ASSERT_EQ(0, stat(path, &after));
+    ASSERT(saved.st_ino != after.st_ino);
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&loaded));
+    ASSERT_EQ(MT_OK, mt_config_load_file(&loaded, path));
+    ASSERT_EQ(0xa7, loaded.subscriptions[0]->rules[0]->id.b[2]);
+    mt_config_clear(&loaded);
+
+    /* An intact payload with a broken trailer, trailing bytes or a second
+     * name must not be treated as an unchanged private file. */
+    for (unsigned i = 0; i < 4; i++) {
+        ASSERT_EQ(0, stat(path, &saved));
+        if (i == 0) { ASSERT_EQ(0, truncate(path, saved.st_size - 1)); }
+        if (i == 1) {
+            FILE *fp = fopen(path, "ab"); ASSERT(fp);
+            ASSERT_EQ('x', fputc('x', fp));
+            ASSERT_EQ(0, fclose(fp));
+        }
+        if (i == 2) { ASSERT_EQ(0, link(path, other)); }
+        if (i == 3) { ASSERT_EQ(0, chmod(path, 0644)); }
+        ASSERT_EQ(MT_OK, mt_config_save_file(&cfg, MT_CONFIG_VERSION, path));
+        ASSERT_EQ(0, stat(path, &after));
+        ASSERT(saved.st_ino != after.st_ino);
+        ASSERT_EQ(0600, after.st_mode & 0777);
+        ASSERT_EQ(MT_OK, mt_config_init_defaults(&loaded));
+        ASSERT_EQ(MT_OK, mt_config_load_file(&loaded, path));
+        mt_config_clear(&loaded);
+    }
+    mt_config_clear(&cfg);
+    ASSERT_EQ(0, unlink(other));
+    ASSERT_EQ(0, unlink(path));
+    ASSERT_EQ(0, rmdir(dir));
+    PASS();
+}
+
+TEST compact_noop_and_existing_export_do_not_need_free_space(void)
+{
+    char dir[] = "/tmp/mt-noop-XXXXXX", path[128], link_path[128];
+    ASSERT(mkdtemp(dir));
+    snprintf(path, sizeof(path), "%s/config.yaml", dir);
+    snprintf(link_path, sizeof(link_path), "%s/link", dir);
+    mt_config_t cfg;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, mt_config_export_file(&cfg, MT_CONFIG_VERSION, path, MT_CONFIG_COMPACT));
+    ASSERT_EQ(0, symlink("missing", link_path));
+    pid_t child = fork();
+    ASSERT(child >= 0);
+    if (!child) {
+        struct rlimit limit = {0, 0};
+        if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &limit)) { _exit(2); }
+        if (mt_config_export_file(&cfg, MT_CONFIG_VERSION, path, MT_CONFIG_YAML) != MT_ERR_EXIST) { _exit(3); }
+        if (mt_config_export_file(&cfg, MT_CONFIG_VERSION, link_path, MT_CONFIG_COMPACT) != MT_ERR_EXIST) { _exit(4); }
+        if (mt_config_save_file(&cfg, MT_CONFIG_VERSION, path) != MT_OK) { _exit(5); }
+        cfg.app.http_web.host.port++;
+        _exit(mt_config_save_file(&cfg, MT_CONFIG_VERSION, path) == MT_OK ? 6 : 0);
+    }
+    int status;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT(WIFEXITED(status));
+    ASSERT_EQ(0, WEXITSTATUS(status));
+    mt_config_clear(&cfg);
+    ASSERT_EQ(0, unlink(link_path));
+    ASSERT_EQ(0, unlink(path));
+    ASSERT_EQ(0, rmdir(dir));
+    PASS();
+}
+
 TEST large_id_check_covers_zero_repeated_halves_and_bucket_boundaries(void)
 {
     const size_t n = 131073;
@@ -393,5 +487,7 @@ int main(int argc, char **argv)
     RUN_TEST(large_id_check_covers_zero_repeated_halves_and_bucket_boundaries);
     RUN_TEST(compact_roundtrip_preserves_order_ids_flags_and_override_semantics);
     RUN_TEST(compact_large_fields_truncation_and_failed_save_preserve_original);
+    RUN_TEST(compact_save_compares_the_entire_decoded_stream_before_writing);
+    RUN_TEST(compact_noop_and_existing_export_do_not_need_free_space);
     GREATEST_MAIN_END();
 }
