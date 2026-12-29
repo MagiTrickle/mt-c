@@ -329,3 +329,90 @@ The number of possible domain matches does not predict how many IPs can
 be held concurrently. The kernel set, DNS cache, TTLs and live traffic
 constrain that separately. The tests do not represent 100M separate
 editable rules, simultaneous connections, or automatic subscription fetches.
+
+### Large unchanged lists and range updates
+
+Use the scatter fixture for phases 91–113. An older build loaded the
+single 2M file on KN-1910 but could not allocate a second copy on HUP.
+Phase 92 checked that the original still worked. With byte-verified reuse,
+phase 94 started a new daemon and phase 95 reloaded the unchanged list.
+The KN-1910 process grew from 40,412 to 40,540 KiB RSS. KN-3812 grew from
+43,864 to 43,932 KiB. Phases 96 and 97 rejected an over-budget candidate
+and a truncated gzip member. Phase 98 reloaded the restored version.
+Phases 111–113 exercised individual rule editing, bulk replacement,
+config import, save and a restart using the same list. Each completed
+phase checked 225 fresh addresses over UDP and TCP.
+
+[Range staging and memory](reuse.csv) records a second run with eight
+ordered files in one group. Run `sync` before each `df -k /opt` sample.
+The baseline is free space before installing range files. Staged and
+verified columns measure usage above that baseline, including filesystem
+metadata. The rejected attempt has no committed staging measurement.
+
+| Phase | Change | Shared files | KN-1910 staged KiB | KN-3812 staged KiB |
+| ---: | --- | ---: | ---: | ---: |
+| 100 | Initial load | 0 | 19,924 | 19,936 |
+| 101 | Unchanged HUP | 8 | 19,920 | 19,928 |
+| 102 | Change one file | 7 | 22,364 | 22,380 |
+| 103 | Reject missing second file | | | |
+| 104 | Change two files | 6 | 24,944 | 24,956 |
+| 105 | Unchanged HUP | 8 | 19,940 | 19,944 |
+| 106 | Restart after cleanup | 0 | 19,936 | 19,944 |
+
+The two-file update left 16,044 KiB free on KN-1910. A separate attempt
+to stage a second full scatter file left only 1,156 KiB after sync.
+That is too little headroom for reliable package maintenance. Both
+routers passed 4,020,000 checks of the updated eight-file generation
+in the production matcher. With the pinned WebUI, decoding a live compact
+group response on the host, editing metadata and serializing the result
+preserved all eight IDs and filenames. This exercises the data model.
+The browser has no list compiler or upload control.
+
+### Reducing range lookups
+
+[Router timing samples](router-ranges.csv) compare the matcher before
+and after the range check in `3294dcf`. Compile 100,000 scatter names
+both as a single file and with `--parts 8`. Run the matching
+`check` or `check-parts 0` command with `SCATTER=1 COUNT=100000`.
+The queries cover 100,000 hits, 100,000 misses and 1,000 child names
+in each run. Alternate version order over eight pairs per layout.
+
+| Model | Files | Baseline CPU s | Filtered CPU s | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| KN-1910 | 1 | 14.875 | 14.985 | 3/8 |
+| KN-1910 | 8 | 49.565 | 22.340 | 6/8 |
+| KN-3812 | 1 | 7.720 | 8.795 | 3/8 |
+| KN-3812 | 8 | 16.635 | 8.950 | 7/8 |
+
+These are medians of host CPU time charged to the entire QEMU process,
+sampled from `/proc/PID/stat` between the validated snapshot and the
+final assertion. Guest services and delivery of the SSH markers contribute
+noise. The single-file case bypasses the range test and showed no
+repeatable speedup. This experiment excludes DNS and kernel updates.
+
+### Package upgrades with installed data
+
+On both models, start with 0.9.4-1 and a compatible plaintext config.
+Install the matching IPK from [the first build](https://github.com/MagiTrickle/mt-c/actions/runs/52473791968)
+using opkg. Only after upgrading, switch to gzip and the synthetic
+100M file. Phase 114 checks that setup. Upgrade again using
+[the second build](https://github.com/MagiTrickle/mt-c/actions/runs/52480774053)
+and repeat in phase 115. Verify the installed version, fresh PID,
+daemon and init hashes, unchanged config and list checksums, and HTTP
+204 from the Unix status hook. Opkg returned success while warning
+about a separate `config.yaml-opkg` conffile. Both active files retained
+their original bytes. This checks local package installation.
+
+A separate manual start of the first build after the switch to gzip on
+KN-1910 exceeded its old 60 s wait. The original process then returned
+204 on recheck. On another run loading the 2M scatter file, the Unix API
+took about 71 s to appear. Both observations can explain a failed
+postinst with a healthy process later. They cannot establish why a
+particular physical router timed out.
+
+Phases 120–124 cold-start the 100M file, reload it, switch to the next
+generation, reject truncation and reload the restored file. Phase 130
+injects a 70 s sleep before exec in an isolated copy of the package
+start path. A first KN-3812 attempt with a 120 s startup budget timed
+out on a busy emulator. The same daemon later returned 204. A retry
+succeeded. The KN-1910 test passed with the 180 s startup budget.
