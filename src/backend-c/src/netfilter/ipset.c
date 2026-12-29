@@ -329,7 +329,9 @@ static mt_err_t create_staging(mt_ipset_t *r, const char *live, char *owned,
         if (permanent > params.maxelem) {
             MT_ERROR("ipset %s: %zu permanent entries exceed maxelem %u",
                      live, permanent, params.maxelem);
-            return MT_ERR_LIMIT;
+            /* Match IPSET_ERR_HASH_FULL from ADD. MT_ERR_LIMIT would
+             * report a saturated fetch queue on asynchronous sync. */
+            return MT_ERR_SYS;
         }
     }
     for (unsigned attempt = 0; attempt < 16; attempt++) {

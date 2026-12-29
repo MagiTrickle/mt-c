@@ -238,8 +238,8 @@ TEST permanent_overflow_rejected_after_normalization(void) {
     mt_ipset_entry6_t b[] = {entry6(2, 0), entry6(3, 0)};
     size_t before, after;
     (void)mt_fake_ipset_nl_calls(f, &before);
-    ASSERT_EQ(MT_ERR_LIMIT, mt_ipset_replace(set, a, 2, b, 1));
-    ASSERT_EQ(MT_ERR_LIMIT, mt_ipset_replace(set, a, 1, b, 2));
+    ASSERT_EQ(MT_ERR_SYS, mt_ipset_replace(set, a, 2, b, 1));
+    ASSERT_EQ(MT_ERR_SYS, mt_ipset_replace(set, a, 1, b, 2));
     const fake_ipset_call_t *calls = mt_fake_ipset_nl_calls(f, &after);
     for (size_t i = before; i < after; i++) {
         ASSERT(calls[i].kind != FAKE_IPSET_CALL_ADD && calls[i].kind != FAKE_IPSET_CALL_SWAP);
@@ -383,11 +383,11 @@ TEST real_kernel_referenced_sets_ttl_and_failed_fill(void) {
     ASSERT_EQ(MT_OK, mt_ipset_add4(set, a.subnet, NULL));
     ASSERT_EQ(MT_OK, mt_ipset_add6(set, b.subnet, NULL));
     mt_ipset_entry4_t too_many[] = {entry4(2, 0), entry4(3, 0)};
-    ASSERT_EQ(MT_ERR_LIMIT, mt_ipset_replace(set, too_many, 2, &b, 1));
+    ASSERT_EQ(MT_ERR_SYS, mt_ipset_replace(set, too_many, 2, &b, 1));
     CHECK_CALL(expect_live(set, 1, 1));
     ASSERT(!set->staging4[0] && !set->staging6[0]);
     mt_ipset_entry6_t too_many6[] = {entry6(2, 0), entry6(3, 0)};
-    ASSERT_EQ(MT_ERR_LIMIT, mt_ipset_replace(set, too_many, 1, too_many6, 2));
+    ASSERT_EQ(MT_ERR_SYS, mt_ipset_replace(set, too_many, 1, too_many6, 2));
     CHECK_CALL(expect_live(set, 1, 1));
     ASSERT(!set->staging4[0] && !set->staging6[0]);
     /* A timed address can still overflow at ADD time. */

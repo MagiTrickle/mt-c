@@ -5956,8 +5956,10 @@ During a full refresh, compare the number of unique permanent networks to
 the live set's reported `maxelem` for that address family. Perform this
 after normalizing prefix aliases, resolving duplicate timeouts and
 preserving longer-lived entries. A proven overflow now returns
-`MT_ERR_LIMIT` and logs the actual count and capacity before sending any
-ADD. The existing sets and kernel parameters remain intact. Timed entries
+`MT_ERR_SYS`, as the kernel's hash-full ADD did, and logs the actual
+count and capacity before sending any ADD. This preserves HTTP 500 on
+subscription sync. HTTP 503 still indicates queue saturation. The
+existing sets and kernel parameters remain intact. Timed entries
 may expire during staging, so the kernel still decides borderline cases.
 Unit tests exercise both families, implicit host masks and timed entries.
 The isolated netns test also forces a failing real batch ADD directly.
