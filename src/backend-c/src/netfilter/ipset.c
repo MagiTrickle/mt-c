@@ -312,11 +312,26 @@ static mt_err_t refresh_compare(mt_ipset_t *r, refresh_family_t *f) {
     return err;
 }
 
-static mt_err_t create_staging(mt_ipset_t *r, const char *live, char *owned, uint8_t iplen) {
+static mt_err_t create_staging(mt_ipset_t *r, const char *live, char *owned,
+                               const refresh_family_t *f) {
+    uint8_t iplen = f->iplen;
     mt_ipset_params_t params;
     mt_err_t err = r->nl->ops->describe(r->nl, live, &params);
     if (err != MT_OK) { return err; }
     if (params.family != (iplen == 4 ? AF_INET : AF_INET6)) { return MT_ERR_STATE; }
+    /* Aliases were merged by refresh_put. Timed entries can expire while
+     * staging, so only permanent rows prove that a fill cannot succeed. */
+    if (f->n > params.maxelem) {
+        size_t permanent = 0;
+        for (size_t i = 0; i < f->n; i++) {
+            if (!f->entries[i].deadline) { permanent++; }
+        }
+        if (permanent > params.maxelem) {
+            MT_ERROR("ipset %s: %zu permanent entries exceed maxelem %u",
+                     live, permanent, params.maxelem);
+            return MT_ERR_LIMIT;
+        }
+    }
     for (unsigned attempt = 0; attempt < 16; attempt++) {
         uint8_t nonce[12]; char name[MT_IPSET_NAME_SIZE] = {0};
         err = mt_random_bytes(nonce, sizeof(nonce));
@@ -392,8 +407,8 @@ mt_err_t mt_ipset_replace(mt_ipset_t *r, const mt_ipset_entry4_t *entries4, size
     }
     if (err == MT_OK) { err = refresh_compare(r, &v4); }
     if (err == MT_OK) { err = refresh_compare(r, &v6); }
-    if (err == MT_OK && v4.changed) { err = create_staging(r, r->name4, r->staging4, 4); }
-    if (err == MT_OK && v6.changed) { err = create_staging(r, r->name6, r->staging6, 16); }
+    if (err == MT_OK && v4.changed) { err = create_staging(r, r->name4, r->staging4, &v4); }
+    if (err == MT_OK && v6.changed) { err = create_staging(r, r->name6, r->staging6, &v6); }
     if (err == MT_OK && v4.changed) { err = fill_staging(r, &v4, r->staging4); }
     if (err == MT_OK && v6.changed) { err = fill_staging(r, &v6, r->staging6); }
     /* No live mutation above this line, including when the second family

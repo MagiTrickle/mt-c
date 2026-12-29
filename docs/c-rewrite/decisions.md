@@ -5946,3 +5946,15 @@ writable event cannot extend a stall. Keep the existing timeout while
 waiting for an asynchronous callback, keep-alive reset, streaming deadlines
 and disconnect behavior. The socketpair test drives repeated blocked and
 successful writes on a deferred response and verifies the armed timer.
+
+## Reject a permanent ipset overflow before filling a staging set
+
+During a full refresh, compare the number of unique permanent networks to
+the live set's reported `maxelem` for that address family. Perform this
+after normalizing prefix aliases, resolving duplicate timeouts and
+preserving longer-lived entries. A proven overflow now returns
+`MT_ERR_LIMIT` and logs the actual count and capacity before sending any
+ADD. The existing sets and kernel parameters remain intact. Timed entries
+may expire during staging, so the kernel still decides borderline cases.
+Unit tests exercise both families, implicit host masks and timed entries.
+The isolated netns test also forces a failing real batch ADD directly.

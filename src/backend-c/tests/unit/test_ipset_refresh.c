@@ -227,6 +227,41 @@ TEST zero_monotonic_time_is_valid_and_names_respect_kernel_bound(void) {
     PASS();
 }
 
+TEST permanent_overflow_rejected_after_normalization(void) {
+    mt_fake_ipset_nl_t *f; mt_ipset_t *set = setup(&f); ASSERT(set);
+    mt_ipset_params_t p = {.type = "hash:net", .family = AF_INET, .default_timeout = 300,
+                            .hashsize = 1024, .maxelem = 1};
+    ASSERT_EQ(MT_OK, mt_fake_ipset_nl_set_params(f, "live_4", &p));
+    p.family = AF_INET6;
+    ASSERT_EQ(MT_OK, mt_fake_ipset_nl_set_params(f, "live_6", &p));
+    mt_ipset_entry4_t a[] = {entry4(2, 0), entry4(3, 0)};
+    mt_ipset_entry6_t b[] = {entry6(2, 0), entry6(3, 0)};
+    size_t before, after;
+    (void)mt_fake_ipset_nl_calls(f, &before);
+    ASSERT_EQ(MT_ERR_LIMIT, mt_ipset_replace(set, a, 2, b, 1));
+    ASSERT_EQ(MT_ERR_LIMIT, mt_ipset_replace(set, a, 1, b, 2));
+    const fake_ipset_call_t *calls = mt_fake_ipset_nl_calls(f, &after);
+    for (size_t i = before; i < after; i++) {
+        ASSERT(calls[i].kind != FAKE_IPSET_CALL_ADD && calls[i].kind != FAKE_IPSET_CALL_SWAP);
+    }
+    ASSERT_EQ(2u, mt_fake_ipset_nl_set_count(f));
+    CHECK_CALL(expect_live(set, 1, 1));
+
+    /* Explicit and implicit host prefixes occupy a single slot. */
+    a[1] = a[0]; a[1].subnet.cidr = 0;
+    b[1] = b[0]; b[1].subnet.cidr = 0;
+    ASSERT_EQ(MT_OK, mt_ipset_replace(set, a, 2, b, 2));
+    CHECK_CALL(expect_live(set, 2, 2));
+    /* Expiring rows may disappear during staging. Leave them to the
+     * transport, which can accept or reject a live ADD at that time. */
+    a[1] = entry4(3, 30);
+    mt_fake_ipset_nl_fail_next(f, FAKE_IPSET_CALL_ADD, MT_ERR_IO);
+    ASSERT_EQ(MT_ERR_IO, mt_ipset_replace(set, a, 2, b, 1));
+    CHECK_CALL(expect_live(set, 2, 2));
+    mt_ipset_free(set); PASS();
+}
+
+
 TEST empty_refresh_replaces_both_sets_without_destroying_live_names(void) {
     mt_fake_ipset_nl_t *f; mt_ipset_t *set = setup(&f); ASSERT(set);
     ASSERT_EQ(MT_OK, mt_ipset_replace(set, NULL, 0, NULL, 0));
@@ -331,6 +366,15 @@ TEST real_kernel_referenced_sets_ttl_and_failed_fill(void) {
     ASSERT_EQ(MT_OK, mt_ipset_disable(set));
     /* A real kernel maxelem rejection occurs within a two-row ADD batch. */
     original.maxelem = 1;
+    const char *scratch = "mts_batch_check_4";
+    ASSERT_EQ(MT_OK, nl->ops->create_exclusive(nl, scratch, &original));
+    mt_ipset_staging_entry_t batch[] = {
+        {.address = {192, 0, 2, 1}, .cidr = 32},
+        {.address = {192, 0, 2, 2}, .cidr = 32},
+    };
+    ASSERT(nl->ops->add_permanent(nl, scratch, 4, batch, 2) != MT_OK);
+    ASSERT_EQ(MT_OK, nl->ops->destroy(nl, scratch));
+    /* Static overflows are rejected before the first ADD. */
     ASSERT_EQ(MT_OK, nl->ops->create_exclusive(nl, "mt_swap_it_4", &original));
     original.family = AF_INET6;
     ASSERT_EQ(MT_OK, nl->ops->create_exclusive(nl, "mt_swap_it_6", &original));
@@ -339,11 +383,16 @@ TEST real_kernel_referenced_sets_ttl_and_failed_fill(void) {
     ASSERT_EQ(MT_OK, mt_ipset_add4(set, a.subnet, NULL));
     ASSERT_EQ(MT_OK, mt_ipset_add6(set, b.subnet, NULL));
     mt_ipset_entry4_t too_many[] = {entry4(2, 0), entry4(3, 0)};
-    ASSERT(mt_ipset_replace(set, too_many, 2, &b, 1) != MT_OK);
+    ASSERT_EQ(MT_ERR_LIMIT, mt_ipset_replace(set, too_many, 2, &b, 1));
     CHECK_CALL(expect_live(set, 1, 1));
     ASSERT(!set->staging4[0] && !set->staging6[0]);
     mt_ipset_entry6_t too_many6[] = {entry6(2, 0), entry6(3, 0)};
-    ASSERT(mt_ipset_replace(set, too_many, 1, too_many6, 2) != MT_OK);
+    ASSERT_EQ(MT_ERR_LIMIT, mt_ipset_replace(set, too_many, 1, too_many6, 2));
+    CHECK_CALL(expect_live(set, 1, 1));
+    ASSERT(!set->staging4[0] && !set->staging6[0]);
+    /* A timed address can still overflow at ADD time. */
+    too_many[1] = entry4(3, 60);
+    ASSERT(mt_ipset_replace(set, too_many, 2, &b, 1) != MT_OK);
     CHECK_CALL(expect_live(set, 1, 1));
     ASSERT(!set->staging4[0] && !set->staging6[0]);
     ASSERT_EQ(MT_OK, mt_ipset_disable(set)); mt_ipset_free(set);
@@ -362,6 +411,7 @@ int main(int argc, char **argv) {
     RUN_TEST(staging_uses_remaining_ttl_and_never_turns_expired_dns_into_permanent);
     RUN_TEST(retained_permanent_and_longer_ttls_need_no_staging);
     RUN_TEST(zero_monotonic_time_is_valid_and_names_respect_kernel_bound);
+    RUN_TEST(permanent_overflow_rejected_after_normalization);
     RUN_TEST(empty_refresh_replaces_both_sets_without_destroying_live_names);
     RUN_TEST(large_refresh_counts_bound_live_changes_to_two_swaps);
     RUN_TEST(batch_partial_failure_keeps_live_sets_and_retry_rechecks_expiry);
