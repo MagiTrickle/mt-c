@@ -5828,3 +5828,33 @@ The source and deployment channel must be trusted independently.
 
 See [operator notes](../namespace-lists.md) and
 [emulator checks](../../tools/bench/results/namespace-list-2m/README.md).
+
+## Compressed local storage and exact sharing of namespace blocks
+
+The config path and logical YAML stay unchanged. A regular config file already
+encoded as a single gzip member retains gzip on save. Plain files, new files,
+buffer serialization, JSON, portable settings and downloaded subscriptions
+keep their previous encoding. This is opt-in. The operator must decompress the
+file before starting an older daemon. A single atomic file avoids a window
+where the YAML could reference a partially updated group or subscription.
+Decode directly into libyaml and verify the checksum and end of stream before
+overlay. The limit of 64 MiB of decoded YAML applies to both gzip reads and
+writes. Compression does not remove any editable rule objects from RAM.
+
+The local namespace compiler also accepts an explicit compact mode. It prunes
+subdomains covered by a parent in the very same list, then groups the sorted
+keys in pages of 512. A page may reuse a previous inline page's identical
+tail records when its common stem has the same length and the same final
+label length. This permits an exact set with up to 100 million effective
+names only when the decoded index fits the existing 64 MiB payload limit
+and the process budget. The flat format retains its two-million-key limit.
+Both use immutable resident data, including for cache reconciliation. No
+filesystem access, decompression or probabilistic decision occurs on a DNS
+lookup. Old and new data coexist during replacement. Each index allocation
+of at least 128 KiB uses a private anonymous mapping. The last reader
+releases it directly to the kernel. This prevents glibc's adaptive mmap
+threshold from leaving the previous generation on the heap after reload.
+The mapping contains verified bytes independently of the original file.
+
+See [operator notes](../namespace-lists.md) and
+[storage measurements](../../tools/bench/results/namespace-storage/README.md).
