@@ -283,6 +283,40 @@ TEST new_rule_cannot_take_a_later_survivors_id(void) {
     mt_subscription_free(sub); PASS();
 }
 
+TEST packed_refresh_repairs_ids_without_mutating_or_leaking_shared_rows(void) {
+    const char *source = "kept.test,duplicate.test,zero.test";
+    mt_subscription_t *sub = mt_subscription_new(); ASSERT(sub);
+    sub->overrides_present = true;
+    ASSERT_EQ(MT_OK, mt_sub_parse_fetched_rules(source, &sub->rules, &sub->n_rules, NULL));
+    ASSERT_EQ(3u, sub->n_rules);
+    mt_id_t kept = sub->rules[0]->id;
+    sub->rules[1]->id = kept;
+    sub->rules[2]->id = (mt_id_t){0};
+    for (int fail = 1; fail >= 0; fail--) {
+        mt_sub_rule_t **fresh = NULL; size_t n; bool changed;
+        ASSERT_EQ(MT_OK, mt_sub_parse_fetched_rules(source, &fresh, &n, NULL));
+        entropy_mode = fail;
+        mt_err_t err = mt_sub_prepare_refresh(sub, fresh, n, &changed);
+        entropy_mode = 0;
+        ASSERT_EQ(fail ? MT_ERR_SYS : MT_OK, err);
+        ASSERT(mt_id_equal(kept, sub->rules[0]->id));
+        ASSERT(mt_id_equal(kept, sub->rules[1]->id));
+        ASSERT(mt_id_is_zero(sub->rules[2]->id));
+        if (!fail) {
+            ASSERT(changed && fresh[0] == sub->rules[0]);
+            for (size_t i = 1; i < n; i++) {
+                ASSERT(fresh[i] != sub->rules[i]);
+                ASSERT(!mt_id_is_zero(fresh[i]->id) && !mt_id_equal(fresh[i]->id, kept));
+            }
+            ASSERT(!mt_id_equal(fresh[1]->id, fresh[2]->id));
+        }
+        mt_sub_rules_free(fresh, n);
+        for (size_t i = 0; i < sub->n_rules; i++) { ASSERT(!sub->rules[i]->extra_refs); }
+    }
+    mt_subscription_free(sub);
+    PASS();
+}
+
 TEST lookup_binary_keys_growth_and_first_value_wins(void) {
     mt_lookup_t map = {0};
     ASSERT(!mt_lookup_get(&map, NULL, 0, NULL));
@@ -324,6 +358,7 @@ int main(int argc, char **argv) {
     RUN_TEST(mixed_comma_line_cancellation_interrupts_before_later_errors);
     RUN_TEST(refresh_preserves_first_existing_and_repairs_duplicate_ids);
     RUN_TEST(new_rule_cannot_take_a_later_survivors_id);
+    RUN_TEST(packed_refresh_repairs_ids_without_mutating_or_leaking_shared_rows);
     RUN_TEST(reordered_refresh_indexes_source_positions_in_sparse_legacy_lists);
     RUN_TEST(lookup_binary_keys_growth_and_first_value_wins);
     GREATEST_MAIN_END();

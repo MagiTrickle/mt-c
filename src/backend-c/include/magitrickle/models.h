@@ -87,7 +87,7 @@ typedef struct mt_sub_rule {
     char *rule;
     char *type;
     bool enable;
-    bool inline_fields; /* persisted cache rows detach before mutation */
+    bool inline_fields; /* packed cache or fetch row, detach before editing strings */
     uint16_t extra_refs; /* loop-owned once published */
 } mt_sub_rule_t;
 
@@ -228,6 +228,9 @@ mt_err_t mt_group_collect_rule_ids(const mt_group_t *group, mt_id_set_t *ids, bo
 mt_err_t mt_group_check_rule_ids(const mt_group_t *group);
 
 mt_sub_rule_t *mt_sub_rule_new(void);
+/* Non-NULL type and text. The returned row owns immutable strings and
+ * may be initialized with an ID and enable flag before publication. */
+mt_sub_rule_t *mt_cached_rule_new(const char *type, const char *text);
 void mt_sub_rule_free(mt_sub_rule_t *r);
 /* A compact update shares unchanged rows. Detach a row before mutating it. */
 mt_err_t mt_sub_rule_detach(mt_sub_rule_t **slot);

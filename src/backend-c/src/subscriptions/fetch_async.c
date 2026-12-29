@@ -98,7 +98,9 @@ static void *fetch_worker(void *ud) {
                 if (j->hosts_done) {
                     j->err = memchr(j->body, '\0', j->len) ? MT_ERR_PROTO :
                         mt_hosts_parse(j->body, &j->hosts, &j->n_rules, &f->stopping);
-                } else { j->err = mt_sub_parse_rules_cancel(j->body, &j->rules, &j->n_rules, &f->stopping); }
+                } else {
+                    j->err = mt_sub_parse_fetched_rules(j->body, &j->rules, &j->n_rules, &f->stopping);
+                }
             } else if (j->err != MT_ERR_CANCELED && j->err != MT_ERR_LIMIT) {
                 j->err = MT_ERR_UPSTREAM;
             }

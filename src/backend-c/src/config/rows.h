@@ -11,7 +11,6 @@
 enum { MT_ROW_TYPES = 9 };
 extern char *const mt_row_types[MT_ROW_TYPES];
 unsigned char mt_row_type_code(const char *type);
-mt_sub_rule_t *mt_cached_rule_new(const char *type, const char *text);
 
 /* Models grown one row at a time always start with an empty vector. */
 mt_err_t mt_config_grow_array(void ***array, size_t count);

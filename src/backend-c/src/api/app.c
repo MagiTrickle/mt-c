@@ -1202,7 +1202,7 @@ static mt_err_t apply_subscription_rules(mt_app_t *app, mt_subscription_t *sub,
 static mt_err_t apply_subscription_body(mt_app_t *app, mt_subscription_t *sub, int64_t now,
                                         const char *url, const char *body, bool *changed) {
     mt_sub_rule_t **rules = NULL; size_t n = 0;
-    mt_err_t err = mt_sub_parse_rules(body, &rules, &n);
+    mt_err_t err = mt_sub_parse_fetched_rules(body, &rules, &n, NULL);
     if (err != MT_OK) { return err; }
     return apply_subscription_rules(app, sub, now, url, rules, n, changed);
 }
@@ -1265,7 +1265,7 @@ static mt_err_t mt_app_sync_due_subscriptions_unlocked(mt_app_t *app, int64_t no
         }
         mt_sub_rule_t **rules = NULL;
         size_t n = 0;
-        err = mt_sub_parse_rules(body, &rules, &n);
+        err = mt_sub_parse_fetched_rules(body, &rules, &n, NULL);
         free(body);
         if (err == MT_OK && prepare_update(&updates[count], sub, rules, n) == MT_OK) { count++; }
     }

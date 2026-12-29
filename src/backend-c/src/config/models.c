@@ -562,6 +562,21 @@ static mt_err_t apply_overrides(const mt_subscription_t *sub, mt_sub_rule_t **ru
                                                        : defaults || rule->enable;
         bool change_type = type && (!rule->type || strcmp(rule->type, type) != 0);
         if (!change_type && enable == rule->enable) { continue; }
+        /* Keep fetched rows packed for comparison with the live cache.
+         * A replacement owns its strings before the old reference drops. */
+        if (!restore && rule->inline_fields) {
+            if (!rule->extra_refs && !change_type) {
+                rule->enable = enable;
+                continue;
+            }
+            mt_sub_rule_t *copy = mt_cached_rule_new(change_type ? type : rule->type, rule->rule);
+            if (!copy) { err = MT_ERR_NOMEM; break; }
+            copy->id = rule->id;
+            copy->enable = enable;
+            rules[i] = copy;
+            mt_sub_rule_free(rule);
+            continue;
+        }
         err = mt_sub_rule_detach(&rules[i]);
         if (err != MT_OK) { break; }
         rule = rules[i];

@@ -202,6 +202,55 @@ TEST fresh_source_preserves_ids_without_resurrecting_removed_overrides(void) {
     PASS();
 }
 
+TEST packed_refresh_reuses_only_identical_effective_rows_across_reordering(void) {
+    mt_subscription_t *sub = mt_subscription_new(); ASSERT(sub);
+    const char *original = "one.test\nDOMAIN,two.test\nthree.test";
+    const char *updated = "HOST,two.test\nnew.test\none.test";
+    ASSERT_EQ(MT_OK, mt_sub_parse_fetched_rules(original, &sub->rules, &sub->n_rules, NULL));
+    ASSERT_EQ(3u, sub->n_rules);
+    mt_sub_rule_t *three = sub->rules[2];
+    ASSERT_EQ(MT_OK, mt_subscription_override_set(sub, "one.test", MT_RULE_DOMAIN, 0));
+    ASSERT_EQ(MT_OK, mt_subscription_override_set(sub, "three.test", NULL, 0));
+    ASSERT_EQ(MT_OK, mt_subscription_apply_overrides(sub, sub->rules, sub->n_rules));
+    ASSERT(sub->rules[2] == three && !three->enable);
+    mt_sub_rule_t *one = sub->rules[0], *two = sub->rules[1];
+    ASSERT(!one->enable && one->inline_fields);
+    mt_sub_rule_t **fresh = NULL; size_t n; bool changed;
+    ASSERT_EQ(MT_OK, mt_sub_parse_fetched_rules(updated, &fresh, &n, NULL));
+    ASSERT_EQ(MT_OK, mt_sub_prepare_refresh(sub, fresh, n, &changed));
+    ASSERT(changed && n == 3);
+    ASSERT(fresh[0] == two && fresh[2] == one);
+    ASSERT_STR_EQ("new.test", fresh[1]->rule);
+    ASSERT_EQ(1u, one->extra_refs);
+    ASSERT_EQ(1u, two->extra_refs);
+    mt_sub_rules_free(fresh, n);
+    ASSERT(!one->extra_refs && !two->extra_refs);
+
+    ASSERT_EQ(MT_OK, mt_subscription_override_set(sub, "one.test", MT_RULE_DOMAIN, 1));
+    ASSERT_EQ(MT_OK, mt_subscription_override_set(sub, "DOMAIN,two.test", MT_RULE_NAMESPACE, -1));
+    ASSERT_EQ(MT_OK, mt_sub_parse_fetched_rules(original, &fresh, &n, NULL));
+    ASSERT_EQ(MT_OK, mt_sub_prepare_refresh(sub, fresh, n, &changed));
+    ASSERT(changed && fresh[0] != one && fresh[1] != two);
+    ASSERT(fresh[0]->enable && !one->enable && mt_id_equal(fresh[0]->id, one->id));
+    ASSERT_STR_EQ(MT_RULE_NAMESPACE, fresh[1]->type);
+    ASSERT_STR_EQ(MT_RULE_DOMAIN, two->type);
+    ASSERT(mt_id_equal(fresh[1]->id, two->id));
+    ASSERT(fresh[2] == sub->rules[2]);
+    ASSERT_EQ(MT_OK, mt_subscription_override_set(sub, "three.test", NULL, 1));
+    ASSERT_EQ(MT_OK, mt_subscription_apply_overrides(sub, fresh, n));
+    ASSERT(fresh[2] != three && fresh[2]->enable && !three->enable);
+    mt_sub_rules_free(fresh, n);
+    ASSERT_EQ(MT_OK, mt_sub_parse_fetched_rules(updated, &fresh, &n, NULL));
+    ASSERT_EQ(MT_OK, mt_subscription_override_set(sub, "one.test", MT_RULE_DOMAIN, 0));
+    ASSERT_EQ(MT_OK, mt_sub_prepare_refresh(sub, fresh, n, &changed));
+    ASSERT(fresh[2] == one);
+    mt_subscription_free(sub);
+    ASSERT_STR_EQ("one.test", fresh[2]->rule);
+    ASSERT(!fresh[2]->extra_refs);
+    mt_sub_rules_free(fresh, n);
+    PASS();
+}
+
 TEST refresh_agrees_with_multiset_comparison_and_repairs_legacy_ids(void) {
     mt_subscription_t *sub = mt_subscription_new(); ASSERT(sub);
     const char *source = "one.test,two.test";
@@ -310,6 +359,7 @@ int main(int argc, char **argv) {
     RUN_TEST(authoritative_empty_and_partial_overrides_reset_effective_cache);
     RUN_TEST(legacy_duplicate_patterns_follow_the_first_cached_occurrence);
     RUN_TEST(fresh_source_preserves_ids_without_resurrecting_removed_overrides);
+    RUN_TEST(packed_refresh_reuses_only_identical_effective_rows_across_reordering);
     RUN_TEST(refresh_agrees_with_multiset_comparison_and_repairs_legacy_ids);
     RUN_TEST(indexed_large_overrides_update_copy_and_apply);
     RUN_TEST(shared_rows_detach_before_override_or_legacy_id_repair);
