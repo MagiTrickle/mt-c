@@ -445,8 +445,9 @@ Source: root Makefile, `files/**`, CI workflow.
   leave the same daemon serving administrative recovery. Keenetic init still
   reports routing-readiness failure and leaves that live process available.
   Test real devices.
-- Deps (must stay valid for the C build): Entware `libc, iptables`
-  (+socat `_kn`); OpenWrt `libc, iptables-nft, iptables-mod-conntrack-extra,
+- The C backend links zlib directly on both platforms. Additional routing
+  dependencies include Entware `libc, iptables` (+socat `_kn`)
+  and OpenWrt `libc, iptables-nft, iptables-mod-conntrack-extra,
   kmod-ipt-nat, kmod-ipt-ipset, ip6tables-nft`.
 
 ## 11. Logging

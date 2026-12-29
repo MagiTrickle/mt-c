@@ -69,7 +69,8 @@ def build(source, binary, build_name, loop_object=None, proxy_object=None, count
             objects = [proxy_object if p.name == "proxy.o" and p.parent.name == "dns" else p for p in objects]
         cmd = ["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-D_POSIX_C_SOURCE=200809L",
                "-I" + str(backend / "include"), str(HERE / "dns-proxy-host.c"),
-               *map(str, objects), "-lpthread", "-latomic", "-lyaml", "-lpcre2-8", "-lmnl", "-lcjson", "-lm", "-lcurl", "-o", str(binary)]
+               *map(str, objects), "-lpthread", "-latomic", "-lyaml", "-lpcre2-8", "-lmnl", "-lcjson", "-lm", "-lcurl",
+               "-lz", "-o", str(binary)]
         if count_allocations:
             cmd[1:1] = ["-DCOUNT_ALLOCATIONS", "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=strdup"]
         log.write(shlex.join(cmd) + "\n"); log.flush()
