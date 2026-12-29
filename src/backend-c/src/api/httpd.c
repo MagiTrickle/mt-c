@@ -755,7 +755,7 @@ static size_t request_body_limit(const mt_http_req_t *req) {
         return MT_HTTPD_MAX_BODY_BYTES;
     }
     const char *config = "/api/v1/system/config/apply";
-    if (strcmp(req->path, config) == 0) return (size_t)24 * 1024 * 1024;
+    if (strcmp(req->path, config) == 0) { return (size_t)24 * 1024 * 1024; }
     const char *prefixes[] = {"/api/v1/groups", "/api/v1/subscriptions",
                               "/api/v1/hosts/groups", "/api/v1/hosts/subscriptions"};
     for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {

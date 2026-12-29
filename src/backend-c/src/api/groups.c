@@ -312,6 +312,11 @@ static void handle_put_groups(mt_http_req_t *req, mt_http_res_t *res, void *ud) 
     }
 
     int n_req = cJSON_GetArraySize(groups_j);
+    if (n_req < 0) {
+        cJSON_Delete(json);
+        mt_http_res_write_error(res, 400, "invalid group count");
+        return;
+    }
     mt_group_t **new_groups = n_req > 0 ? calloc((size_t)n_req, sizeof(*new_groups)) : NULL;
     if (n_req > 0 && !new_groups) {
         cJSON_Delete(json);

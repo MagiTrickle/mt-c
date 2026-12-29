@@ -792,7 +792,8 @@ static uint16_t regex_tail_bucket(const char *p, unsigned *widths)
         else if (c == '[') {
             const char *start = p;
             while (label_byte((unsigned char)*p)) { p++; }
-            if (start == p || *p++ != ']') { return 0; }
+            if (start == p || *p != ']') { return 0; }
+            p++;
             n = 0;
             continue;
         } else if (c == '\\' && *p && strchr("dDwWsS", *p)) {
