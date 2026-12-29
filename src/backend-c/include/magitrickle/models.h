@@ -8,7 +8,7 @@
  * - absent `enable` in YAML unmarshals to false (plain Go bool);
  * - rule types: domain | namespace | wildcard | regex | subnet | subnet6;
  *   imported keyword/glob entries map to existing wildcard. User groups
- *   can also attach a local compiled namespace-list.
+ *   can also attach a local compiled namespace-list or domain-list.
  * - group color is normalized at load: invalid -> "#ffffff", valid ->
  *   lowercased.
  */
@@ -30,6 +30,7 @@
 #define MT_RULE_DOMAIN    "domain"
 #define MT_RULE_NAMESPACE "namespace"
 #define MT_RULE_NAMESPACE_LIST "namespace-list"
+#define MT_RULE_DOMAIN_LIST "domain-list"
 #define MT_RULE_WILDCARD  "wildcard"
 #define MT_RULE_REGEX     "regex"
 #define MT_RULE_SUBNET    "subnet"
@@ -208,6 +209,7 @@ mt_rule_t *mt_rule_new(void);
 /* Group rules are replaced as a unit. The returned row owns a copy of
  * each string in the same allocation. Do not assign fields via mt_strset. */
 mt_rule_t *mt_rule_new_fields(const char *name, const char *type, const char *text);
+bool mt_rule_is_local_list(const char *type);
 /* Resolve a local list on a fresh user rule. A borrowed previous rule
  * can supply a validated index for comparison on reload. */
 mt_err_t mt_rule_prepare_namespace_list(mt_rule_t *r, const mt_rule_t *previous);

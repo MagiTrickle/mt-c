@@ -467,7 +467,7 @@ static void sync_build_new_lists(mt_ruleset_t *rs, mt_cache_t *cache, int64_t no
             matcher = mt_matcher_new();
             if (!matcher) { *err = MT_ERR_NOMEM; break; }
         }
-        if (!sub && !strcmp(type, MT_RULE_NAMESPACE_LIST)) {
+        if (!sub && mt_rule_is_local_list(type)) {
             const mt_rule_t *r = g->rules[i];
             *err = mt_matcher_add_namespace_list(matcher, r->namespace_index, r->id);
         } else {

@@ -822,16 +822,20 @@ const mt_id_t *mt_matcher_find_query(mt_matcher_t *m, mt_match_query_t *query)
         const mt_id_t *id = ns_trie_find(&m->ns, domain, query->length);
         if (id) { return id; }
     }
-    uint8_t prefix[MT_NAMESPACE_PREFIX_BYTES];
+    uint8_t prefix[MT_NAMESPACE_PREFIX_BYTES], raw[MT_NAMESPACE_PREFIX_BYTES];
     bool multiple = m->n_lists > 1 && query->length >= sizeof(prefix);
     if (multiple) {
         for (size_t j = 0; j < sizeof(prefix); j++) {
-            prefix[j] = fold_ascii((unsigned char)domain[query->length - 1 - j]);
+            raw[j] = (uint8_t)domain[query->length - 1 - j];
+            prefix[j] = fold_ascii(raw[j]);
         }
     }
     for (size_t i = 0; i < m->n_lists; i++) {
-        if (multiple && !mt_namespace_index_in_range(m->lists[i].index, prefix)) { continue; }
-        if (mt_namespace_index_match(m->lists[i].index, domain)) { return &m->lists[i].id; }
+        const mt_namespace_index_t *index = m->lists[i].index;
+        if (multiple && !mt_namespace_index_in_range(index, mt_namespace_index_exact(index) ? raw : prefix)) {
+            continue;
+        }
+        if (mt_namespace_index_match(index, domain)) { return &m->lists[i].id; }
     }
     if (!m->n_scan) { return NULL; }
     literal_result_t best = {0};

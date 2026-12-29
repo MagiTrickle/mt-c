@@ -36,7 +36,7 @@ struct mt_namespace_index {
     uint32_t min_length;
     uint32_t crc;
     uint8_t lower[MT_NAMESPACE_PREFIX_BYTES], upper[MT_NAMESPACE_PREFIX_BYTES];
-    bool compact;
+    bool compact, exact;
     size_t storage;
     const uint8_t *payload;
     uint32_t offsets[];
@@ -117,6 +117,7 @@ typedef struct {
     uint8_t key[MAX_NAME];
     uint8_t labels[MAX_NAME + 1];
     size_t length;
+    bool exact;
 } previous_t;
 
 /* Record the running label length so a long common prefix only needs
@@ -132,6 +133,7 @@ static bool extend(previous_t *prev, size_t prefix, const uint8_t *part, size_t 
             label = 0;
         } else {
             if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                  (prev->exact && c >= 'A' && c <= 'Z') ||
                   c == '-' || c == '_') || ++label > 63) { return false; }
         }
         prev->key[prefix + j] = c;
@@ -197,7 +199,7 @@ static bool check_reference(previous_t *prev, const uint8_t *source, const uint8
 
 static bool validate(mt_namespace_index_t *index, size_t size)
 {
-    previous_t prev = {0};
+    previous_t prev = {.exact = index->exact};
     const uint8_t *p = index->payload, *end = p + size;
     index->min_length = MAX_NAME + 1;
     if (!index->compact) {
@@ -269,7 +271,7 @@ static mt_err_t compare_previous(mt_file_input_t *input, mt_namespace_index_t *p
         if (n > sizeof(buffer)) { n = sizeof(buffer); }
         mt_err_t err = read_exact(input, buffer, n);
         if (err != MT_OK) { return err; }
-        if (memcmp(previous->payload + pos, buffer, n)) { return MT_ERR_AGAIN; }
+        if (memcmp(previous->payload + pos, buffer, n) != 0) { return MT_ERR_AGAIN; }
         pos += n;
     }
     mt_err_t err = check_end(input);
@@ -284,7 +286,8 @@ static mt_err_t load_index(mt_file_input_t *input, off_t length, mt_namespace_in
     uint8_t header[HEADER_SIZE];
     mt_err_t err = read_exact(input, header, sizeof(header));
     if (err != MT_OK) { return err; }
-    bool compact = memcmp(header, "MTNSIDX2", 8) == 0;
+    bool exact = memcmp(header, "MTDNIDX2", 8) == 0;
+    bool compact = exact || memcmp(header, "MTNSIDX2", 8) == 0;
     if (!compact && memcmp(header, "MTNSIDX1", 8) != 0) { return MT_ERR_PROTO; }
     uint32_t count = read_le32(header + 8);
     uint32_t size = read_le32(header + 12);
@@ -303,7 +306,7 @@ static mt_err_t load_index(mt_file_input_t *input, off_t length, mt_namespace_in
     /* With the limits above the sum fits even on 32-bit targets. */
     size_t storage = sizeof(mt_namespace_index_t) + runs * sizeof(uint32_t) + size;
     if (previous && previous->storage == storage && previous->compact == compact &&
-        previous->count == count && previous->crc == crc) {
+        previous->exact == exact && previous->count == count && previous->crc == crc) {
         return compare_previous(input, previous, size, out);
     }
     if (!reserve_storage(storage)) { return MT_ERR_LIMIT; }
@@ -317,6 +320,7 @@ static mt_err_t load_index(mt_file_input_t *input, off_t length, mt_namespace_in
     index->count = count;
     index->runs = runs;
     index->compact = compact;
+    index->exact = exact;
     index->crc = crc;
     uint8_t *payload = (uint8_t *)(index->offsets + runs);
     index->payload = payload;
@@ -490,6 +494,11 @@ static bool contains(const mt_namespace_index_t *index, const uint8_t *key, size
     return scan_run(p, count, key, len);
 }
 
+bool mt_namespace_index_exact(const mt_namespace_index_t *index)
+{
+    return index && index->exact;
+}
+
 bool mt_namespace_index_in_range(const mt_namespace_index_t *index,
                                 const uint8_t prefix[MT_NAMESPACE_PREFIX_BYTES])
 {
@@ -506,11 +515,16 @@ bool mt_namespace_index_match(const mt_namespace_index_t *index, const char *nam
     if (!index || !name) { return false; }
     uint8_t key[MAX_NAME];
     size_t len = strlen(name);
+    if (index->exact) {
+        if (len < index->min_length || len > MAX_NAME) { return false; }
+        for (size_t i = 0; i < len; i++) { key[i] = (uint8_t)name[len - 1 - i]; }
+        return contains(index, key, len);
+    }
     /* Only suffixes stored in the index are length-limited. An extra
      * subdomain or a leading dot must not suppress an otherwise valid hit. */
     for (size_t i = 0; i < len && i < MAX_NAME; i++) {
         size_t pos = len - 1 - i;
-        /* Compiled lists use lowercase DNS A-labels. A client or upstream
+        /* Namespace lists use lowercase DNS A-labels. A client or upstream
          * may change case while preserving the name (DNS 0x20 encoding). */
         uint8_t c = (uint8_t)name[pos];
         key[i] = c >= 'A' && c <= 'Z' ? (uint8_t)(c + ('a' - 'A')) : c;

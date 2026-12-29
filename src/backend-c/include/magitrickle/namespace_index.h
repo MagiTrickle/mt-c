@@ -1,4 +1,4 @@
-/* Immutable MTNSIDX1 or MTNSIDX2 namespace set. A successful load returns one owned
+/* Immutable MTNSIDX1/2 namespace or MTDNIDX2 exact set. A successful load returns one owned
  * reference to a fully checked, resident copy. No file access during lookup. */
 #ifndef MAGITRICKLE_NAMESPACE_INDEX_H
 #define MAGITRICKLE_NAMESPACE_INDEX_H
@@ -25,14 +25,18 @@ mt_namespace_index_t *mt_namespace_index_retain(mt_namespace_index_t *index);
 void mt_namespace_index_release(mt_namespace_index_t *index);
 size_t mt_namespace_index_count(const mt_namespace_index_t *index);
 
+/* Exact lists preserve case and include every distinct input name. */
+bool mt_namespace_index_exact(const mt_namespace_index_t *index);
+
 /* Exclude unrelated ranges before searching several lists. Pass the first
- * bytes of the byte-reversed, lowercase query. A positive result still
- * requires the full dot-boundary lookup. */
+ * bytes of the byte-reversed query, folding ASCII for namespace lists
+ * only. A positive result still requires a full lookup. */
 enum { MT_NAMESPACE_PREFIX_BYTES = 8 };
 bool mt_namespace_index_in_range(const mt_namespace_index_t *index,
                                 const uint8_t prefix[MT_NAMESPACE_PREFIX_BYTES]);
 
-/* ASCII case-insensitive exact name or dot-boundary suffix. */
+/* A domain list requires a byte-exact match. A namespace list accepts
+ * ASCII case-insensitive exact names and dot-boundary suffixes. */
 bool mt_namespace_index_match(const mt_namespace_index_t *index, const char *name);
 
 #endif /* MAGITRICKLE_NAMESPACE_INDEX_H */

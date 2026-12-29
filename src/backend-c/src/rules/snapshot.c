@@ -59,7 +59,7 @@ mt_ruleset_snapshot_t *mt_ruleset_snapshot_build(const mt_config_t *cfg)
         for (size_t j = 0; j < g->n_rules; j++) {
             const mt_rule_t *r = g->rules[j];
             if (!r->enable) { continue; }
-            mt_err_t err = !strcmp(r->type, MT_RULE_NAMESPACE_LIST)
+            mt_err_t err = mt_rule_is_local_list(r->type)
                 ? mt_matcher_add_namespace_list(m, r->namespace_index, r->id)
                 : mt_matcher_add_rule(m, r->type, r->rule, r->id);
             if (err != MT_OK) { goto fail; }

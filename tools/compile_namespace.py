@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile a plain domain list to a MagiTrickle namespace index."""
+"""Compile a plain domain list to a MagiTrickle namespace or exact-domain index."""
 
 import argparse
 from bisect import bisect_right
@@ -31,7 +31,7 @@ FAN_IN = 32
 DOMAIN = re.compile(rb"[a-z0-9_-]{1,63}(?:\.[a-z0-9_-]{1,63})*")
 
 
-def read_keys(source):
+def read_keys(source, *, exact=False):
     """Limit reads even on malformed input or very long comment lines."""
     number = 1
     pending = b""
@@ -47,9 +47,11 @@ def read_keys(source):
             pending = domain + b" " if domain and piece[-1:].isspace() else domain
             continue
         if domain and domain != b"#":
-            domain = domain.lower()
-            if not DOMAIN.fullmatch(domain):
+            folded = domain.lower()
+            if not DOMAIN.fullmatch(folded):
                 raise ValueError(f"line {number}: invalid ASCII domain or label length")
+            if not exact:
+                domain = folded
             yield domain[::-1] + b"\n"
         if not piece:
             return
@@ -64,9 +66,9 @@ def merge_runs(paths):
             yield key
 
 
-def sorted_keys(source, directory):
+def sorted_keys(source, directory, *, exact=False):
     # Newline sorts before every valid key byte, preserving prefix order.
-    keys = read_keys(source)
+    keys = read_keys(source, exact=exact)
     count = 0
     while chunk := set(islice(keys, CHUNK_SIZE)):
         with (directory / f"0-{count}").open("wb") as run:
@@ -118,10 +120,10 @@ def write_index(keys, output):
     return count, size
 
 
-def presorted_keys(source):
-    """The producer already sorts by lowercase, byte-reversed domain."""
+def presorted_keys(source, *, exact=False):
+    """The producer already sorts by normalized, byte-reversed domain."""
     previous = b""
-    for line in read_keys(source):
+    for line in read_keys(source, exact=exact):
         if line < previous:
             raise ValueError("input is not in reversed domain order")
         if line != previous:
@@ -171,7 +173,7 @@ def encode_block(block):
 
 
 def compact_pages(keys):
-    """Encode the sorted, uncovered keys, reporting the cumulative count."""
+    """Encode the effective keys in sorted order, reporting the cumulative count."""
     seen = {}
     count = dictionary_bytes = 0
     while block := list(islice(keys, PAGE_SIZE)):
@@ -192,7 +194,7 @@ def compact_pages(keys):
         yield count, record
 
 
-def write_compact(keys, output, directory):
+def write_compact(keys, output, directory, *, exact=False):
     count = size = crc = 0
     with tempfile.TemporaryFile(dir=directory) as payload:
         for count, record in compact_pages(keys):
@@ -206,22 +208,29 @@ def write_compact(keys, output, directory):
             raise ValueError("input contains no domains")
         payload.seek(0)
         with gzip.GzipFile(filename="", mode="wb", fileobj=output, compresslevel=6, mtime=0) as archive:
-            archive.write(HEADER.pack(b"MTNSIDX2", count, size, crc))
+            archive.write(HEADER.pack(b"MTDNIDX2" if exact else b"MTNSIDX2", count, size, crc))
             shutil.copyfileobj(payload, archive)
     return count, size
 
 
-def compile_index(source, destination, *, compact=False, presorted=False):
+def effective_keys(ordered, exact):
+    # With exact matching a child is never covered by its parent.
+    return (line[:-1] for line in ordered) if exact else uncovered_keys(ordered)
+
+
+def compile_index(source, destination, *, compact=False, presorted=False, exact=False):
+    if exact and not compact:
+        raise ValueError("--exact requires --compact")
     if destination.exists() and source.samefile(destination):
         raise ValueError("input and output must be different files")
     with tempfile.TemporaryDirectory(dir=destination.parent) as work:
         directory = Path(work)
         candidate = directory / "index.mtn"
         with source.open("rb") as src, candidate.open("wb") as dst:
-            ordered = presorted_keys(src) if presorted else sorted_keys(src, directory)
+            ordered = presorted_keys(src, exact=exact) if presorted else sorted_keys(src, directory, exact=exact)
             with closing(ordered) as keys:
                 if compact:
-                    count, size = write_compact(uncovered_keys(keys), dst, directory)
+                    count, size = write_compact(effective_keys(keys, exact), dst, directory, exact=exact)
                 else:
                     count, size = write_index(keys, dst)
         os.replace(candidate, destination)
@@ -246,7 +255,7 @@ def initial_bounds(keys, parts, spool):
     return bounds
 
 
-def compile_parts(source, destination, *, parts=None, previous=None, presorted=False):
+def compile_parts(source, destination, *, parts=None, previous=None, presorted=False, exact=False):
     """Keep cut points on the computer so insertions do not shift unrelated files."""
     if (parts is None) == (previous is None):
         raise ValueError("specify either the initial part count or the previous directory")
@@ -258,20 +267,21 @@ def compile_parts(source, destination, *, parts=None, previous=None, presorted=F
         candidate = directory / "output"
         candidate.mkdir()
         src = stack.enter_context(source.open("rb"))
-        ordered = presorted_keys(src) if presorted else sorted_keys(src, directory)
+        ordered = presorted_keys(src, exact=exact) if presorted else sorted_keys(src, directory, exact=exact)
         stack.enter_context(closing(ordered))
         # A parent can cover records on both sides of a boundary.
-        keys = uncovered_keys(ordered)
+        keys = effective_keys(ordered, exact)
+        bounds_name = "exact-bounds.txt" if exact else "bounds.txt"
         if previous is None:
             spool = stack.enter_context(tempfile.TemporaryFile(dir=directory))
             bounds = initial_bounds(keys, parts, spool)
             keys = (line[:-1] for line in spool)
         else:
-            with (previous / "bounds.txt").open("rb") as saved:
-                bounds = [line[:-1] for line in islice(read_keys(saved), MAX_PARTS)]
+            with (previous / bounds_name).open("rb") as saved:
+                bounds = [line[:-1] for line in islice(read_keys(saved, exact=exact), MAX_PARTS)]
             if not 1 <= len(bounds) < MAX_PARTS or bounds != sorted(set(bounds)):
                 raise ValueError("invalid or unordered part boundaries")
-        with (candidate / "bounds.txt").open("wb") as saved:
+        with (candidate / bounds_name).open("wb") as saved:
             saved.writelines(key[::-1] + b"\n" for key in bounds)
         total = 0
         for i, rows in groupby(keys, key=lambda key: bisect_right(bounds, key)):
@@ -279,7 +289,7 @@ def compile_parts(source, destination, *, parts=None, previous=None, presorted=F
                 raise ValueError("empty part, rebuild with --parts")
             path = candidate / f"part{i + 1:02d}.mtn"
             with path.open("wb") as output:
-                count, size = write_compact(rows, output, directory)
+                count, size = write_compact(rows, output, directory, exact=exact)
             total += count
             if total > MAX_COMPACT_KEYS:
                 raise ValueError(f"more than {MAX_COMPACT_KEYS} effective domains")
@@ -297,9 +307,11 @@ def main():
     parser.add_argument("input", type=Path, help="one ASCII domain per line, # comments allowed")
     parser.add_argument("output", type=Path, help="destination .mtn file or new directory for parts")
     parser.add_argument("--compact", action="store_true",
-                        help="use gzip and shared blocks, remove covered subdomains (MTNSIDX2)")
+                        help="use gzip and shared blocks, remove subdomains covered by namespace rules")
+    parser.add_argument("--exact", action="store_true",
+                        help="compile a case-sensitive domain-list, keep child names (requires --compact)")
     parser.add_argument("--presorted", action="store_true",
-                        help="verify already sorted input (lowercase, byte-reversed order)")
+                        help="verify already sorted input (byte-reversed, lowercase unless --exact)")
     split = parser.add_mutually_exclusive_group()
     split.add_argument("--parts", type=int, help="split a compact list into stable ranges")
     split.add_argument("--previous", type=Path, help="reuse ranges from a previous parts directory")
@@ -309,7 +321,7 @@ def main():
             if not args.compact:
                 parser.error("--parts and --previous require --compact")
             results = compile_parts(args.input, args.output, parts=args.parts, previous=args.previous,
-                                    presorted=args.presorted)
+                                    presorted=args.presorted, exact=args.exact)
             for name, count, disk, resident, changed in results:
                 action = "write" if changed else "reuse"
                 print(f"{action} {name}: {count} domains, {disk} file bytes, {resident} index bytes")
@@ -317,7 +329,7 @@ def main():
                 print(f"{title}: {sum(r[2] for r in subset)} file bytes, "
                       f"{sum(r[3] for r in subset)} index bytes in RAM plus overhead")
             return
-        count, size = compile_index(args.input, args.output, compact=args.compact, presorted=args.presorted)
+        count, size = compile_index(args.input, args.output, compact=args.compact, presorted=args.presorted, exact=args.exact)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     if args.compact:

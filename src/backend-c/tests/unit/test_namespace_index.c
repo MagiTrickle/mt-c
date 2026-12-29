@@ -593,6 +593,71 @@ TEST namespace_list_range_and_priority(void)
     PASS();
 }
 
+TEST exact_domains_preserve_case_and_children(void)
+{
+    /* A page with parent, child and a mixed-case name. The first reversed
+     * key is "tseT.zzzZ", so even the range check must preserve case. */
+    const uint8_t page[] = "\0" "\0\0\0\0" "\0\0\0\0"
+                           "\0\x09" "tseT.zzzZ"
+                           "\x03\x08" "t.tnerap"
+                           "\x0b\x06" ".dlihc";
+    uint8_t bytes[20 + sizeof(page) - 1] = "MTDNIDX2";
+    put32(bytes + 8, 3);
+    put32(bytes + 12, sizeof(page) - 1);
+    put32(bytes + 16, (uint32_t)crc32(0, page, sizeof(page) - 1));
+    memcpy(bytes + 20, page, sizeof(page) - 1);
+    mt_namespace_index_t *exact = NULL, *regular = NULL;
+    ASSERT_EQ(MT_OK, load_bytes(bytes, sizeof(bytes), &exact));
+    ASSERT(mt_namespace_index_exact(exact));
+    ASSERT_EQ(MT_OK, load_bytes(fixture, sizeof(fixture) - 1, &regular));
+    ASSERT_FALSE(mt_namespace_index_exact(regular));
+    const mt_id_t a = {{1}}, b = {{2}};
+    mt_matcher_t *matcher = mt_matcher_new();
+    ASSERT(matcher);
+    ASSERT_EQ(MT_OK, mt_matcher_add_namespace_list(matcher, regular, a));
+    ASSERT_EQ(MT_OK, mt_matcher_add_namespace_list(matcher, exact, b));
+    mt_namespace_index_release(regular);
+    const char *names[] = {"WWW.EXAMPLE.COM", "Zzzz.Test", "parent.test", "child.parent.test"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
+        const mt_id_t *id = mt_matcher_find_rule(matcher, names[i]);
+        ASSERT(id && mt_id_equal(i ? b : a, *id));
+    }
+    ASSERT_FALSE(mt_matcher_match(matcher, "www.parent.test"));
+    ASSERT_FALSE(mt_matcher_match(matcher, ".parent.test"));
+    ASSERT_FALSE(mt_matcher_match(matcher, "zzzz.test"));
+    ASSERT_FALSE(mt_matcher_match(matcher, "ZZZZ.TEST"));
+    ASSERT_FALSE(mt_matcher_match(matcher, "CHILD.parent.test"));
+    ASSERT_FALSE(mt_matcher_match(matcher, "x.child.parent.test"));
+    mt_matcher_free(matcher);
+    char dir[] = "/tmp/mt-exact-XXXXXX";
+    ASSERT(mkdtemp(dir));
+    snprintf(left_file, sizeof(left_file), "%s/left.mtn", dir);
+    ASSERT(write_gzip(left_file, bytes, sizeof(bytes)));
+    mt_rule_t r = {.type = MT_RULE_NAMESPACE_LIST, .rule = "left", .enable = true};
+    ASSERT_EQ(MT_ERR_PROTO, mt_rule_prepare_namespace_list(&r, NULL));
+    ASSERT(!r.namespace_index);
+    r.type = MT_RULE_DOMAIN_LIST;
+    ASSERT_EQ(MT_OK, mt_rule_prepare_namespace_list(&r, NULL));
+    ASSERT(mt_namespace_index_match(r.namespace_index, "Zzzz.Test"));
+    mt_namespace_index_release(r.namespace_index);
+    r.namespace_index = NULL;
+    ASSERT(write_gzip(left_file, fixture, sizeof(fixture) - 1));
+    ASSERT_EQ(MT_ERR_PROTO, mt_rule_prepare_namespace_list(&r, NULL));
+    ASSERT(!r.namespace_index);
+    ASSERT_EQ(0, unlink(left_file));
+    ASSERT_EQ(0, rmdir(dir));
+    left_file[0] = '\0';
+    /* Equal length, count and CRC with a different policy must not reuse
+     * the old index. Namespace files still reject uppercase bytes. */
+    memcpy(bytes, "MTNSIDX2", 8);
+    regular = NULL;
+    ASSERT_EQ(MT_ERR_PROTO, reload_bytes(bytes, sizeof(bytes), exact, &regular));
+    ASSERT(!regular);
+    ASSERT(mt_namespace_index_match(exact, "Zzzz.Test"));
+    mt_namespace_index_release(exact);
+    PASS();
+}
+
 TEST namespace_list_identifiers(void)
 {
     mt_rule_t rule = {.type = MT_RULE_NAMESPACE_LIST};
@@ -600,6 +665,9 @@ TEST namespace_list_identifiers(void)
                    "a b", "a\nb", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"};
     for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
         rule.rule = bad[i];
+        rule.type = MT_RULE_DOMAIN_LIST;
+        ASSERT_EQ(MT_ERR_INVAL, mt_rule_prepare_namespace_list(&rule, NULL));
+        rule.type = MT_RULE_NAMESPACE_LIST;
         ASSERT_EQ(MT_ERR_INVAL, mt_rule_prepare_namespace_list(&rule, NULL));
     }
     rule.rule = "my-test_List01";
@@ -623,6 +691,7 @@ int main(int argc, char **argv)
     RUN_TEST(reload_unchanged_files_without_duplicate_storage);
     RUN_TEST(namespace_snapshot_ownership_and_priority);
     RUN_TEST(namespace_list_range_and_priority);
+    RUN_TEST(exact_domains_preserve_case_and_children);
     RUN_TEST(namespace_list_identifiers);
     RUN_TEST(full_and_partial_runs);
     RUN_TEST(variable_prefixes);

@@ -267,12 +267,13 @@ port verbatim). C-verify: DIFF corpus (see regex plan in
 - `domain`: exact, case-sensitive byte compare.
 - `namespace`: exact or `.`-boundary suffix; also matches leading-dot form
   (`.example.com`).
-- `namespace-list` (user groups only): case-insensitive ASCII namespace
-  matching against an administrator-installed compiled file. The journal
-  selects an exact rule, then an ordinary namespace, then the first
-  matching list in group order, then wildcard and regex in their original
-  relative order. All list
-  members use the ID of the referencing rule. See
+- User groups can reference administrator-installed compiled files.
+  `domain-list` matches only exact, case-sensitive names. `namespace-list`
+  accepts ASCII case-insensitive names and their dot-boundary subdomains.
+  Reject a file of the wrong kind before publishing the group. The journal
+  selects an ordinary exact rule, then an ordinary namespace, then the
+  first matching list in group order, then wildcard and regex in their
+  original relative order. Each file uses the ID of its referencing rule. See
   [local lists](../namespace-lists.md) for deployment and reload semantics.
 - `wildcard`: `*` any run of bytes (including empty), `?` exactly one byte,
   all other bytes including `.` and `\` literal; case-sensitive. Names use

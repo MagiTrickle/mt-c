@@ -2,6 +2,7 @@
  * (compatibility-contract.md §6):
  *   domain     exact, case-sensitive
  *   namespace  exact or dot-boundary suffix (".example.com" also matches)
+ *   domain-list     preloaded exact-domain local set, group rules only
  *   namespace-list  preloaded ASCII case-insensitive local set, group rules only
  *   wildcard   '*' any run (including empty), '?' exactly one byte;
  *              all other bytes are literal, case-sensitive, no escapes

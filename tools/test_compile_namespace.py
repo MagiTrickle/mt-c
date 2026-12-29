@@ -55,10 +55,10 @@ class CompileNamespaceTest(unittest.TestCase):
             pos += tail
         self.assertEqual(pos, len(payload))
 
-    def read_compact(self, path=None):
+    def read_compact(self, path=None, *, exact=False):
         raw = gzip.decompress((path or self.output).read_bytes())
         magic, count, size, crc = struct.unpack_from("<8sIII", raw)
-        self.assertEqual(magic, b"MTNSIDX2")
+        self.assertEqual(magic, b"MTDNIDX2" if exact else b"MTNSIDX2")
         body = raw[20:]
         self.assertEqual(len(body), size)
         self.assertEqual(binascii.crc32(body), crc)
@@ -93,6 +93,38 @@ class CompileNamespaceTest(unittest.TestCase):
         self.assertEqual(count, len(names))
         self.assertEqual(pos, len(body))
         return names, links
+
+    def test_exact_keeps_case_and_distinct_children(self):
+        names = [b"a.test", b"A.Test", b"x.a.test", b"a.test", b"X.a.test"]
+        ordered = sorted(set(names), key=lambda n: n[::-1])
+        self.source.write_bytes(b"\n".join(names))
+        with self.assertRaises(ValueError):
+            compiler.compile_index(self.source, self.output, exact=True)
+        self.assertFalse(self.output.exists())
+        subprocess.run([sys.executable, compiler.__file__, "--compact", "--exact",
+                        self.source, self.output], capture_output=True, check=True)
+        self.assertEqual(self.read_compact(exact=True)[0], ordered)
+        self.source.write_bytes(b"\n".join(ordered))
+        compiler.compile_index(self.source, self.output, compact=True, exact=True, presorted=True)
+        self.assertEqual(self.read_compact(exact=True)[0], ordered)
+        compiler.compile_index(self.source, self.output, compact=True)
+        self.assertEqual(self.read_compact()[0], [b"a.test"])
+
+    def test_exact_parts_keep_their_own_boundaries(self):
+        names = [f"h{i:04d}.TEST".encode() for i in range(1025)] + [b"TEST", b"test"]
+        self.source.write_bytes(b"\n".join(names))
+        compiler.compile_parts(self.source, self.output, parts=4, exact=True)
+        actual = []
+        for path in sorted(self.output.glob("part*.mtn")):
+            actual.extend(self.read_compact(path, exact=True)[0])
+        self.assertEqual(actual, sorted(names, key=lambda n: n[::-1]))
+        followup = self.directory / "followup"
+        with self.assertRaises(OSError):
+            compiler.compile_parts(self.source, followup, previous=self.output)
+        self.assertFalse(followup.exists())
+        result = compiler.compile_parts(self.source, followup, previous=self.output, exact=True)
+        self.assertEqual(len(result), 4)
+        self.assertFalse(any(row[-1] for row in result))
 
     def test_parts_are_stable_across_inserts_and_deletes(self):
         names = [f"h{i:04d}.test".encode() for i in range(4097)]

@@ -542,10 +542,13 @@ static void handle_put_rules(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
 /* Single-rule edits resolve local lists before publishing the candidate.
  * A missing or malformed list is a bad request, not an allocation failure. */
 static void single_rule_error(mt_http_res_t *res, const cJSON *req, mt_err_t err) {
-    if (!strcmp(request_string(req, "type"), MT_RULE_NAMESPACE_LIST) &&
+    const char *type = request_string(req, "type");
+    if (mt_rule_is_local_list(type) &&
         (err == MT_ERR_INVAL || err == MT_ERR_PROTO || err == MT_ERR_LIMIT)) {
-        mt_http_res_write_error(res, 400, err == MT_ERR_LIMIT
-            ? "namespace list limit exceeded" : "invalid or missing namespace list");
+        bool exact = !strcmp(type, MT_RULE_DOMAIN_LIST);
+        const char *limit = exact ? "domain list limit exceeded" : "namespace list limit exceeded";
+        const char *invalid = exact ? "invalid or missing domain list" : "invalid or missing namespace list";
+        mt_http_res_write_error(res, 400, err == MT_ERR_LIMIT ? limit : invalid);
     } else {
         mt_http_res_write_error(res, 500, mt_err_str(err));
     }

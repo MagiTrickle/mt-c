@@ -5961,3 +5961,20 @@ ADD. The existing sets and kernel parameters remain intact. Timed entries
 may expire during staging, so the kernel still decides borderline cases.
 Unit tests exercise both families, implicit host masks and timed entries.
 The isolated netns test also forces a failing real batch ADD directly.
+
+## Exact names in local lists
+
+A namespace policy grants the same action to an entire subtree. That
+changes the routing of child names if a user actually needs a list of
+individual hosts. The opt-in `domain-list` rule uses `MTDNIDX2` files
+built with `--compact --exact`. It keeps the case of every byte and
+retains a child entry even when a parent is present. During lookup it
+checks only the complete key. A group can mix both kinds of lists.
+
+Both file kinds use the same path restrictions, allocation budget, page
+checks and reload protocol. Their magic bytes must match the configured
+rule type. Even identical payloads with the same checksum cannot share
+an index across kinds. The reverse-prefix shortcut uses the original
+query bytes for exact lists. The previous behavior of ordinary rules
+and subscriptions is unchanged. Individual file members share a journal
+ID. No conversion of a user's editable rules runs automatically.

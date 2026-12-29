@@ -68,9 +68,16 @@ mt_rule_t *mt_rule_new_fields(const char *name, const char *type, const char *te
     return r;
 }
 
+bool mt_rule_is_local_list(const char *type)
+{
+    return type && (!strcmp(type, MT_RULE_NAMESPACE_LIST) || !strcmp(type, MT_RULE_DOMAIN_LIST));
+}
+
 mt_err_t mt_rule_prepare_namespace_list(mt_rule_t *r, const mt_rule_t *previous)
 {
-    if (!r->type || strcmp(r->type, MT_RULE_NAMESPACE_LIST) != 0) { return MT_OK; }
+    if (!mt_rule_is_local_list(r->type)) { return MT_OK; }
+    bool exact = !strcmp(r->type, MT_RULE_DOMAIN_LIST);
+    const char *kind = exact ? "domain" : "namespace";
     /* Treat the rule as a short local identifier. No paths, extensions,
      * URLs or downloader-provided names are interpreted here. */
     const char *name = r->rule;
@@ -85,13 +92,20 @@ mt_err_t mt_rule_prepare_namespace_list(mt_rule_t *r, const mt_rule_t *previous)
     mt_namespace_index_t *prior = previous && previous->namespace_index &&
         previous->rule && !strcmp(previous->rule, name) ? previous->namespace_index : NULL;
     mt_err_t err = mt_namespace_index_reload(path, prior, &r->namespace_index);
+    if (err == MT_OK && mt_namespace_index_exact(r->namespace_index) != exact) {
+        /* A namespace file may have dropped children. Substituting either
+         * format for the other can silently change which names are routed. */
+        mt_namespace_index_release(r->namespace_index);
+        r->namespace_index = NULL;
+        err = MT_ERR_PROTO;
+    }
     if (err != MT_OK) {
-        MT_ERROR("cannot load namespace list %s: %s", name, mt_err_str(err));
+        MT_ERROR("cannot load %s list %s: %s", kind, name, mt_err_str(err));
         /* MT_ERR_NOENT is reserved for an absent top-level configuration
          * at startup. Never discard the rest of the config on a missing list. */
         return err == MT_ERR_NOENT ? MT_ERR_INVAL : err;
     }
-    MT_INFO("loaded namespace list %s: %zu domains%s", name,
+    MT_INFO("loaded %s list %s: %zu domains%s", kind, name,
             mt_namespace_index_count(r->namespace_index),
             prior == r->namespace_index ? " (unchanged)" : "");
     return MT_OK;
