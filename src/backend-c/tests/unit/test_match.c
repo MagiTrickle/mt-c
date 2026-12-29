@@ -406,6 +406,50 @@ TEST wildcard_index_preserves_scan_order(void)
     PASS();
 }
 
+TEST wildcard_tails_preserve_scan_order(void)
+{
+    /* The same name can hit short and long buckets, a generic mask, an
+     * escaped imported mask, an indexed literal and PCRE2. Compare the
+     * winner to checking every rule individually in insertion order. */
+    const char *types[] = {"wildcard", "wildcard", "wildcard", "regex", "wildcard",
+                           "wildcard", "wildcard", "wildcard", "wildcard", "wildcard"};
+    const char *rules[] = {"sv?-*.example.com", "@mtc:SV?-*le.Com", "s*om", "^svc-",
+                           "*.example.com", "*EXAM*", "@mtc:svc-\\*.example.com",
+                           "a?c-*.EXAMPLE.COM", "s?c-*.x.com", "@mtc:sv?-*example.com"};
+    const char *names[] = {"", "x", "svc-.example.com", "svc-*.example.com", "svc-x.COM",
+                           "sv1-.example.com", "svC-abc.example.COM", "svc-.EXAMPLE.COM",
+                           "SVX-*.EXAMPLE.COM", "abc-.EXAMPLE.COM", "svx-.EXAMple.CoM",
+                           "sxc-.x.com", "sxc-a.x.com", "sv12-abc.example.com", "absent.net"};
+    size_t count = sizeof(rules) / sizeof(*rules);
+    for (size_t shift = 0; shift < count; shift++) {
+        mt_matcher_t *m = mt_matcher_new();
+        ASSERT(m);
+        for (size_t i = 0; i < 32; i++) {
+            ASSERT_EQ(MT_OK, mt_matcher_add(m, MT_RULE_WILDCARD, "unused*.invalid"));
+        }
+        for (size_t j = 0; j < count; j++) {
+            size_t pos = (j + shift) % count;
+            if (j == count / 2) {
+                for (unsigned i = 0; i < 1100; i++) {
+                    ASSERT_EQ(MT_OK, mt_matcher_add(m, MT_RULE_WILDCARD, "unused?*.example.com"));
+                }
+            }
+            ASSERT_EQ(MT_OK, mt_matcher_add_rule(m, types[pos], rules[pos], (mt_id_t){{(uint8_t)(pos + 1)}}));
+        }
+        for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
+            unsigned expected = 0;
+            for (size_t j = 0; j < count; j++) {
+                size_t pos = (j + shift) % count;
+                if (m1(types[pos], rules[pos], names[i])) { expected = (unsigned)pos + 1; break; }
+            }
+            const mt_id_t *id = mt_matcher_find_rule(m, names[i]);
+            ASSERT_EQ(expected, id ? id->b[0] : 0);
+        }
+        mt_matcher_free(m);
+    }
+    PASS();
+}
+
 TEST wildcard_index_length_boundaries(void)
 {
     mt_matcher_t *m = mt_matcher_new();
@@ -447,6 +491,7 @@ int main(int argc, char **argv)
     RUN_TEST(wildcard_imported_literals);
     RUN_TEST(keyword_boundaries_and_case_are_local_to_one_lookup);
     RUN_TEST(wildcard_index_preserves_scan_order);
+    RUN_TEST(wildcard_tails_preserve_scan_order);
     RUN_TEST(wildcard_index_length_boundaries);
     RUN_TEST(regex_pcre2);
     RUN_TEST(regex_workspace_preserves_captures_between_different_rules);

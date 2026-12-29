@@ -486,6 +486,46 @@ static void literal_growth_and_retry(void)
     }
 }
 
+static void tail_index_growth_and_retry(void)
+{
+    /* Fail vector growth, string copy and bucket allocation in turn at
+     * the first indexed insertion. Force subsequent reallocations to move. */
+    for (size_t fail = 1; fail <= 3; fail++) {
+        mt_matcher_t *m = compact_matcher_new();
+        CHECK(m != NULL);
+        for (unsigned i = 0; i < TAIL_THRESHOLD; i++) {
+            CHECK(compact_matcher_add(m, MT_RULE_WILDCARD, "a?*.example.net") == MT_OK);
+        }
+        CHECK(m->chains == NULL && m->n_scan == TAIL_THRESHOLD);
+        allocation_calls = 0;
+        fail_at = fail;
+        CHECK(compact_matcher_add(m, MT_RULE_WILDCARD, "b?*.example.net") == MT_ERR_NOMEM);
+        fail_at = 0;
+        CHECK(m->chains == NULL && m->n_scan == TAIL_THRESHOLD);
+        CHECK(compact_matcher_match(m, "ax.example.net"));
+        CHECK(!compact_matcher_match(m, "bx.example.net"));
+        CHECK(compact_matcher_add(m, MT_RULE_WILDCARD, "b?*.example.net") == MT_OK);
+        CHECK(m->chains != NULL);
+        for (unsigned i = 0; i < 2 * TAIL_THRESHOLD; i++) {
+            char pattern[64];
+            snprintf(pattern, sizeof(pattern), "@mtc:host?*.site-%04u.test", i);
+            CHECK(compact_matcher_add(m, MT_RULE_WILDCARD, pattern) == MT_OK);
+        }
+        CHECK(compact_matcher_match(m, "ax.example.net"));
+        CHECK(compact_matcher_match(m, "bx.example.net"));
+        CHECK(!compact_matcher_match(m, "BX.EXAMPLE.NET"));
+        for (unsigned i = 0; i < 2 * TAIL_THRESHOLD; i++) {
+            char host[64];
+            snprintf(host, sizeof(host), "Host7.SITE-%04u.TEST", i);
+            CHECK(compact_matcher_match(m, host));
+            host[0] = 'z';
+            CHECK(!compact_matcher_match(m, host));
+        }
+        compact_matcher_free(m);
+        CHECK(live_blocks == 0 && live_bytes == 0);
+    }
+}
+
 static void compact_storage_bound(void)
 {
     ns_trie_t current = {0};
@@ -516,7 +556,8 @@ int main(void)
     exact_growth_and_retry();
     scan_growth_and_retry();
     literal_growth_and_retry();
+    tail_index_growth_and_retry();
     compact_storage_bound();
-    printf("PASS: 12 compact matcher test groups, %zu checks\n", checks);
+    printf("PASS: 13 compact matcher test groups, %zu checks\n", checks);
     return 0;
 }

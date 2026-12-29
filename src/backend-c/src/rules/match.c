@@ -24,11 +24,13 @@ typedef enum rule_kind {
 } rule_kind_t;
 
 typedef struct compiled_rule {
-    rule_kind_t kind;
     mt_id_t id;
-    bool compile_ok;
-    bool imported;
+    uint32_t next; /* one-based scan link, zero terminates a chain */
     uint16_t after_star; /* offset after a single '*' between literals, else 0 */
+    /* The link fits in the original rule footprint on 32- and 64-bit targets. */
+    uint8_t kind;
+    bool compile_ok : 1;
+    bool imported : 1;
     size_t rule_len;
     union {
         char *rule;
@@ -121,7 +123,7 @@ static void regex_workspace_clear(regex_workspace_t *w)
 static mt_err_t compile_rule(compiled_rule_t *m, rule_kind_t kind, const char *rule,
                              regex_workspace_t *w)
 {
-    *m = (compiled_rule_t){.kind = kind, .compile_ok = true};
+    *m = (compiled_rule_t){.kind = (uint8_t)kind, .compile_ok = true};
     if (kind == RK_REGEX) {
         int errcode = 0;
         PCRE2_SIZE erroff = 0;
@@ -723,6 +725,74 @@ typedef struct namespace_list {
     mt_id_t id;
 } namespace_list_t;
 
+/* A glob ending in literal bytes must share them with the domain.
+ * Use six bytes for shorter names and twelve where available. A single
+ * short suffix makes a popular TLD dominate the candidate set, while a
+ * single long suffix leaves too many short names on the generic chain. Fold
+ * only the bucket key. Every candidate still goes through its complete
+ * matcher, preserving both case modes and rejecting hash collisions.
+ * Unclassified patterns share chain 0. Links are one-based scan positions
+ * so that growing the vector never invalidates the chains. */
+enum { SHORT_TAIL = 6, LONG_TAIL = 12, TAIL_BUCKETS = 4096, TAIL_THRESHOLD = 1024 };
+typedef struct scan_chain { uint32_t first, last; } scan_chain_t;
+
+static size_t tail_bucket(const char *s, size_t n, size_t tail)
+{
+    size_t hash = mt_domain_hash("");
+    for (size_t i = n - tail; i < n; i++) {
+        unsigned char c = fold_ascii((unsigned char)s[i]);
+        hash = mt_domain_hash_byte(hash, c);
+    }
+    return 1 + (hash & (TAIL_BUCKETS - 1));
+}
+
+static size_t scan_bucket(const compiled_rule_t *r)
+{
+    if (r->kind != RK_WILDCARD || r->rule_len < SHORT_TAIL ||
+        (r->imported && strchr(r->rule, '\\'))) { return 0; }
+    size_t n = 0;
+    while (n < r->rule_len && n < LONG_TAIL) {
+        char c = r->rule[r->rule_len - 1 - n];
+        if (c == '*' || c == '?') { break; }
+        n++;
+    }
+    if (n < SHORT_TAIL) { return 0; }
+    return tail_bucket(r->rule, r->rule_len, n == LONG_TAIL ? LONG_TAIL : SHORT_TAIL);
+}
+
+static void link_rule(compiled_rule_t *rules, scan_chain_t *chain, size_t pos)
+{
+    uint32_t link = (uint32_t)(pos + 1);
+    if (chain->last) { rules[chain->last - 1].next = link; }
+    else { chain->first = link; }
+    chain->last = link;
+}
+
+static const mt_id_t *find_scan(const compiled_rule_t *rules, size_t count,
+                                const scan_chain_t *chains, regex_workspace_t *w,
+                                const char *domain, size_t len)
+{
+    if (!chains) { return scan_rules(rules, count, w, domain, len); }
+    char folded[KEYWORD_BUFFER];
+    folded[0] = '\0';
+    /* Merge by original scan position. Both suffix widths can hash to
+     * the same bucket, in which case visit that chain just once. */
+    uint32_t generic = chains[0].first;
+    uint32_t small = len < SHORT_TAIL ? 0 : chains[tail_bucket(domain, len, SHORT_TAIL)].first;
+    uint32_t large = len < LONG_TAIL ? 0 : chains[tail_bucket(domain, len, LONG_TAIL)].first;
+    if (large == small) { large = 0; }
+    while (generic || small || large) {
+        uint32_t *link = &generic;
+        if (small && (!*link || small < *link)) { link = &small; }
+        if (large && (!*link || large < *link)) { link = &large; }
+        if (*link > count) { break; }
+        const compiled_rule_t *r = &rules[*link - 1];
+        if (rule_matches(r, w, domain, len, folded)) { return &r->id; }
+        *link = r->next;
+    }
+    return NULL;
+}
+
 struct mt_matcher {
     namespace_list_t *lists;
     size_t n_lists, cap_lists;
@@ -731,6 +801,7 @@ struct mt_matcher {
     ns_trie_t ns;
     compiled_rule_t *scan; /* imported keyword/glob, ordinary wildcard, regex */
     size_t n_scan, cap_scan;
+    scan_chain_t *chains;
     regex_workspace_t regex;
 };
 
@@ -757,6 +828,7 @@ void mt_matcher_free(mt_matcher_t *m)
     for (size_t i = 0; i < m->n_scan; i++) {
         compiled_rule_clear(&m->scan[i]);
     }
+    free(m->chains);
     free(m->scan);
     free(m);
 }
@@ -802,9 +874,28 @@ mt_err_t mt_matcher_add_rule(mt_matcher_t *m, const char *type, const char *rule
         m->scan = grown;
         m->cap_scan = cap;
     }
-    mt_err_t err = compile_rule(&m->scan[m->n_scan], kind, rule, &m->regex);
-    if (err == MT_OK) { m->scan[m->n_scan++].id = id; }
-    return err;
+    compiled_rule_t *r = &m->scan[m->n_scan];
+    mt_err_t err = compile_rule(r, kind, rule, &m->regex);
+    if (err != MT_OK) { return err; }
+    r->id = id;
+    /* Build lazily only for a group with many scanned patterns and
+     * at least one usable tail. A larger-than-32-bit scan stays linear. */
+    if (m->n_scan >= UINT32_MAX) {
+        free(m->chains);
+        m->chains = NULL;
+    } else if (m->n_scan >= TAIL_THRESHOLD) {
+        size_t bucket = scan_bucket(r);
+        if (!m->chains && bucket) {
+            m->chains = calloc(TAIL_BUCKETS + 1, sizeof(*m->chains));
+            if (!m->chains) { compiled_rule_clear(r); return MT_ERR_NOMEM; }
+            for (size_t i = 0; i < m->n_scan; i++) {
+                link_rule(m->scan, &m->chains[scan_bucket(&m->scan[i])], i);
+            }
+        }
+        if (m->chains) { link_rule(m->scan, &m->chains[bucket], m->n_scan); }
+    }
+    m->n_scan++;
+    return MT_OK;
 }
 
 const mt_id_t *mt_matcher_find_query(mt_matcher_t *m, mt_match_query_t *query)
@@ -844,7 +935,7 @@ const mt_id_t *mt_matcher_find_query(mt_matcher_t *m, mt_match_query_t *query)
         find_literals(&m->literals->imported, true, domain, query->length, &best);
     }
     size_t count = best.id ? best.rank.before : m->n_scan;
-    const mt_id_t *earlier = scan_rules(m->scan, count, &m->regex, domain, query->length);
+    const mt_id_t *earlier = find_scan(m->scan, count, m->chains, &m->regex, domain, query->length);
     return earlier ? earlier : best.id;
 }
 

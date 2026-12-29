@@ -5978,3 +5978,24 @@ an index across kinds. The reverse-prefix shortcut uses the original
 query bytes for exact lists. The previous behavior of ordinary rules
 and subscriptions is unchanged. Individual file members share a journal
 ID. No conversion of a user's editable rules runs automatically.
+
+## Literal tails of general wildcard patterns
+
+After 1,024 scanned patterns, build an optional table of 4,096 chains if
+a wildcard has at least six mandatory trailing bytes. Classify it by the
+last twelve bytes where available, or six for shorter names. The same
+table accepts both widths. A folded key selects candidates only. Run the
+complete existing matcher on each candidate. The original rule retains
+its case and wildcard behavior. Escaped imported globs, PCRE2 expressions
+and patterns without a usable suffix remain on the generic chain.
+
+Merge at most three chains by one-based scan position, stopping at an
+earlier indexed literal hit. Use positions so that vector growth cannot
+invalidate links. When the query hashes to the same bucket for both
+widths, scan it once. The links use space in the previous compiled rule
+layout. Allocation failures propagate without publishing the new rule.
+The exact and namespace indexes and the order of local lists are unchanged.
+
+The measurement notes in [rule types](../../tools/bench/results/rule-types/README.md)
+include generated masks and masks constructed from real domain names.
+A common tail shared by every mask can still require a full scan.
