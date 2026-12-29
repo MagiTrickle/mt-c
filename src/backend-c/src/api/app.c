@@ -1638,17 +1638,25 @@ static mt_err_t apply_config(mt_app_t *app, mt_config_t *candidate, const char *
     }
     if (err != MT_OK) { goto done; }
     old = *app->cfg; *app->cfg = next; memset(&next, 0, sizeof(next)); swapped = true;
+    /* snapshot_build enumerates enabled groups, then enabled subscriptions.
+     * Only can_reuse_snapshot permits the live index in place of a candidate. */
+    const mt_ruleset_snapshot_t *view = snapshot ? snapshot :
+        mt_dns_pipeline_snapshot_view(app->pipeline, app->published_generation);
+    size_t position = 0;
     for (size_t family = 0; app->running && err == MT_OK && family < 2; family++) {
         mt_ruleset_t **sets = family ? subs : groups;
         mt_ruleset_t **previous = family ? previous_subs : previous_groups;
         size_t old_count = family ? old_ns : old_ng;
         size_t count = family ? ns : ng;
         for (size_t i = 0; err == MT_OK && i < count; i++) {
-            if (i < old_count && sets[i] == previous[i]) {
-                err = mt_ruleset_rebind_group(sets[i], family ? synth[i] : app->cfg->groups[i]);
-            }
+            const mt_group_t *group = family ? synth[i] : app->cfg->groups[i];
+            const mt_group_snapshot_t *entry = NULL;
+            if (view && group->enable && position < view->n_groups) { entry = view->groups[position++]; }
+            if (i < old_count && sets[i] == previous[i]) { err = mt_ruleset_rebind_group(sets[i], group); }
             if (err == MT_OK) { err = mt_ruleset_enable(sets[i]); }
-            if (err == MT_OK) { err = mt_ruleset_sync(sets[i], app->cache, (int64_t)time(NULL)); }
+            if (err == MT_OK) {
+                err = mt_ruleset_sync_snapshot(sets[i], app->cache, (int64_t)time(NULL), entry);
+            }
         }
     }
     if (err != MT_OK) { goto done; }

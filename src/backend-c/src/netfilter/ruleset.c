@@ -12,6 +12,7 @@
 #include "magitrickle/log.h"
 #include "magitrickle/lookup.h"
 #include "magitrickle/match.h"
+#include "magitrickle/rulesnap.h"
 #include "magitrickle/profiles.h"
 #include "magitrickle/sub_runtime.h"
 #include "subnet.h"
@@ -484,6 +485,66 @@ static void sync_build_new_lists(mt_ruleset_t *rs, mt_cache_t *cache, int64_t no
     mt_cache_release_names(&names);
 }
 
+static bool contains_dns_host(const mt_lookup_t *index, const uint8_t *address, size_t width) {
+    uint8_t key[17];
+    memcpy(key, address, width);
+    key[width] = 0;
+    size_t pos;
+    return mt_lookup_get(index, key, width + 1, &pos);
+}
+
+/* A mixed file can contain thousands of runs of patterns separated by
+ * subnets. When a matching DNS snapshot is available, project static
+ * routes once and visit each cached name once. No kernel writes occur
+ * here. An address appearing in both projections requires the rule-major
+ * order, most importantly for /32 and /128 versus timed DNS hosts. */
+static mt_err_t sync_with_index(mt_ruleset_t *rs, mt_cache_t *cache, int64_t now,
+                                mt_matcher_t *matcher, new4_list_t *v4, new6_list_t *v6) {
+    mt_err_t err;
+    sync_build_new_lists(rs, NULL, now, v4, v6, &err);
+    if (err != MT_OK) { return err; }
+    size_t static4 = v4->n, static6 = v6->n;
+    mt_cache_names_t names = {0};
+    err = mt_cache_view_domains(cache, &names);
+    for (size_t i = 0; err == MT_OK && i < names.n; i++) {
+        if (mt_matcher_match(matcher, names.items[i])) {
+            err = sync_collect_addresses(cache, names.items[i], now, v4, v6);
+        }
+    }
+    mt_cache_release_names(&names);
+    if (err != MT_OK) { return err; }
+    if (v4->n > static4) {
+        for (size_t i = 0; i < static4; i++) {
+            if (contains_dns_host(&v4->index, v4->items[i].subnet.addr, 4)) { return MT_ERR_AGAIN; }
+        }
+    }
+    if (v6->n > static6) {
+        for (size_t i = 0; i < static6; i++) {
+            if (contains_dns_host(&v6->index, v6->items[i].subnet.addr, 16)) { return MT_ERR_AGAIN; }
+        }
+    }
+    return MT_OK;
+}
+
+static mt_err_t sync_project(mt_ruleset_t *rs, mt_cache_t *cache, int64_t now,
+                             const mt_group_snapshot_t *entry, new4_list_t *v4, new6_list_t *v6) {
+    const mt_group_t *group = rs->group;
+    size_t rows = group->subscription ? group->subscription->n_rules : group->n_rules;
+    size_t names = cache ? mt_cache_domain_count(cache) : 0;
+    if (entry && rows >= SYNC_MATCH_RULES && names && names <= rows &&
+        mt_id_equal(entry->id, group->id) && entry->routing_order == mt_group_routing_order(group) &&
+        mt_matcher_can_sync_cache(entry->matcher)) {
+        mt_err_t err = sync_with_index(rs, cache, now, entry->matcher, v4, v6);
+        if (err != MT_ERR_AGAIN) { return err; }
+        mt_lookup_clear(&v4->index);
+        mt_lookup_clear(&v6->index);
+        v4->n = v6->n = 0; /* reuse the vectors for the ordered pass */
+    }
+    mt_err_t err;
+    sync_build_new_lists(rs, cache, now, v4, v6, &err);
+    return err;
+}
+
 /* The construction indexes have been released. Compact in place, keeping
  * first-insertion order (including implicit versus explicit host CIDRs).
  * The ipset layer borrows both lists for the duration of replace. */
@@ -506,6 +567,11 @@ static mt_err_t sync_replace(mt_ruleset_t *rs, new4_list_t *new4,
 }
 
 mt_err_t mt_ruleset_sync(mt_ruleset_t *rs, mt_cache_t *cache, int64_t now) {
+    return mt_ruleset_sync_snapshot(rs, cache, now, NULL);
+}
+
+mt_err_t mt_ruleset_sync_snapshot(mt_ruleset_t *rs, mt_cache_t *cache, int64_t now,
+                                  const mt_group_snapshot_t *entry) {
     if (!rs->enabled) { return MT_OK; }
     if (!configured_enabled(rs)) { return MT_OK; }
 
@@ -515,7 +581,7 @@ mt_err_t mt_ruleset_sync(mt_ruleset_t *rs, mt_cache_t *cache, int64_t now) {
 
     struct timespec begin, finish;
     if (clock_gettime(CLOCK_MONOTONIC, &begin) != 0) { return MT_ERR_IO; }
-    sync_build_new_lists(rs, cache, now, &new4, &new6, &err);
+    err = sync_project(rs, cache, now, entry, &new4, &new6);
     /* The ipset layer builds its own index with normalized host CIDRs.
      * Release the construction indexes before allocating the next pair. */
     mt_lookup_clear(&new4.index);

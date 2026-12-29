@@ -128,6 +128,12 @@ uint64_t mt_dns_pipeline_snapshot_generation(const mt_dns_pipeline_t *p)
     return p && p->snapshot ? p->snapshot_generation : 0;
 }
 
+const mt_ruleset_snapshot_t *mt_dns_pipeline_snapshot_view(const mt_dns_pipeline_t *p,
+                                                          uint64_t generation)
+{
+    return generation && generation == mt_dns_pipeline_snapshot_generation(p) ? p->snapshot : NULL;
+}
+
 bool mt_dns_pipeline_match_name(const mt_dns_pipeline_t *p, const char *domain,
                                 mt_id_t *id, mt_id_t *rule_id)
 {

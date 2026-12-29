@@ -848,6 +848,7 @@ struct mt_matcher {
     exact_set_t exact;
     mt_rule_t **domains;
     size_t domain_cap;
+    bool leading_dot_namespace;
     literal_index_t *literals;
     ns_trie_t ns;
     compiled_rule_t *scan; /* imported keyword/glob, ordinary wildcard, regex */
@@ -981,7 +982,10 @@ mt_err_t mt_matcher_add_rule(mt_matcher_t *m, const char *type, const char *rule
 {
     rule_kind_t kind = kind_of(type);
     if (kind == RK_DOMAIN) { return exact_set_insert(&m->exact, rule, id, NULL); }
-    if (kind == RK_NAMESPACE) { return ns_trie_insert(&m->ns, rule, id); }
+    if (kind == RK_NAMESPACE) {
+        if (rule[0] == '.') { m->leading_dot_namespace = true; }
+        return ns_trie_insert(&m->ns, rule, id);
+    }
     if (kind == RK_NEVER) { return MT_OK; } /* subnet rules bypass DNS */
     if (kind == RK_WILDCARD && m->n_scan >= LINEAR_LIMIT) {
         mt_err_t err = add_literal(&m->literals, m->n_scan, rule, id);
@@ -1104,6 +1108,11 @@ mt_err_t mt_matcher_add_group(mt_matcher_t *m, const mt_group_t *group)
         if (err != MT_OK) { return err; }
     }
     return MT_OK;
+}
+
+bool mt_matcher_can_sync_cache(const mt_matcher_t *m)
+{
+    return m && !m->leading_dot_namespace;
 }
 
 const mt_id_t *mt_matcher_find_query(mt_matcher_t *m, mt_match_query_t *query)

@@ -70,6 +70,10 @@ const mt_id_t *mt_matcher_find_rule(mt_matcher_t *m, const char *domain);
  * domain rows independently of the group. Build and destroy on the loop. */
 mt_err_t mt_matcher_add_group(mt_matcher_t *m, const mt_group_t *group);
 
+/* Leading-dot namespace rules use the single-rule semantics during ipset
+ * synchronization. Such groups cannot replay the aggregate DNS matcher. */
+bool mt_matcher_can_sync_cache(const mt_matcher_t *m);
+
 /* Share derived values across groups for one unmodified name. Zero means
  * compute lazily. A caller may supply mt_domain_hash(domain) from the cache. */
 typedef struct mt_match_query {

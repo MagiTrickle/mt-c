@@ -275,6 +275,87 @@ static int compare_builders(mt_group_t *group, mt_cache_t *cache, int64_t now) {
     return compare_projection(group, group, cache, now);
 }
 
+static int compare_snapshot(mt_group_t *group, mt_cache_t *cache,
+                            const mt_group_snapshot_t *entry, bool ordered) {
+    new4_list_t want4 = {0}, got4 = {0};
+    new6_list_t want6 = {0}, got6 = {0};
+    mt_ruleset_t rs = {.group = group};
+    mt_err_t err;
+    reference_build_new_lists(&rs, cache, 1001, &want4, &want6, &err);
+    ASSERT_EQ(MT_OK, err);
+    memset(&observed, 0, sizeof(observed));
+    ASSERT_EQ(MT_OK, sync_project(&rs, cache, 1001, entry, &got4, &got6));
+    if (ordered) { ASSERT(observed.creates > 0); }
+    else {
+        ASSERT_EQ(0u, observed.creates);
+        ASSERT_EQ(1u, observed.lists);
+        ASSERT_EQ(mt_cache_domain_count(cache), observed.matches);
+    }
+    CHECK_CALL(equivalent_lists(&want4, &want6, &got4, &got6));
+    lists_clear(&want4, &want6);
+    lists_clear(&got4, &got6);
+    PASS();
+}
+
+TEST reload_projects_cached_names_once_and_preserves_static_host_order(void) {
+    mt_cache_t *cache = mt_cache_create(0);
+    mt_group_t *g = mt_group_new();
+    ASSERT(cache && g);
+    g->enable = true;
+    g->id = (mt_id_t){{1, 2, 3, 4}};
+    ASSERT(add_rule(g, MT_RULE_DOMAIN, "alias.test", true));
+    ASSERT(add_rule(g, MT_RULE_REGEX, "^edge[0-9]+\\.", true));
+    ASSERT(add_rule(g, MT_RULE_NAMESPACE, "zone.test", true));
+    ASSERT(add_rule(g, MT_RULE_WILDCARD, "cdn-*.test", true));
+    ASSERT(add_rule(g, MT_RULE_WILDCARD, "*.off", false));
+    ASSERT(add_rule(g, MT_RULE_SUBNET, "192.0.2.7/32", true));
+    ASSERT(add_rule(g, MT_RULE_SUBNET6, "2001:db8::7/128", true));
+    ASSERT(add_rule(g, MT_RULE_SUBNET6, "::/0", true));
+    for (size_t i = 0; i < SYNC_MATCH_RULES; i++) {
+        ASSERT(add_rule(g, i % 2 ? MT_RULE_SUBNET : MT_RULE_DOMAIN,
+                        i % 2 ? "203.0.113.0/24" : "other.test", true));
+    }
+    mt_config_t cfg = {.groups = &g, .n_groups = 1};
+    mt_ruleset_snapshot_t *snap = mt_ruleset_snapshot_build(&cfg);
+    ASSERT(snap && snap->n_groups == 1);
+    mt_group_snapshot_t *entry = snap->groups[0];
+    cache4(cache, "target.test", 8, 100, 1000);
+    mt_cache_add_alias(cache, "alias.test", "target.test", 60, 1000);
+    cache4(cache, "edge23.test", 8, 200, 1000);
+    cache4(cache, "other.test", 5, 10, 1000);
+    cache6(cache, "gone.zone.test", 11, 1, 1000);
+    cache6(cache, "long.zone.test", 12, 25, 1000);
+    cache6(cache, "cdn-1.test", 12, 60, 1000);
+    cache4(cache, "disabled.off", 15, 30, 1000);
+    CHECK_CALL(compare_snapshot(g, cache, entry, false));
+    mt_group_snapshot_t different = *entry;
+    different.id.b[0] ^= 1;
+    CHECK_CALL(compare_snapshot(g, cache, &different, true));
+    mt_ruleset_t rs = {.group = g};
+    new4_list_t v4 = {0};
+    new6_list_t v6 = {0};
+    memset(&observed, 0, sizeof(observed));
+    observed.fail_list = true;
+    ASSERT_EQ(MT_ERR_NOMEM, sync_project(&rs, cache, 1001, entry, &v4, &v6));
+    lists_clear(&v4, &v6);
+    memset(&observed, 0, sizeof(observed));
+    cache6(cache, "cdn-same.test", 7, 60, 1000);
+    CHECK_CALL(compare_snapshot(g, cache, entry, true));
+    cache4(cache, "other.test", 7, 60, 1000);
+    CHECK_CALL(compare_snapshot(g, cache, entry, true));
+    mt_ruleset_snapshot_free(snap);
+    ASSERT(add_rule(g, MT_RULE_NAMESPACE, ".legacy.test", true));
+    snap = mt_ruleset_snapshot_build(&cfg);
+    ASSERT(snap && !mt_matcher_can_sync_cache(snap->groups[0]->matcher));
+    cache4(cache, "legacy.test", 13, 40, 1000);
+    CHECK_CALL(compare_snapshot(g, cache, snap->groups[0], true));
+    mt_ruleset_snapshot_free(snap);
+    mt_group_free(g);
+    mt_cache_destroy(cache);
+    memset(&observed, 0, sizeof(observed));
+    PASS();
+}
+
 TEST retained_subscription_sync_matches_explicit_group(void) {
     mt_subscription_t *sub = mt_subscription_new();
     mt_group_t *g = mt_group_new();
@@ -846,6 +927,7 @@ int main(int argc, char **argv) {
     RUN_TEST(subnet_masks_cover_each_ipv4_and_ipv6_prefix);
     RUN_TEST(fifty_thousand_subnet_entries_are_indexed_and_ordered);
     RUN_TEST(retained_subscription_sync_matches_explicit_group);
+    RUN_TEST(reload_projects_cached_names_once_and_preserves_static_host_order);
     RUN_TEST(mixed_rules_keep_alias_expiry_max_ttl_and_static_entries);
     RUN_TEST(namespace_edge_cases_keep_single_rule_semantics);
     RUN_TEST(static_host_keys_keep_first_insertion_and_last_kernel_write_order);
