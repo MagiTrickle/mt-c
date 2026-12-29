@@ -264,6 +264,29 @@ The host benchmark keeps kernel routes disabled. For all three formats
 and both collections, run `python3 -B tools/bench/rule_store_io.py --reload`
 from the repository root.
 
+[host-store-reload.csv](host-store-reload.csv) uses the same benchmark
+source from `7219fc2` linked against three backend revisions. The baseline
+is `d000028`. The shared variant is `7219fc2`, including packed rows and
+reuse of identical rows and DNS snapshots. The final variant adds the
+two-byte ID partition in `83b69e5`. Run the three binaries in rotating
+order on the same unmodified input, one process per variant and trial.
+Each of 54 processes validated the 21 hits and 48 misses before and after
+reload. Values below are medians of three runs. Peak RSS is in MiB and
+CPU time is in milliseconds. Timing varied under concurrent VM load.
+
+| Collection | Shape | Rows | Format | Baseline peak | Shared peak | Final peak | Baseline CPU | Final CPU |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Group | no-namespace | 100,000 | gzip | 32.8 | 27.3 | 26.9 | 617.9 | 550.8 |
+| Group | no-namespace | 100,000 | compact | 33.0 | 19.8 | 19.4 | 100.9 | 36.1 |
+| Subscription | no-namespace | 100,000 | gzip | 41.8 | 37.8 | 37.8 | 1070.2 | 699.1 |
+| Subscription | no-namespace | 100,000 | compact | 41.6 | 21.2 | 21.2 | 188.7 | 45.6 |
+| Group | no-namespace | 2,000,000 | compact | 549.4 | 282.6 | 274.5 | 4225.7 | 1188.6 |
+| Group | router | 2,000,000 | compact | 561.3 | 284.9 | 276.8 | 4618.9 | 1072.9 |
+
+These results cover an unchanged file. A DNS rule change, a different
+priority or new content behind a local list can require a fresh matcher.
+On a device near its memory limit this may require stopping the service.
+
 ### Sizes of alternative rule encodings
 
 Run the size comparison on the host with Python 3.12.14 and zlib 1.3.2.
