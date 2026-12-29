@@ -151,6 +151,32 @@ The encoder still needs the complete HTTP body. Concurrent requests,
 kernel sets, an old snapshot during reload and the WebUI have separate
 costs. The peak reported here covers one process and one response.
 
+### Two million editable rows on the host
+
+Peaks include the group model and a DNS snapshot. Numbers are MiB, rounded
+to one decimal place. The packed run used the implementation through
+`1724771`, before the additional regex filter. Both builds read the full
+plain YAML. Neither run included kernel state.
+
+| Workload | YAML | gzip input | Initial peak | Packed peak |
+| --- | ---: | ---: | ---: | ---: |
+| No namespace | 164.4 | 31.9 | 407.4 | 277.8 |
+| Mixed | 166.7 | 33.2 | 441.2 | 311.2 |
+| Exact domain | 165.9 | 33.3 | 417.6 | 295.6 |
+| Simple suffix wildcard | 173.6 | 33.3 | 478.3 | 309.6 |
+| Keyword | 152.6 | 26.5 | 417.2 | 260.5 |
+| General glob | 181.2 | 33.2 | 478.2 | 356.2 |
+| Regular expression | 198.4 | 33.5 | 943.0 | 814.1 |
+| Namespace | 171.7 | 33.1 | 446.6 | 324.5 |
+| IPv4 network | 150.2 | 19.1 | 310.8 | 188.6 |
+| IPv6 network | 161.0 | 18.0 | 311.1 | 188.6 |
+
+The 2M no-namespace input compresses to 33,402,399 bytes. Its decoded
+size is 172,333,840 bytes. Loading that gzip file returned the configured
+size-limit error on both the host and KN-3812. Even a small compressed
+file can exceed the decode budget. The size of an active configuration
+also excludes any staging space required to replace it.
+
 ### Pattern performance
 
 [host-timings.csv](host-timings.csv) compares the original scan with the
@@ -222,6 +248,115 @@ replaced by `z`. The median negative lookup over five trials on the
 first pass consider the long suffixes. The shorter walks only need to
 look for a single-byte keyword. Individual timings varied under load.
 No general speedup is implied for tables containing one type of pattern.
+
+### Regexes with a required ending
+
+[host-regex-tail.csv](host-regex-tail.csv) uses the generated fixtures
+above at 100,000 rows. [host-regex-corpus.csv](host-regex-corpus.csv)
+also tests 100,000 group expressions built from the first 100,000 unique
+names in the same [Majestic sample](../namespace-storage/README.md).
+Timings are aggregate CPU nanoseconds. Divide `hit_ns` or `miss_ns` by
+`repetitions` and the respective query count, then take the median over
+three runs. The shared host was busy with emulation and compilation.
+Small timing differences are inconclusive.
+
+For `majestic`, lowercase each name, escape the dots and wrap it as
+`(^|\.)NAME$`. Query `svc.NAME` and `svc.NAME.invalid` every 3,077th row
+starting at zero, plus the final row. Resolve nested hits to the earliest
+matching row. For `flag` put `(?i)` in front of every tenth expression,
+starting with the first. For `fallback` use `(?m)` at the same positions.
+For `generic` use `(?m)` on all of them. The `shared` fixture uses
+`^svc[0-9]+\.NNNNNNNN\.shared\.test$` with an eight-digit decimal index.
+Probe `svc4` with that index and with the index plus 100,000. The last
+12 bytes are identical across the whole shared fixture.
+
+| Group of 100,000 expressions | Earlier hit, µs | Updated hit, µs | Earlier miss, µs | Updated miss, µs |
+| --- | ---: | ---: | ---: | ---: |
+| Majestic names | 16,049.85 | 12.56 | 48,633.73 | 7.90 |
+| Shared ending | 13,243.44 | 0.94 | 28,128.16 | 1.19 |
+| 10% multiline flag | 17,827.10 | 9,486.10 | 48,859.98 | 22,862.78 |
+| 100% multiline flag | 38,676.66 | 37,105.47 | 111,562.75 | 110,977.27 |
+
+`baseline` is the matcher at `396cd04`. The trials start with 4,096
+buckets and compare tail widths in bytes. `index` uses 6/12, `tri`
+4/12/18, `powers` 4/8/16, `four` 4/6/12/18 and `four10` 4/6/10/16.
+`mask` uses the four widths ending at 18 and hashes only those present
+in a group. `fold` additionally recognizes a leading redundant case
+flag. A `large` suffix, or `large` alone for `index`, means 16,384
+buckets throughout. `adaptive` is the selected implementation from
+`2a6ec77`. It can grow once after 32,768 scanned rules. The selected
+runs use the primary adaptive series for `fallback` and a separate
+control series for its baseline and both `generic` variants.
+
+Only expressions with a provable mandatory tail in a small grammar
+qualify. PCRE2 still verifies every candidate. A group full of unsupported
+syntax retains the cost of scanning all expressions. Processing many
+unrelated names sharing a long literal ending can also put them into
+one bucket. Measure the actual rules before choosing a capacity.
+
+## Router Emulator measurements with editable rules
+
+KN-3812 runs AArch64 with 497,616 KiB of reported RAM. KN-1910 runs
+MIPSel with 124,704 KiB. See the [storage notes](../namespace-storage/README.md)
+for the guest environment. The following three experiments measure
+different resources.
+
+* [router-capacity.csv](router-capacity.csv) runs the in-memory seed
+  expansion above. The process address-space limits were 320 MiB on
+  KN-3812 and 48 MiB on KN-1910. The guest needed another 32 MiB or
+  12 MiB respectively in `MemAvailable` before starting. Start at 2M,
+  falling back to smaller fixtures on allocation failure. A row marked
+  `pass` includes the sampled positive and negative ID checks. The
+  permanent network rows in this experiment occupy model memory only.
+* [router-timings.csv](router-timings.csv) compares 10,000 rows, four
+  paired runs in alternating order. The old matcher scans masks and the
+  updated one indexes literals and glob tails through `1724771`. Measure
+  user and system CPU time for the whole emulator on the host, between
+  receipt of the start and end query markers over SSH. Divide by the
+  number of queries including repetitions. This excludes most startup,
+  parsing and snapshot work. Background guest activity, marker transport
+  and clock granularity affect the measurements. The guest clock itself
+  could move backwards under load.
+* [router-live.csv](router-live.csv) runs the actual daemon with a
+  gzip configuration, DNS clients over UDP and TCP and both kernel sets.
+  For each full run, start a group or sync a typed feed over loopback HTTP,
+  save the configuration, shift every nonempty rule type by one entry,
+  reload the group or sync the new feed, save and restart. Compare all
+  saved rows, types and IDs to the expected sequence. Check all static
+  prefixes returned by `ipset save` in both families, test boundary
+  addresses and sample positive and negative DNS routing. Each new
+  phase uses different response addresses. Where recorded, `cached_hits`
+  counts earlier answers checked against the new rules. Blank fields
+  indicate a measurement was inapplicable or unavailable. `VmHWM` is
+  the daemon's process high-water mark, including prior phases in the
+  same process. It excludes kernel allocations, the WebUI and helper
+  programs. `gzip_bytes` covers the configuration alone.
+
+The original live runs used the package from
+[52480774053](https://github.com/MagiTrickle/mt-c/actions/runs/52480774053)
+with a separate startup script on the disposable guest. Phases 180–185
+exercised 10,000 mixed rules. Phases 186–188 exercised 100,000 mixed group
+rows and retained 99,993 IDs on both machines. KN-1910 hit the 180-second
+startup timeout on restart. The socket appeared after about 176 seconds.
+The same PID subsequently answered HTTP 204 and passed the saved-row,
+DNS and prefix checks. The revised script starts the routing wait when a
+new socket appears, including on the last startup poll. A pre-existing
+socket alone cannot start that second wait.
+
+Phases 189–191 checked 100,000 mixed subscription rows on KN-3812 and
+50,000 on KN-1910. Both first responses were truncated despite successful
+persistence. The clients reported 1,175,832 and 3,491,443 missing bytes
+respectively. The table marks these responses as `short` even when all
+routing checks passed. The first blocked write now starts its own idle
+deadline. Later writes refresh it only after making progress.
+
+Phases 192–198 check individual rule types on cold start. Phases 200–202
+and 204–206 exercise 65,536, 65,537 and 65,535 distinct permanent prefixes
+per family with the default kernel limit. At overflow, the previous
+65,536 prefixes must stay active. This limit is per set and family.
+For example, two million editable rows at the no-namespace ratio would
+require 200,000 IPv4 and 100,000 IPv6 networks in one group. The
+in-memory test cannot demonstrate that those kernel sets would fit.
 
 ## Combining exact names with editable rules
 
