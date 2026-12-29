@@ -145,7 +145,9 @@ mt_err_t mt_app_add_group(mt_app_t *app, mt_group_t *group);
  * reaches a.recordsCache through the RuleSet's owning *App). rs must be one
  * of app's own rulesets (e.g. from mt_app_find_group_by_id). */
 mt_err_t mt_app_sync_group(mt_app_t *app, mt_ruleset_t *rs);
-mt_err_t mt_app_disable_group_for_edit(mt_app_t *app, mt_ruleset_t *rs);
+/* Stage DNS before disabling and removing the group. Consumes the live
+ * ruleset on success. An error keeps the group and the prior snapshot. */
+mt_err_t mt_app_delete_group(mt_app_t *app, mt_ruleset_t *rs);
 /* Replacements consume candidate/rules on success and failure. The group ID
  * must stay the same. Keep the DNS snapshot until sync succeeds. Content
  * updates stage the ipsets. Route changes restore the old group and try to
@@ -157,11 +159,9 @@ mt_err_t mt_app_replace_group_rules(mt_app_t *app, mt_ruleset_t *rs, mt_rule_t *
  * RemoveGroupByIndex/RemoveGroupByID below -- does call Disable() itself)
  * then frees every mt_ruleset_t and empties cfg->groups. */
 void mt_app_clear_groups(mt_app_t *app);
-/* No Disable() call (matches Go exactly: RemoveGroupByIndex/ByID are
- * "dumb" splices -- callers, i.e. the HTTP handlers in Phase 6, disable
- * the group themselves first when it's enabled, exactly like
- * api/v1/handlers.go's DeleteGroup does). Frees the mt_ruleset_t and
- * removes the matching cfg->groups entry. */
+/* Low-level splices mirror Go's RemoveGroupByIndex and RemoveGroupByID.
+ * The caller is responsible for disabling the group first. HTTP DELETE
+ * uses mt_app_delete_group to stage the replacement snapshot. */
 void mt_app_remove_group_by_index(mt_app_t *app, size_t idx);
 bool mt_app_remove_group_by_id(mt_app_t *app, mt_id_t id);
 

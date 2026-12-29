@@ -1367,6 +1367,53 @@ TEST live_acknowledgement_cannot_escalate_to_dns_restart(void)
     free(before); free(after); cJSON_Delete(snapshot); cJSON_Delete(ack); cJSON_Delete(failed); harness_stop(h); stub_stop(&stub); PASS();
 }
 
+TEST failed_snapshot_cancels_group_create_and_delete(void)
+{
+    dns_stub_t stub;
+    ASSERT(stub_start(&stub, 21));
+    harness_t *h = harness_start(stub.port, true);
+    ASSERT(h);
+    uint16_t web = h->config.app.http_web.host.port;
+    uint16_t dns = h->config.app.dns_proxy.host.port;
+    char *before = read_file(h->path);
+    ASSERT(before);
+    const char *path = "/api/v1/groups/bbccddee";
+    const char *create = "{\"id\":\"bbccddee\",\"name\":\"Added\",\"interface\":\"blackhole\","
+                         "\"enable\":true,\"rules\":[{\"type\":\"domain\","
+                         "\"rule\":\"added.test\",\"enable\":true}]}";
+    cJSON *out = NULL;
+    atomic_store(&fail_snapshot, 1);
+    ASSERT_EQ(500, request(web, "POST", "/api/v1/groups?save=true", create, &out));
+    cJSON_Delete(out);
+    ASSERT_EQ(404, request(web, "GET", path, NULL, &out));
+    cJSON_Delete(out);
+    atomic_store(&fail_snapshot, 1);
+    ASSERT_EQ(500, request(web, "DELETE", "/api/v1/groups/aabbccdd?save=true", NULL, &out));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, request(web, "GET", "/api/v1/groups/aabbccdd", NULL, &out));
+    ASSERT_STR_EQ("Keep", text_value(out, "name"));
+    cJSON_Delete(out);
+    char *after = read_file(h->path);
+    ASSERT(after);
+    ASSERT_STR_EQ(before, after);
+    free(before);
+    free(after);
+    ASSERT_EQ(1, dns_query(dns, false, false, NULL));
+    ASSERT_EQ(200, request(web, "GET", "/test/state", NULL, &out));
+    ASSERT_EQ(1, item(out, "set_entries")->valueint);
+    cJSON_Delete(out);
+    ASSERT_EQ(200, request(web, "POST", "/api/v1/groups?save=true", create, &out));
+    ASSERT_STR_EQ("Added", text_value(out, "name"));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, request(web, "DELETE", path, NULL, &out));
+    cJSON_Delete(out);
+    ASSERT_EQ(404, request(web, "GET", path, NULL, &out));
+    cJSON_Delete(out);
+    harness_stop(h);
+    stub_stop(&stub);
+    PASS();
+}
+
 TEST route_change_failure_restores_rules_before_saving(void)
 {
     dns_stub_t stub;
@@ -1861,6 +1908,7 @@ int main(int argc, char **argv)
     RUN_TEST(live_persistence_failure_preserves_memory_file_and_dns);
     RUN_TEST(live_acknowledgement_cannot_escalate_to_dns_restart);
     RUN_TEST(route_change_failure_restores_rules_before_saving);
+    RUN_TEST(failed_snapshot_cancels_group_create_and_delete);
     RUN_TEST(real_dns_upstream_switch_preserves_cache_and_repopulates_sets);
     RUN_TEST(pending_resolution_keeps_dns_live_and_preserves_later_profile_saves);
     RUN_TEST(stale_request_and_invalid_fields_do_not_change_file_or_runtime);

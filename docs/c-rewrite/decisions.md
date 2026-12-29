@@ -6044,3 +6044,12 @@ routing fields. Kernel recovery remains best effort.
 Unit coverage includes duplicate IDs, escaped text, both YAML paths,
 snapshot and ipset failures, a second failure during rollback, unchanged
 saved bytes and a successful retry.
+
+Group creation and deletion had the same failure mode when a large
+replacement DNS snapshot could not be allocated. Creation now builds
+the snapshot before enabling the route and unwinds the appended group
+on failure. HTTP DELETE prepares a view without the target group before
+detaching its route. Both return 500 on a failed snapshot and leave the
+saved file intact. The low-level removal helpers retain their existing
+semantics. The settings harness verifies create, delete and retries with
+a running DNS listener, kernel set doubles and a real config file.

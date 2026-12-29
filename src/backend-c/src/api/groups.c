@@ -437,15 +437,8 @@ static void handle_delete_group(mt_http_req_t *req, mt_http_res_t *res, void *ud
     mt_groups_ctx_t *ctx = ud;
     mt_ruleset_t *rs;
     if (!resolve_group(ctx, req, res, &rs)) { return; }
-    if (mt_ruleset_runtime_enabled(rs)) {
-        mt_err_t err = mt_app_disable_group_for_edit(ctx->app, rs);
-        if (err != MT_OK) {
-            mt_http_res_write_error(res, 500, mt_err_str(err));
-            return;
-        }
-    }
-    mt_id_t id = mt_ruleset_group(rs)->id;
-    mt_app_remove_group_by_id(ctx->app, id);
+    mt_err_t err = mt_app_delete_group(ctx->app, rs);
+    if (err != MT_OK) { mt_http_res_write_error(res, 500, mt_err_str(err)); return; }
     mt_http_res_write(res, 200, NULL, NULL, 0);
     maybe_save(ctx, req, res);
 }

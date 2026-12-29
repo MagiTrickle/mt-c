@@ -658,18 +658,24 @@ static mt_err_t mt_app_add_group_unlocked(mt_app_t *app, mt_group_t *group) {
         return err;
     }
 
-    if (app->running) {
+    mt_ruleset_snapshot_t *snapshot = NULL;
+    if (app->pipeline) {
+        snapshot = mt_ruleset_snapshot_build(app->cfg);
+        if (!snapshot) { err = MT_ERR_NOMEM; }
+    }
+    if (err == MT_OK && app->running) {
         err = mt_ruleset_enable(rs);
         if (err == MT_OK) { err = mt_ruleset_sync(rs, app->cache, (int64_t)time(NULL)); }
-        if (err != MT_OK) {
-            mt_ruleset_disable(rs);
-            rulesets_remove_at(app, app->n_rulesets - 1);
-            mt_ruleset_free(rs);
-            mt_config_remove_group_by_index(app->cfg, group_idx);
-            return err;
-        }
     }
-    republish_or_log(app);
+    if (err != MT_OK) {
+        mt_ruleset_snapshot_free(snapshot);
+        mt_ruleset_disable(rs);
+        rulesets_remove_at(app, app->n_rulesets - 1);
+        mt_ruleset_free(rs);
+        mt_config_remove_group_by_index(app->cfg, group_idx);
+        return err;
+    }
+    if (snapshot) { mt_dns_pipeline_set_snapshot(app->pipeline, snapshot); }
     return MT_OK;
 }
 
@@ -700,6 +706,12 @@ static mt_err_t enable_and_sync_group(mt_app_t *app, mt_ruleset_t *rs) {
     return err;
 }
 
+static void restore_group_route(mt_app_t *app, mt_ruleset_t *rs) {
+    if (mt_ruleset_runtime_enabled(rs)) { return; }
+    mt_err_t err = enable_and_sync_group(app, rs);
+    if (err != MT_OK) { MT_ERROR("failed to restore group route: %s", mt_err_str(err)); }
+}
+
 /* Route identity changed. The previous and candidate sets use the same
  * kernel names, so keep the old model until the new route is usable.
  * On failure disable the candidate before swapping ownership back. */
@@ -720,33 +732,43 @@ static mt_err_t replace_group_route(mt_app_t *app, mt_ruleset_t *rs, mt_group_t 
         if (cleanup != MT_OK) { MT_ERROR("failed to remove candidate route: %s", mt_err_str(cleanup)); }
         swap_group_contents(live, candidate);
     }
-    if (!mt_ruleset_runtime_enabled(rs)) {
-        mt_err_t rollback = enable_and_sync_group(app, rs);
-        if (rollback != MT_OK) { MT_ERROR("failed to restore group route: %s", mt_err_str(rollback)); }
-    }
+    restore_group_route(app, rs);
     return err;
+}
+
+/* Build the snapshot before making kernel changes. NULL candidate
+ * means delete. Only the array is copied, never the rule rows. */
+static mt_err_t prepare_group_snapshot(mt_app_t *app, mt_ruleset_t *rs, mt_group_t *candidate,
+                                       size_t *index, mt_ruleset_snapshot_t **out) {
+    size_t i = 0;
+    while (i < app->n_rulesets && app->rulesets[i] != rs) { i++; }
+    if (i == app->n_rulesets) { return MT_ERR_NOENT; }
+    if (index) { *index = i; }
+    *out = NULL;
+    if (!app->pipeline) { return MT_OK; }
+    mt_config_t view = *app->cfg;
+    view.groups = malloc(view.n_groups * sizeof(*view.groups));
+    if (!view.groups) { return MT_ERR_NOMEM; }
+    memcpy(view.groups, app->cfg->groups, view.n_groups * sizeof(*view.groups));
+    if (candidate) {
+        view.groups[i] = candidate;
+    } else {
+        view.n_groups--;
+        memmove(&view.groups[i], &view.groups[i + 1], (view.n_groups - i) * sizeof(*view.groups));
+    }
+    *out = mt_ruleset_snapshot_build(&view);
+    free(view.groups);
+    return *out ? MT_OK : MT_ERR_NOMEM;
 }
 
 /* Caller holds nf_mu from candidate binding through final publication and
  * freeing superseded data. The committer can never observe a temporary model. */
 static mt_err_t apply_group_contents(mt_app_t *app, mt_ruleset_t *rs, mt_group_t *candidate) {
     if (!mt_id_equal(mt_ruleset_group(rs)->id, candidate->id)) { return MT_ERR_INVAL; }
-    size_t index = 0;
-    while (index < app->n_rulesets && app->rulesets[index] != rs) { index++; }
-    if (index == app->n_rulesets) { return MT_ERR_NOENT; }
-    mt_ruleset_snapshot_t *snapshot = NULL;
-    if (app->pipeline) {
-        mt_config_t view = *app->cfg;
-        view.groups = malloc(view.n_groups * sizeof(*view.groups));
-        if (!view.groups) { return MT_ERR_NOMEM; }
-        memcpy(view.groups, app->cfg->groups, view.n_groups * sizeof(*view.groups));
-        view.groups[index] = candidate;
-        snapshot = mt_ruleset_snapshot_build(&view);
-        free(view.groups);
-        if (!snapshot) { return MT_ERR_NOMEM; }
-    }
+    mt_ruleset_snapshot_t *snapshot;
+    mt_err_t err = prepare_group_snapshot(app, rs, candidate, NULL, &snapshot);
+    if (err != MT_OK) { return err; }
     mt_group_t *live = mt_ruleset_group_mut(rs);
-    mt_err_t err;
     if (mt_ruleset_runtime_enabled(rs) && mt_ruleset_same_route(rs, candidate)) {
         err = mt_ruleset_rebind_group(rs, candidate);
         if (err == MT_OK) {
@@ -795,9 +817,27 @@ mt_err_t mt_app_sync_group(mt_app_t *app, mt_ruleset_t *rs) {
     return r;
 }
 
-mt_err_t mt_app_disable_group_for_edit(mt_app_t *app, mt_ruleset_t *rs) {
+static void unlink_group(mt_app_t *app, size_t index) {
+    mt_ruleset_free(app->rulesets[index]);
+    rulesets_remove_at(app, index);
+    mt_config_remove_group_by_index(app->cfg, index);
+}
+
+mt_err_t mt_app_delete_group(mt_app_t *app, mt_ruleset_t *rs) {
     app_nf_enter(app);
-    mt_err_t err = disable_group_for_edit(rs);
+    size_t index;
+    mt_ruleset_snapshot_t *snapshot = NULL;
+    mt_err_t err = prepare_group_snapshot(app, rs, NULL, &index, &snapshot);
+    if (err == MT_OK && mt_ruleset_runtime_enabled(rs)) {
+        err = disable_group_for_edit(rs);
+        if (err != MT_OK) { restore_group_route(app, rs); }
+    }
+    if (err == MT_OK) {
+        unlink_group(app, index);
+        if (snapshot) { mt_dns_pipeline_set_snapshot(app->pipeline, snapshot); }
+    } else {
+        mt_ruleset_snapshot_free(snapshot);
+    }
     app_nf_leave(app);
     return err;
 }
@@ -820,9 +860,7 @@ void mt_app_clear_groups(mt_app_t *app) {
 
 static void mt_app_remove_group_by_index_unlocked(mt_app_t *app, size_t idx) {
     if (idx >= app->n_rulesets) { return; }
-    mt_ruleset_free(app->rulesets[idx]);
-    rulesets_remove_at(app, idx);
-    mt_config_remove_group_by_index(app->cfg, idx);
+    unlink_group(app, idx);
     republish_or_log(app);
 }
 
