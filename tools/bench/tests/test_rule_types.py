@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Check the mixed fixtures and exercise the real YAML loader and matcher."""
+
+from contextlib import redirect_stdout
+import gzip
+from ipaddress import ip_address, ip_network
+from io import StringIO
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+BENCH = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BENCH))
+import rule_types as fixture
+
+
+def capture(fn, *args):
+    with redirect_stdout(StringIO()) as stream:
+        fn(*args)
+        return stream.getvalue()
+
+
+class RuleTypes(unittest.TestCase):
+    def test_windows(self):
+        for shape in (*fixture.TYPES, "mixed"):
+            with self.subTest(shape=shape):
+                sizes = fixture.quantities(shape, 1000)
+                windows = []
+                for first in (0, 1):
+                    sources = capture(fixture.config, "feed", sizes, first).splitlines()
+                    self.assertEqual(len(set(sources)), 1000)
+                    windows.append(set(sources))
+                    ids = {fixture.identifier(k, i) for k, i in fixture.rules(sizes, first)}
+                    self.assertEqual(len(ids), 1000)
+                    networks = [ip_network(s.split(",")[1]) for s in sources if s.startswith("IP-")]
+                    domains = set()
+                    for line in capture(fixture.cases, sizes, first).splitlines():
+                        fields = line.split()
+                        if len(fields) == 2:
+                            identity, domain = fields
+                            self.assertTrue(identity == "-" or identity in ids)
+                            self.assertNotIn(domain, domains)
+                            domains.add(domain)
+                        else:
+                            family, want, address = fields
+                            host = ip_address(address)
+                            self.assertEqual(host.version, int(family))
+                            self.assertEqual(any(host in net for net in networks), want == "1")
+                self.assertEqual(len(windows[0] - windows[1]), len(sizes))
+        with self.assertRaises(ValueError):
+            fixture.quantities("mixed", 101)
+
+    def test_roundtrip(self):
+        binary = BENCH.parents[1] / "src/backend-c/build/host/bench-rule-types"
+        if not binary.is_file():
+            self.skipTest("build bench_rule_types first")
+        with tempfile.TemporaryDirectory() as work:
+            source, cases, saved, packed = (Path(work) / name for name in ("in", "cases", "out", "gzip"))
+            for shape in (*fixture.TYPES, "mixed"):
+                counts = fixture.quantities(shape, 1000)
+                for first in (0, 1):
+                    cases.write_text(capture(fixture.cases, counts, first))
+                    dns = [s for s in cases.read_text().splitlines() if len(s.split()) == 2]
+                    misses = sum(s.startswith("- ") for s in dns)
+                    for kind in ("group", "subscription"):
+                        with self.subTest(kind=kind, first=first, shape=shape):
+                            source.write_text(capture(fixture.config, kind, counts, first))
+                            packed.write_bytes(gzip.compress(b"configVersion: 0.8.8\n"))
+                            for path, dest in [(source, [saved]), (saved, [packed]), (packed, [])]:
+                                result = json.loads(subprocess.check_output([binary, path, cases, *dest]))
+                                self.assertEqual(result["rows"], 1000)
+                                self.assertEqual(result["hits"], len(dns) - misses)
+                                self.assertEqual(result["misses"], misses)
+                            self.assertEqual(saved.read_bytes(), gzip.decompress(packed.read_bytes()))
+
+
+if __name__ == "__main__":
+    unittest.main()

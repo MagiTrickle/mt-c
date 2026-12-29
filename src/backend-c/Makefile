@@ -455,6 +455,11 @@ bench_large_rules: $(BUILDDIR)/bench-large-rules
 $(BUILDDIR)/bench-large-rules: ../../tools/bench/large-rules.c $(LIB_OBJS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIB_OBJS) $(LDLIBS) $(DEP_LIBS)
 
+.PHONY: bench_rule_types
+bench_rule_types: $(BUILDDIR)/bench-rule-types
+$(BUILDDIR)/bench-rule-types: ../../tools/bench/rule-types.c $(LIB_OBJS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIB_OBJS) $(LDLIBS) $(DEP_LIBS)
+
 .PHONY: bench_namespace_list
 bench_namespace_list: $(BUILDDIR)/bench-namespace-list
 $(BUILDDIR)/bench-namespace-list: ../../tools/bench/namespace-list.c $(LIB_OBJS)

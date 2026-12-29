@@ -63,6 +63,12 @@ jobs:
           build/host/bench-namespace-list generate 2 |
             python3 -B ../../tools/compile_namespace.py --compact --previous "$RUNNER_TEMP/parts1" /dev/stdin "$RUNNER_TEMP/parts2"
           build/host/bench-namespace-list check-parts 2 "$RUNNER_TEMP/parts2"/*.mtn
+      - name: Check editable group and subscription rules across YAML and gzip
+        if: matrix.task == 'build-test' && matrix.variant == 'generic'
+        working-directory: src/backend-c
+        run: |
+          make -j"$(nproc)" CFLAGS_EXTRA=-Werror bench_rule_types
+          python3 -B ../../tools/bench/tests/test_rule_types.py
       - name: Check platform payload isolation
         if: matrix.task == 'build-test'
         run: |
