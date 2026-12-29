@@ -6,13 +6,24 @@
 
 #include "magitrickle/models.h"
 
-cJSON *mt_json_parse_document(const char *text, size_t length) {
-    if (!text || !length || memchr(text, 0, length)) { return NULL; }
-    for (size_t i = 0; i < length; i++) {
-        if (text[i] != '\\') { continue; }
-        if (length - i >= 6 && memcmp(text + i, "\\u0000", 6) == 0) { return NULL; }
-        if (i + 1 < length) { i++; }
+bool mt_json_unsafe_string_encoding(const char *text, size_t length) {
+    if (!text || memchr(text, 0, length)) { return true; }
+    /* cJSON also decodes invalid hex as zero in some versions. Skip
+     * escaped backslashes so a literal "\\u0000" is accepted. */
+    const char *end = text + length;
+    while ((text = memchr(text, '\\', (size_t)(end - text))) != NULL) {
+        if (++text == end) { return true; }
+        if (*text++ != 'u') { continue; }
+        if (end - text < 4 || memcmp(text, "0000", 4) == 0) { return true; }
+        for (size_t i = 0; i < 4; i++) {
+            if (!strchr("0123456789abcdefABCDEF", *text++)) { return true; }
+        }
     }
+    return false;
+}
+
+cJSON *mt_json_parse_document(const char *text, size_t length) {
+    if (!text || !length || mt_json_unsafe_string_encoding(text, length)) { return NULL; }
     const char *end = NULL;
     cJSON *root = cJSON_ParseWithLengthOpts(text, length, &end, false);
     while (end && end < text + length &&

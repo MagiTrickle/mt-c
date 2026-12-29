@@ -6015,3 +6015,32 @@ importer escapes it. Consume that escape and the following byte together
 even when matching a name with its own presentation escapes. Previously
 the first backslash could match by itself, turning the next byte into a
 wildcard. Manual masks still treat backslashes as literal bytes.
+
+## Keeping group edits loadable and recoverable
+
+A bulk rule or whole group PUT could reuse a known ID more than once.
+The response was successful, but the next YAML load would reject the
+duplicate. Track reused IDs alongside freshly allocated ones. Reject
+duplicate reuse before touching the model and always draw a fresh ID
+for a single rule POST. Preserve the existing policy for unknown IDs.
+Reject embedded NUL in YAML keys and values on both the streaming and
+alias paths. Group JSON and strict document parsing also reject encoded
+NUL and invalid Unicode hex escapes that cJSON can decode to NUL. For
+example, a truncated rule type or list identifier could select a
+different local file. Escaped backslashes still represent literal text.
+
+Changing the routing order, interface or enabled flag during a group PUT
+previously replaced the live model before checking whether the new DNS
+snapshot and kernel sets could be built. An oversized set could leave
+the API and DNS pointing at rules the kernel had rejected. Build the
+candidate DNS snapshot first. Under the netfilter lock, keep the old
+model until enable and sync have succeeded. Publish and optionally save
+only after successful application. The two routes share kernel object
+names, so the kernel transition can interrupt routing. On failure restore
+the old model and try to recreate its route. Log any failed restoration
+and retry enable on the next edit, including an edit with unchanged
+routing fields. Kernel recovery remains best effort.
+
+Unit coverage includes duplicate IDs, escaped text, both YAML paths,
+snapshot and ipset failures, a second failure during rollback, unchanged
+saved bytes and a successful retry.

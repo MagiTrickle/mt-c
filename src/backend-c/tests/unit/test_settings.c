@@ -32,6 +32,8 @@ static atomic_bool hold_resolver, resolver_entered, hold_send;
 static atomic_uint held_sends;
 static atomic_int held_fd;
 static mt_fake_ipset_nl_t *current_ipset;
+static atomic_bool fail_group_add;
+static atomic_uint fail_group_creates;
 static mt_fake_ipt_t *current_iptables4;
 
 /* Address discovery is a netlink-backed transport too. Keep the loopback
@@ -226,7 +228,15 @@ mt_ruleset_snapshot_t *__wrap_mt_ruleset_snapshot_build(const mt_config_t *cfg)
 mt_ipset_nl_t *__wrap_mt_ipset_nl_real_new(void);
 mt_ipset_nl_t *__wrap_mt_ipset_nl_real_new(void)
 {
+    if (atomic_load(&fail_group_creates)) {
+        atomic_fetch_sub(&fail_group_creates, 1);
+        current_ipset = NULL;
+        return NULL;
+    }
     current_ipset = mt_fake_ipset_nl_new();
+    if (current_ipset && atomic_exchange(&fail_group_add, false)) {
+        mt_fake_ipset_nl_fail_next(current_ipset, FAKE_IPSET_CALL_ADD, MT_ERR_SYS);
+    }
     return current_ipset ? mt_fake_ipset_nl_as_transport(current_ipset) : NULL;
 }
 
@@ -1357,6 +1367,73 @@ TEST live_acknowledgement_cannot_escalate_to_dns_restart(void)
     free(before); free(after); cJSON_Delete(snapshot); cJSON_Delete(ack); cJSON_Delete(failed); harness_stop(h); stub_stop(&stub); PASS();
 }
 
+TEST route_change_failure_restores_rules_before_saving(void)
+{
+    dns_stub_t stub;
+    ASSERT(stub_start(&stub, 21));
+    harness_t *h = harness_start(stub.port, true);
+    ASSERT(h);
+    uint16_t web = h->config.app.http_web.host.port;
+    uint16_t dns = h->config.app.dns_proxy.host.port;
+    char *before = read_file(h->path);
+    ASSERT(before);
+    const char *path = "/api/v1/groups/aabbccdd?with_rules=true";
+    const char *update = "{\"name\":\"Updated\",\"priority\":77,\"interface\":\"blackhole\","
+                         "\"enable\":true,\"rules\":[{\"type\":\"subnet\","
+                         "\"rule\":\"192.0.2.0/24\",\"enable\":true}]}";
+    cJSON *out = NULL;
+    for (unsigned attempt = 0; attempt < 2; attempt++) {
+        if (attempt == 0) { atomic_store(&fail_snapshot, 1); }
+        else { atomic_store(&fail_group_add, true); }
+        ASSERT_EQ(500, request(web, "PUT", "/api/v1/groups/aabbccdd?save=true", update, &out));
+        cJSON_Delete(out);
+        ASSERT(!atomic_load(&fail_group_add));
+        ASSERT_EQ(200, request(web, "GET", path, NULL, &out));
+        ASSERT_STR_EQ("Keep", text_value(out, "name"));
+        ASSERT_STR_EQ("example.test", text_value(cJSON_GetArrayItem(item(out, "rules"), 0), "rule"));
+        cJSON_Delete(out);
+        char *after = read_file(h->path);
+        ASSERT(after);
+        ASSERT_STR_EQ(before, after);
+        free(after);
+        ASSERT_EQ(1, dns_query(dns, attempt == 1, false, NULL));
+        ASSERT_EQ(200, request(web, "GET", "/test/state", NULL, &out));
+        ASSERT_EQ(1, item(out, "set_entries")->valueint);
+        cJSON_Delete(out);
+    }
+    /* Lose both the new route and the one we try to restore. Retry
+     * first with the original routing identity and then a new one. */
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        atomic_store(&fail_group_creates, 2);
+        ASSERT_EQ(500, request(web, "PUT", "/api/v1/groups/aabbccdd?save=true", update, &out));
+        cJSON_Delete(out);
+        ASSERT_EQ(0u, atomic_load(&fail_group_creates));
+        ASSERT_EQ(200, request(web, "GET", path, NULL, &out));
+        ASSERT_STR_EQ("Keep", text_value(out, "name"));
+        cJSON_Delete(out);
+        if (!attempt) {
+            ASSERT_EQ(200, request(web, "PUT", "/api/v1/groups/aabbccdd",
+                "{\"name\":\"Keep\",\"interface\":\"blackhole\",\"enable\":true}", &out));
+            cJSON_Delete(out);
+            ASSERT_EQ(1, dns_query(dns, false, false, NULL));
+            ASSERT_EQ(200, request(web, "GET", "/test/state", NULL, &out));
+            ASSERT_EQ(1, item(out, "set_entries")->valueint);
+            cJSON_Delete(out);
+        }
+    }
+    ASSERT_EQ(200, request(web, "PUT", "/api/v1/groups/aabbccdd?save=true", update, &out));
+    ASSERT_STR_EQ("Updated", text_value(out, "name"));
+    ASSERT_EQ(77, item(out, "priority")->valueint);
+    cJSON_Delete(out);
+    ASSERT_EQ(200, request(web, "GET", "/test/state", NULL, &out));
+    ASSERT_EQ(1, item(out, "set_entries")->valueint);
+    cJSON_Delete(out);
+    free(before);
+    harness_stop(h);
+    stub_stop(&stub);
+    PASS();
+}
+
 TEST real_dns_upstream_switch_preserves_cache_and_repopulates_sets(void)
 {
     dns_stub_t old, next; ASSERT(stub_start(&old, 10)); ASSERT(stub_start(&next, 20));
@@ -1783,6 +1860,7 @@ int main(int argc, char **argv)
     RUN_TEST(live_settings_preserve_dns_runtime_and_revoke_unauthenticated_streams);
     RUN_TEST(live_persistence_failure_preserves_memory_file_and_dns);
     RUN_TEST(live_acknowledgement_cannot_escalate_to_dns_restart);
+    RUN_TEST(route_change_failure_restores_rules_before_saving);
     RUN_TEST(real_dns_upstream_switch_preserves_cache_and_repopulates_sets);
     RUN_TEST(pending_resolution_keeps_dns_live_and_preserves_later_profile_saves);
     RUN_TEST(stale_request_and_invalid_fields_do_not_change_file_or_runtime);

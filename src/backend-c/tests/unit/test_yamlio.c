@@ -539,6 +539,34 @@ TEST streamed_scalars_keep_yaml_types_and_quoted_text(void)
     PASS();
 }
 
+TEST group_rule_type_and_text_do_not_truncate(void)
+{
+    const char *rows[] = {
+        "type: \"domain\\0-list\", rule: exact",
+        "type: domain, rule: \"left\\0extra\"",
+        "type: \"namespace-list\\0extra\", rule: right",
+        "type: domain-list, rule: \"left\\0extra\"",
+        "\"type\\0extra\": domain, rule: exact",
+        "type: &kind domain, rule: \"left\\0extra\"",
+        "type: &kind domain, \"rule\\0extra\": exact",
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(*rows); i++) {
+        char doc[192];
+        snprintf(doc, sizeof(doc), "configVersion: 0.8\ngroups:\n- rules:\n"
+                 "  - {id: abcd0001, %s}\n", rows[i]);
+        mt_config_t cfg;
+        ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+        ASSERT_EQ(MT_ERR_INVAL, load_str(&cfg, doc));
+        mt_config_clear(&cfg);
+    }
+    mt_config_t cfg;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_ERR_INVAL, load_str(&cfg, "configVersion: 0.8\ngroups:\n- rules:\n"
+              "  - {id: \"abcd0001\\0extra\", type: domain, rule: exact}\n"));
+    mt_config_clear(&cfg);
+    PASS();
+}
+
 TEST group_row_strings_follow_the_last_owner(void)
 {
     mt_config_t cfg;
@@ -1054,6 +1082,7 @@ int main(int argc, char **argv)
     RUN_TEST(save_shape_matches_committed_fixture);
     RUN_TEST(quoted_id_shapes);
     RUN_TEST(streamed_scalars_keep_yaml_types_and_quoted_text);
+    RUN_TEST(group_rule_type_and_text_do_not_truncate);
     RUN_TEST(group_row_strings_follow_the_last_owner);
     RUN_TEST(priority_defaults_boundaries_and_save_reload);
     RUN_TEST(invalid_priorities_preserve_config_before_any_overlay);

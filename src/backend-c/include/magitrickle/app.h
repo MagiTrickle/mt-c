@@ -146,9 +146,10 @@ mt_err_t mt_app_add_group(mt_app_t *app, mt_group_t *group);
  * of app's own rulesets (e.g. from mt_app_find_group_by_id). */
 mt_err_t mt_app_sync_group(mt_app_t *app, mt_ruleset_t *rs);
 mt_err_t mt_app_disable_group_for_edit(mt_app_t *app, mt_ruleset_t *rs);
-/* Content-only replacements consume candidate/rules on success and failure.
- * Same routing identity is required. Keep live model and DNS snapshot until
- * the private ipset fill succeeds; nf_mu covers rebind, apply and ownership. */
+/* Replacements consume candidate/rules on success and failure. The group ID
+ * must stay the same. Keep the DNS snapshot until sync succeeds. Content
+ * updates stage the ipsets. Route changes restore the old group and try to
+ * reactivate its route on error. nf_mu covers the entire transition. */
 mt_err_t mt_app_replace_group_contents(mt_app_t *app, mt_ruleset_t *rs, mt_group_t *candidate);
 mt_err_t mt_app_replace_group_rules(mt_app_t *app, mt_ruleset_t *rs, mt_rule_t **rules, size_t n);
 

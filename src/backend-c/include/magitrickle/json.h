@@ -21,6 +21,9 @@
 
 #include "magitrickle/err.h"
 
+/* Detect raw NUL, encoded NUL and malformed Unicode escapes before cJSON drops string lengths. */
+bool mt_json_unsafe_string_encoding(const char *text, size_t length);
+
 /* Parse one complete JSON document, rejecting raw/escaped NUL before cJSON
  * loses decoded string lengths. Caller applies its own size/schema limits.
  * Literal \\u0000 text is not a NUL. Caller owns the result. */

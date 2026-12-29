@@ -32,9 +32,8 @@ static mt_err_t build_rule(const cJSON *req, mt_id_t id, const mt_rule_t *previo
     return MT_OK;
 }
 
-/* Strict bulk rule PUT rejects unknown IDs. Nested group bodies and
- * single creates assign a new ID instead. Neither can reuse a fresh draw
- * as if it had been part of the original group. */
+/* Strict bulk rule PUT rejects unknown IDs. Nested group bodies assign
+ * a new ID instead. A known ID can only be reused once per replacement. */
 static mt_err_t rule_from_index(const cJSON *req, const mt_id_set_t *baseline,
                                  mt_id_pool_t *pool, bool strict, const mt_rule_t *previous,
                                  mt_rule_t **out) {
@@ -44,10 +43,8 @@ static mt_err_t rule_from_index(const cJSON *req, const mt_id_set_t *baseline,
     if (strict && err != MT_OK) { return err; }
     bool found = err == MT_OK && has_id && mt_id_set_has(baseline, id);
     if (strict && has_id && !found) { return MT_ERR_NOENT; }
-    if (!found) {
-        err = mt_id_pool_unique(pool, baseline, &id);
-        if (err != MT_OK) { return err; }
-    }
+    err = found ? mt_id_set_add(&pool->used, id) : mt_id_pool_unique(pool, baseline, &id);
+    if (err != MT_OK) { return err; }
     return build_rule(req, id, previous, out);
 }
 
@@ -195,14 +192,6 @@ static mt_err_t group_from_req(mt_app_t *app, const cJSON *req, const mt_group_t
     return MT_OK;
 }
 
-/* Keep the live group address stable for its ruleset. */
-static void group_move_into(mt_group_t *into, mt_group_t *from) {
-    mt_group_t previous = *into;
-    *into = *from;
-    *from = previous;
-    mt_group_free(from);
-}
-
 static void must_route(mt_httpd_t *h, const char *method, const char *pattern, mt_http_handler_fn fn,
                        void *ud) {
     if (mt_httpd_route(h, method, pattern, fn, ud) != MT_OK) {
@@ -221,18 +210,6 @@ static void maybe_save(mt_groups_ctx_t *ctx, mt_http_req_t *req, mt_http_res_t *
     if (save_if_requested(ctx, req) != MT_OK) {
         mt_http_res_write_error(res, 500, "failed to save config file; changes are not persisted");
     }
-}
-
-/* Called after every in-place group/rule edit in this file (the handlers
- * that go through mt_ruleset_group_mut rather than one of mt_app_t's own
- * mutation functions, which already republish internally) -- otherwise
- * an HTTP-created rule would update netfilter (via mt_app_sync_group)
- * but never actually become resolvable over DNS. Found as a real gap in
- * Phase 7 while wiring subscription rule sets into the same snapshot;
- * see decisions.md and app.h's mt_app_republish_dns_snapshot doc. */
-static void republish_dns_snapshot(mt_groups_ctx_t *ctx) {
-    mt_err_t err = mt_app_republish_dns_snapshot(ctx->app);
-    if (err != MT_OK) { MT_ERROR("failed to republish DNS-matching snapshot: %s", mt_err_str(err)); }
 }
 
 static bool resolve_group(mt_groups_ctx_t *ctx, mt_http_req_t *req, mt_http_res_t *res, mt_ruleset_t **out) {
@@ -269,7 +246,8 @@ static cJSON *parse_body_json(mt_http_req_t *req, bool strict) {
     size_t body_len;
     const uint8_t *body = mt_http_req_body(req, &body_len);
     if (strict) { return mt_json_parse_document((const char *)body, body_len); }
-    return body_len > 0 ? cJSON_ParseWithLength((const char *)body, body_len) : NULL;
+    if (!body_len || mt_json_unsafe_string_encoding((const char *)body, body_len)) { return NULL; }
+    return cJSON_ParseWithLength((const char *)body, body_len);
 }
 
 /* ---- /api/v1/groups ---------------------------------------------------------- */
@@ -440,8 +418,6 @@ static void handle_put_group(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
         return;
     }
 
-    bool was_enabled = mt_ruleset_runtime_enabled(rs);
-
     mt_group_t *live = mt_ruleset_group_mut(rs);
     mt_group_t *built = NULL;
     const char *err_msg = "invalid group";
@@ -451,29 +427,8 @@ static void handle_put_group(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
         mt_http_res_write_error(res, err == MT_ERR_STATE ? 409 : 400, err_msg);
         return;
     }
-    if (mt_ruleset_same_route(rs, built)) {
-        err = mt_app_replace_group_contents(ctx->app, rs, built);
-        if (err != MT_OK) { mt_http_res_write_error(res, 500, mt_err_str(err)); return; }
-        mt_http_res_write_json(res, 200, mt_group_json(live, true));
-        maybe_save(ctx, req, res);
-        return;
-    }
-    if (was_enabled) {
-        err = mt_app_disable_group_for_edit(ctx->app, rs);
-        if (err != MT_OK) { mt_group_free(built); mt_http_res_write_error(res, 500, mt_err_str(err)); return; }
-    }
-    group_move_into(live, built);
-    republish_dns_snapshot(ctx);
-
-    if (was_enabled) {
-        err = mt_ruleset_enable(rs);
-        if (err == MT_OK) { err = mt_app_sync_group(ctx->app, rs); }
-        if (err != MT_OK) {
-            mt_http_res_write_error(res, 500, mt_err_str(err));
-            return;
-        }
-    }
-
+    err = mt_app_replace_group_contents(ctx->app, rs, built);
+    if (err != MT_OK) { mt_http_res_write_error(res, 500, mt_err_str(err)); return; }
     mt_http_res_write_json(res, 200, mt_group_json(live, true));
     maybe_save(ctx, req, res);
 }
@@ -569,7 +524,9 @@ static void handle_create_rule(mt_http_req_t *req, mt_http_res_t *res, void *ud)
     mt_id_pool_t pool = {0};
     mt_rule_t *rule = NULL;
     mt_err_t build_err = mt_group_collect_rule_ids(group, &baseline, false);
-    if (build_err == MT_OK) { build_err = rule_from_index(json, &baseline, &pool, false, NULL, &rule); }
+    mt_id_t id;
+    if (build_err == MT_OK) { build_err = mt_id_pool_unique(&pool, &baseline, &id); }
+    if (build_err == MT_OK) { build_err = build_rule(json, id, NULL, &rule); }
     mt_id_set_clear(&baseline);
     mt_id_set_clear(&pool.used);
     if (build_err != MT_OK) { single_rule_error(res, json, build_err); }

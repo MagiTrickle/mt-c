@@ -680,10 +680,57 @@ mt_err_t mt_app_add_group(mt_app_t *app, mt_group_t *group) {
     return r;
 }
 
+static mt_err_t disable_group_for_edit(mt_ruleset_t *rs) {
+#ifdef MT_ENTWARE_KN
+    mt_err_t err = mt_ruleset_check_detach(rs);
+    if (err != MT_OK) { return err; }
+#endif
+    return mt_ruleset_disable(rs);
+}
+
+static void swap_group_contents(mt_group_t *live, mt_group_t *candidate) {
+    mt_group_t previous = *live;
+    *live = *candidate;
+    *candidate = previous;
+}
+
+static mt_err_t enable_and_sync_group(mt_app_t *app, mt_ruleset_t *rs) {
+    mt_err_t err = mt_ruleset_enable(rs);
+    if (err == MT_OK) { err = mt_ruleset_sync(rs, app->cache, (int64_t)time(NULL)); }
+    return err;
+}
+
+/* Route identity changed. The previous and candidate sets use the same
+ * kernel names, so keep the old model until the new route is usable.
+ * On failure disable the candidate before swapping ownership back. */
+static mt_err_t replace_group_route(mt_app_t *app, mt_ruleset_t *rs, mt_group_t *candidate) {
+    mt_group_t *live = mt_ruleset_group_mut(rs);
+    bool enabled = mt_ruleset_runtime_enabled(rs);
+    if (!enabled && !app->running) {
+        swap_group_contents(live, candidate);
+        return MT_OK;
+    }
+    /* A previous rollback may have failed to re-enable this route. */
+    mt_err_t err = enabled ? disable_group_for_edit(rs) : MT_OK;
+    if (err == MT_OK) {
+        swap_group_contents(live, candidate);
+        err = enable_and_sync_group(app, rs);
+        if (err == MT_OK) { return MT_OK; }
+        mt_err_t cleanup = mt_ruleset_disable(rs);
+        if (cleanup != MT_OK) { MT_ERROR("failed to remove candidate route: %s", mt_err_str(cleanup)); }
+        swap_group_contents(live, candidate);
+    }
+    if (!mt_ruleset_runtime_enabled(rs)) {
+        mt_err_t rollback = enable_and_sync_group(app, rs);
+        if (rollback != MT_OK) { MT_ERROR("failed to restore group route: %s", mt_err_str(rollback)); }
+    }
+    return err;
+}
+
 /* Caller holds nf_mu from candidate binding through final publication and
  * freeing superseded data. The committer can never observe a temporary model. */
 static mt_err_t apply_group_contents(mt_app_t *app, mt_ruleset_t *rs, mt_group_t *candidate) {
-    if (!mt_ruleset_same_route(rs, candidate)) { return MT_ERR_INVAL; }
+    if (!mt_id_equal(mt_ruleset_group(rs)->id, candidate->id)) { return MT_ERR_INVAL; }
     size_t index = 0;
     while (index < app->n_rulesets && app->rulesets[index] != rs) { index++; }
     if (index == app->n_rulesets) { return MT_ERR_NOENT; }
@@ -699,16 +746,19 @@ static mt_err_t apply_group_contents(mt_app_t *app, mt_ruleset_t *rs, mt_group_t
         if (!snapshot) { return MT_ERR_NOMEM; }
     }
     mt_group_t *live = mt_ruleset_group_mut(rs);
-    mt_err_t err = mt_ruleset_rebind_group(rs, candidate);
-    if (err == MT_OK && mt_ruleset_runtime_enabled(rs)) {
-        err = mt_ruleset_sync(rs, app->cache, (int64_t)time(NULL));
+    mt_err_t err;
+    if (mt_ruleset_runtime_enabled(rs) && mt_ruleset_same_route(rs, candidate)) {
+        err = mt_ruleset_rebind_group(rs, candidate);
+        if (err == MT_OK) {
+            err = mt_ruleset_sync(rs, app->cache, (int64_t)time(NULL));
+        }
+        (void)mt_ruleset_rebind_group(rs, live);
+        if (err == MT_OK) { swap_group_contents(live, candidate); }
+    } else {
+        err = replace_group_route(app, rs, candidate);
     }
-    (void)mt_ruleset_rebind_group(rs, live);
     if (err == MT_OK) {
-        mt_group_t previous = *live;
-        *live = *candidate;
         live->rules_revision = 0;
-        *candidate = previous; /* caller frees exactly the superseded ownership */
         if (snapshot) { mt_dns_pipeline_set_snapshot(app->pipeline, snapshot); snapshot = NULL; }
     }
     mt_ruleset_snapshot_free(snapshot);
@@ -747,11 +797,7 @@ mt_err_t mt_app_sync_group(mt_app_t *app, mt_ruleset_t *rs) {
 
 mt_err_t mt_app_disable_group_for_edit(mt_app_t *app, mt_ruleset_t *rs) {
     app_nf_enter(app);
-    mt_err_t err = MT_OK;
-#ifdef MT_ENTWARE_KN
-    err = mt_ruleset_check_detach(rs);
-#endif
-    if (err == MT_OK) { err = mt_ruleset_disable(rs); }
+    mt_err_t err = disable_group_for_edit(rs);
     app_nf_leave(app);
     return err;
 }

@@ -452,6 +452,73 @@ TEST rule_crud_roundtrip(void) {
     PASS();
 }
 
+TEST group_rule_replacement_and_append_keep_unique_ids(void) {
+    harness_t *h = harness_start_saved(true);
+    ASSERT(h);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups?save=true",
+        "{\"id\":\"aabbccdd\",\"rules\":[{\"type\":\"domain\",\"rule\":\"first.test\"}]}", &out));
+    cJSON *first = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(out, "rules"), 0);
+    char id[9], body[256];
+    snprintf(id, sizeof(id), "%s", jstr(first, "id"));
+    cJSON_Delete(out);
+
+    const char *path = "/api/v1/groups/aabbccdd/rules?save=true";
+    snprintf(body, sizeof(body), "{\"rules\":[{\"id\":\"%s\"},{\"id\":\"%s\"}]}", id, id);
+    ASSERT_EQ(400, do_request("PUT", path, body, NULL));
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/aabbccdd?save=true", body, NULL));
+
+    /* A client can clone a rule while keeping its original ID in the
+     * request. Creating a row must always give the clone a fresh ID. */
+    snprintf(body, sizeof(body), "{\"id\":\"%s\",\"type\":\"domain\",\"rule\":\"second.test\"}", id);
+    ASSERT_EQ(200, do_request("POST", path, body, &out));
+    ASSERT(strcmp(jstr(out, "id"), id) != 0);
+
+    mt_config_t saved;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&saved));
+    ASSERT_EQ(MT_OK, mt_config_load_file(&saved, h->save_path));
+    ASSERT_EQ(1, saved.n_groups);
+    ASSERT_EQ(2, saved.groups[0]->n_rules);
+    mt_rule_t **rules = saved.groups[0]->rules;
+    char actual[MT_ID_STR_LEN];
+    mt_id_format(rules[0]->id, actual);
+    ASSERT_STR_EQ(id, actual);
+    mt_id_format(rules[1]->id, actual);
+    ASSERT_STR_EQ(jstr(out, "id"), actual);
+    ASSERT_STR_EQ("first.test", rules[0]->rule);
+    ASSERT_STR_EQ("second.test", rules[1]->rule);
+    mt_config_clear(&saved);
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST group_rules_reject_embedded_nul_before_lookup(void) {
+    harness_t *h = harness_start();
+    ASSERT(h);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups", "{\"id\":\"aabbccdd\"}", NULL));
+    const char *path = "/api/v1/groups/aabbccdd/rules";
+    const char *bad[] = {
+        "{\"type\":\"domain\\u0000-list\",\"rule\":\"example\"}",
+        "{\"type\":\"domain-list\",\"rule\":\"left\\u0000extra\"}",
+        "{\"type\":\"namespace-list\\u0000extra\",\"rule\":\"right\"}",
+        "{\"type\":\"domain\\u000g-list\",\"rule\":\"example\"}",
+        "{\"type\":\"domain\",\"rule\":\"a\\u00fgb\"}",
+    };
+    cJSON *out = NULL;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+        ASSERT_EQ(400, do_request("POST", path, bad[i], &out));
+        ASSERT_STR_EQ("failed to parse request", jstr(out, "error"));
+        cJSON_Delete(out);
+    }
+    ASSERT_EQ(200, do_request("POST", path,
+        "{\"type\":\"wildcard\",\"rule\":\"*\\\\u0000*\"}", &out));
+    ASSERT_STR_EQ("*\\u0000*", jstr(out, "rule"));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
 TEST rejected_namespace_lists_keep_live_and_saved_rules(void) {
     harness_t *h = harness_start_saved(true);
     ASSERT(h);
@@ -936,6 +1003,8 @@ int main(int argc, char **argv) {
     RUN_TEST(delete_group_removes_it);
     RUN_TEST(put_groups_bulk_replace_reuses_ids_and_validates);
     RUN_TEST(rule_crud_roundtrip);
+    RUN_TEST(group_rule_replacement_and_append_keep_unique_ids);
+    RUN_TEST(group_rules_reject_embedded_nul_before_lookup);
     RUN_TEST(rejected_namespace_lists_keep_live_and_saved_rules);
     RUN_TEST(put_rules_strict_id_validation);
     RUN_TEST(rule_created_via_http_is_dns_matchable);

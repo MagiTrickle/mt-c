@@ -38,8 +38,11 @@ static mt_err_t next_event(reader_t *r)
     if (!yaml_parser_parse(r->parser, &r->event)) {
         return r->parser->error == YAML_MEMORY_ERROR ? MT_ERR_NOMEM : MT_ERR_PROTO;
     }
-    /* An anchor can be referenced beyond the lifetime of its row. */
     yaml_event_t *e = &r->event;
+    /* Keys and values become C strings in both parsing paths. */
+    if (e->type == YAML_SCALAR_EVENT &&
+        memchr(e->data.scalar.value, 0, e->data.scalar.length)) { return MT_ERR_INVAL; }
+    /* An anchor can be referenced beyond the lifetime of its row. */
     if (e->type == YAML_ALIAS_EVENT ||
         (e->type == YAML_SCALAR_EVENT && e->data.scalar.anchor) ||
         (e->type == YAML_MAPPING_START_EVENT && e->data.mapping_start.anchor) ||
@@ -300,6 +303,16 @@ static mt_err_t parse_yaml(yaml_document_t *doc, rows_t *rows, FILE *file, const
             if (err != MT_OK) { yaml_document_delete(doc); }
         } else {
             err = yaml_parser_load(&parser, doc) ? MT_OK : MT_ERR_PROTO;
+            if (err == MT_OK) {
+                for (const node_t *n = doc->nodes.start; n != doc->nodes.top; n++) {
+                    if (n->type == YAML_SCALAR_NODE &&
+                        memchr(n->data.scalar.value, 0, n->data.scalar.length)) {
+                        yaml_document_delete(doc);
+                        err = MT_ERR_INVAL;
+                        break;
+                    }
+                }
+            }
         }
         yaml_parser_delete(&parser);
         if (file) {

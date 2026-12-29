@@ -66,6 +66,8 @@ Routes (all under `/api/v1`):
 | POST /groups?save=bool | create; 200 group with rules |
 | GET/PUT/DELETE /groups/{id} | invalid hex id → 400; unknown → 404 (middleware); PUT keeps rules if `rules` absent; ID mismatch in body → 400 |
 | GET /groups/{id}/rules … | same pattern per-rule; unknown rule → 404 |
+| Group rule identity | POST appends with a fresh ID. Whole group and bulk rules PUT can reuse each known rule ID once. Duplicate reuse → 400. |
+| Group edits | Embedded NUL in YAML scalars, group JSON and strict JSON documents is invalid. A failed PUT snapshot or route application → 500. Keep the prior group and DNS snapshot, skip saving and attempt to restore the prior route. |
 | GET /subscriptions?with_rules | 200 list |
 | PUT /subscriptions?save | replace; 400 on invalid/dup; 200 `{"status":"ok"}` |
 | POST /subscriptions?save&fetch=bool | create; `fetch=true` downloads using `fetchInterface` before adding, without accepting client rules (D-67); dup ID → 409; missing url → 400 |
