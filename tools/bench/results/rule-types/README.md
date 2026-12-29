@@ -635,6 +635,44 @@ For example, two million editable rows at the no-namespace ratio would
 require 200,000 IPv4 and 100,000 IPv6 networks in one group. The
 in-memory test cannot demonstrate that those kernel sets would fit.
 
+### Signed WebUI updates and manual storage selection
+
+[router-web-storage.csv](router-web-storage.csv) records two disposable
+Keenetic guests. Both started with the 0.9.4 IPK and a 1,000-row
+`group router` fixture. The 1.0.0 and 1.0.1 version strings identify
+local test packages assembled with the corresponding CI package templates
+and target builds from the source commit in the table. They were signed
+with an ephemeral test key. No release was published.
+
+1. Save the fixture through the daemon. Use Chromium to select the
+   offered update, click once, check the single POST, job result and
+   installed version, then compare the running binary with the new IPK.
+   The release listing, manifests, signatures and packages come from a
+   local test server. Verify that the guest rejects its TLS certificate
+   before trusting the lab CA in that disposable guest.
+2. Check that the YAML SHA-256 survived the update. Stop the service,
+   [convert to compact](../../../../docs/config-storage.md) and export
+   it back to YAML. Check both outputs and compare the exported YAML
+   byte for byte with the daemon's saved YAML. Activate the compact
+   file and start the daemon. This reduced 100,157 bytes to 14,360.
+3. Offer 1.0.1 with a manifest signed by another key. Verify that the
+   installer reports an invalid manifest without fetching the IPK,
+   changing the PID, replacing the binary or modifying the file. Retry
+   explicitly with a valid signature. Verify a new process and the
+   unchanged compact file hash. Restore the guest's original trust
+   material, name resolution and fixture after testing.
+
+At the start and after every step, check all rules including order, IDs,
+types and enabled flags, settings, 52 UDP and 17 TCP queries and the
+permanent 20 IPv4 and 10 IPv6 networks. `shutdown_lines` counts daemon
+shutdowns in package-manager and installer output. The installer in
+0.9.4 stopped the daemon twice, as did the earlier KN-1910 test build.
+The KN-3812 update from 1.0.0 with 8e80a0e stopped it once. The new
+installer still calls the readiness check after opkg starts the new
+binary. Initial attempts under CPU contention on both guests failed to
+reach the local release server before fetching an IPK. The table records
+the completed flows after reserving host CPU time for the guest.
+
 ### Preprocessing adjacent networks
 
 [host-cidr.csv](host-cidr.csv) isolates the 300,000 permanent networks
