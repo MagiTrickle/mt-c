@@ -5,6 +5,8 @@
  * "check-range FILE FIRST LENGTH" probes part of a full COUNT-key file.
  * DIVERSE=1 selects 65,521 distinct suffixes in both modes.
  * SCATTER=1 uses the same suffixes with 16 hex digits per host.
+ * EXACT=1 selects the mixed_domain_list.py exact names and checks
+ * that changes of case and extra labels both miss.
  * An explicit COUNT uses eight digits. "sorted" streams the single-zone
  * fixture in compiler order so large tests need no plaintext staging. */
 #include "magitrickle/rulesnap.h"
@@ -37,10 +39,14 @@ static double cpu_seconds(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-static bool diverse, scatter;
+static bool diverse, scatter, exact;
 
 static int name_for(char *name, size_t capacity, unsigned i)
 {
+    if (exact) {
+        return snprintf(name, capacity, "www.d%08" PRIx32 ".zone%05u.test",
+                        (uint32_t)i * UINT32_C(2654435761), i % 65521u);
+    }
     if (scatter) {
         return snprintf(name, capacity, "www.%016" PRIx64 ".zone%05u.test",
                         i * UINT64_C(6364136223846793005), i % 65521u);
@@ -87,9 +93,11 @@ static void check_files(char **paths, size_t files, unsigned first, unsigned len
     size_t total = 0;
     for (size_t j = 0; j < files; j++) {
         rules[j] = &items[j];
-        items[j] = (mt_rule_t){.type = MT_RULE_NAMESPACE_LIST, .rule = "large", .enable = true,
+        items[j] = (mt_rule_t){.type = exact ? MT_RULE_DOMAIN_LIST : MT_RULE_NAMESPACE_LIST,
+                               .rule = "large", .enable = true,
                                .id = {{0x11, 0x22, 0x33, (uint8_t)(0x44 + j)}}};
         CHECK(mt_namespace_index_load(paths[j], &items[j].namespace_index) == MT_OK);
+        CHECK(mt_namespace_index_exact(items[j].namespace_index) == exact);
         total += mt_namespace_index_count(items[j].namespace_index);
     }
     CHECK(total == count);
@@ -114,8 +122,8 @@ static void check_files(char **paths, size_t files, unsigned first, unsigned len
         CHECK(id);
         size_t which = (size_t)id->b[3] - 0x44;
         CHECK(which < files && mt_id_equal(*id, items[which].id));
-        if ((i - first) % 100 == 0) { CHECK(mt_matcher_match(matcher, name)); }
-        name[4] = 'x';
+        if ((i - first) % 100 == 0) { CHECK(mt_matcher_match(matcher, name) == !exact); }
+        name[4] = exact ? 'D' : 'x';
         CHECK(!mt_matcher_match(matcher, name + 4));
         if (i - first + 1 == next_report && next_report < length) {
             fprintf(stderr, "checked %u of %u keys\n", next_report, length);
@@ -168,8 +176,11 @@ int main(int argc, char **argv)
         return 0;
     }
     const char *shape = getenv("DIVERSE"), *hex = getenv("SCATTER");
+    const char *strict = getenv("EXACT");
+    exact = strict && !strcmp(strict, "1");
     scatter = hex && !strcmp(hex, "1");
     diverse = scatter || (shape && !strcmp(shape, "1"));
+    if (exact && diverse) { return 2; }
     const char *limit = getenv("COUNT");
     if (limit) {
         char *end;
@@ -197,7 +208,7 @@ int main(int argc, char **argv)
         return 0;
     }
     bool sorted = !strcmp(argv[1], "sorted");
-    if (sorted && (diverse || !limit)) { return 2; }
+    if (sorted && (exact || diverse || !limit)) { return 2; }
     bool generate_mode = sorted || !strcmp(argv[1], "generate");
     if (!generate_mode && strcmp(argv[1], "check")) { return 2; }
     int base = generate_mode ? 2 : 3;

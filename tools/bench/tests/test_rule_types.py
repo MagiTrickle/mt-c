@@ -17,6 +17,7 @@ import unittest
 BENCH = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BENCH))
 import rule_types as fixture
+import mixed_domain_list as mixed
 
 
 def capture(fn, *args):
@@ -26,6 +27,26 @@ def capture(fn, *args):
 
 
 class RuleTypes(unittest.TestCase):
+    def test_exact_mixture(self):
+        self.assertEqual(mixed.EXACT + sum(mixed.EDITABLE.values()), 2_000_000)
+        self.assertEqual(set(mixed.EDITABLE), set(fixture.TYPES) - {"domain", "namespace"})
+        with tempfile.TemporaryDirectory() as work:
+            parts = Path(work)
+            cuts = [mixed.pattern(i) for i in range(1, 8)]
+            (parts / "exact-bounds.txt").write_text("\n".join(sorted(cuts, key=lambda x: x[::-1])))
+            for first in (0, 1):
+                samples = [line.split() for line in capture(mixed.cases, parts, first).splitlines()]
+                dns = {entry[1]: entry[0] for entry in samples if len(entry) == 2}
+                self.assertEqual(len(dns), sum(len(entry) == 2 for entry in samples))
+                self.assertLessEqual(len(dns), 254)
+                self.assertEqual(dns[mixed.pattern(0)] == "-", bool(first))
+                self.assertEqual(dns[mixed.pattern(mixed.EXACT)] != "-", bool(first))
+                self.assertEqual(dns["www." + mixed.pattern(1)], "-")
+                ids = {fixture.identifier(k, i) for k, i in fixture.rules(mixed.EDITABLE, first)}
+                ids.update(mixed.list_id(i) for i in range(1, 9))
+                self.assertEqual(len(ids), 50_008)
+                self.assertFalse(set(dns.values()) - ids - {"-"})
+
     def test_windows(self):
         for shape in (*fixture.TYPES, *fixture.MIXTURES):
             with self.subTest(shape=shape):

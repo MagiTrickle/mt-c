@@ -33,7 +33,7 @@ jobs:
         run: |
           make -j"$(nproc)" CFLAGS_EXTRA=-Werror
           make -j"$(nproc)" test
-      - name: Check the namespace compiler against the production matcher
+      - name: Check namespace and exact lists against the production matcher
         if: matrix.task == 'build-test' && matrix.variant == 'generic'
         working-directory: src/backend-c
         run: |
@@ -63,6 +63,11 @@ jobs:
           build/host/bench-namespace-list generate 2 |
             python3 -B ../../tools/compile_namespace.py --compact --previous "$RUNNER_TEMP/parts1" /dev/stdin "$RUNNER_TEMP/parts2"
           build/host/bench-namespace-list check-parts 2 "$RUNNER_TEMP/parts2"/*.mtn
+          unset SCATTER
+          export EXACT=1
+          build/host/bench-namespace-list generate |
+            python3 -B ../../tools/compile_namespace.py --compact --exact --parts 8 /dev/stdin "$RUNNER_TEMP/domains"
+          build/host/bench-namespace-list check-parts 0 "$RUNNER_TEMP/domains"/*.mtn
       - name: Check editable group and subscription rules across YAML and gzip
         if: matrix.task == 'build-test' && matrix.variant == 'generic'
         working-directory: src/backend-c
