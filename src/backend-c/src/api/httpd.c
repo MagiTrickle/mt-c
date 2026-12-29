@@ -51,6 +51,7 @@ struct mt_http_req {
 
 struct mt_http_res {
     mt_http_deferred_t *deferred;
+    bool waits_for_fetch;
     int status;
     kv_t headers[MT_HTTPD_MAX_RES_HEADERS];
     size_t n_headers;
@@ -364,16 +365,20 @@ static void on_idle_timeout(mt_loop_t *loop, void *ud) {
     conn_close(c);
 }
 
-static void reset_idle_timer(mt_http_conn_t *c) {
+static void arm_connection_timer(mt_http_conn_t *c, uint64_t timeout_ms) {
     if (c->idle_timer_id) {
         mt_loop_del_timer(c->server->loop, c->idle_timer_id);
         c->idle_timer_id = 0;
     }
-    mt_loop_add_timer(c->server->loop, MT_HTTPD_IDLE_TIMEOUT_MS, 0, on_idle_timeout, c,
+    mt_loop_add_timer(c->server->loop, timeout_ms, 0, on_idle_timeout, c,
                       &c->idle_timer_id);
 }
 
-static void conn_reset_for_next_request(mt_http_conn_t *c) {
+static void reset_idle_timer(mt_http_conn_t *c) {
+    arm_connection_timer(c, MT_HTTPD_IDLE_TIMEOUT_MS);
+}
+
+static void release_request(mt_http_conn_t *c) {
     c->server->reserved_body_bytes -= c->reserved_body_bytes;
     c->reserved_body_bytes = 0;
     free(c->rbuf); c->rbuf = NULL; c->rbuf_cap = 0;
@@ -382,6 +387,10 @@ static void conn_reset_for_next_request(mt_http_conn_t *c) {
     c->header_end = 0;
     c->content_length = 0;
     memset(&c->req, 0, sizeof(c->req));
+}
+
+static void conn_reset_for_next_request(mt_http_conn_t *c) {
+    release_request(c);
     free(c->wbuf);
     c->wbuf = NULL;
     c->wbuf_len = 0;
@@ -533,12 +542,19 @@ mt_http_deferred_t *mt_http_res_defer(mt_http_req_t *req, mt_http_res_t *res) {
     return pending;
 }
 
+mt_http_deferred_t *mt_http_res_defer_fetch(mt_http_req_t *req, mt_http_res_t *res) {
+    mt_http_deferred_t *pending = mt_http_res_defer(req, res);
+    if (pending) { res->waits_for_fetch = true; }
+    return pending;
+}
+
 void mt_http_res_cancel_defer(mt_http_res_t *res) {
     mt_http_deferred_t *p = res->deferred;
     if (!p) { return; }
     if (p->conn) { p->conn->pending = NULL; }
     free(p);
     res->deferred = NULL;
+    res->waits_for_fetch = false;
 }
 
 void mt_http_deferred_json(mt_http_deferred_t *p, int status, cJSON *obj) {
@@ -739,10 +755,15 @@ static void handle_complete_request(mt_http_conn_t *c) {
         return;
     }
     if (res.deferred) {
-        /* Disable reads until the response completes; keep HUP/ERR and
-         * the idle timer so disconnect/timeout detaches the weak handle. */
+        /* Queuing and parsing up to 100k rows can outlast a read timeout.
+         * Drop the input before waiting. Completion starts a fresh write
+         * timer on backpressure. HUP/ERR still detach the weak handle. */
         free(res.body);
-        if (mt_loop_mod_fd(c->server->loop, c->fd, 0) != MT_OK) { conn_close(c); }
+        if (res.waits_for_fetch) {
+            release_request(c);
+            arm_connection_timer(c, MT_HTTPD_FETCH_WAIT_MS);
+        }
+        if (!c->idle_timer_id || mt_loop_mod_fd(c->server->loop, c->fd, 0) != MT_OK) { conn_close(c); }
         return;
     }
     if (!res.responded) { mt_http_res_write_error(&res, 500, "handler produced no response"); }

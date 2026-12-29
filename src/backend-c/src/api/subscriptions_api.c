@@ -456,7 +456,7 @@ static void begin_create(mt_subs_ctx_t *ctx, mt_subscription_t *sub,
     p->ctx = ctx; p->sub = sub;
     const char *save = mt_http_req_query(req, "save");
     p->save = !(save && strcmp(save, "false") == 0);
-    p->response = mt_http_res_defer(req, res);
+    p->response = mt_http_res_defer_fetch(req, res);
     mt_err_t err = p->response ? mt_sub_fetcher_submit_rules(ctx->fetcher, sub->url, sub->fetch_iface, create_fetched, p)
                                : MT_ERR_NOMEM;
     if (err != MT_OK) {
@@ -642,7 +642,7 @@ static void handle_sync_subscription(mt_http_req_t *req, mt_http_res_t *res, voi
         pending->ctx = ctx;
         const char *save = mt_http_req_query(req, "save");
         pending->save = !(save && strcmp(save, "false") == 0);
-        pending->response = mt_http_res_defer(req, res);
+        pending->response = mt_http_res_defer_fetch(req, res);
         if (!pending->response) {
             free(pending); cJSON_Delete(json);
             mt_http_res_write_error(res, 500, "out of memory");
@@ -710,7 +710,7 @@ static void handle_get_subscription_rules(mt_http_req_t *req, mt_http_res_t *res
     if (ctx->fetcher) {
         pending_preview_t *p = calloc(1, sizeof(*p));
         if (!p) { mt_http_res_write_error(res, 500, "out of memory"); return; }
-        p->summary = summary; p->response = mt_http_res_defer(req, res);
+        p->summary = summary; p->response = mt_http_res_defer_fetch(req, res);
         mt_err_t err = p->response ? mt_sub_fetcher_submit_rules(ctx->fetcher, url, iface, preview_fetched, p)
                                    : MT_ERR_NOMEM;
         if (err != MT_OK) {

@@ -5958,10 +5958,29 @@ could therefore close a connection that was still making progress.
 
 When the response first blocks, start a fresh 30-second idle timer. Renew
 it only when another write has advanced the byte offset. A spurious
-writable event cannot extend a stall. Keep the existing timeout while
-waiting for an asynchronous callback, keep-alive reset, streaming deadlines
-and disconnect behavior. The socketpair test drives repeated blocked and
+writable event cannot extend a stall. Keep the existing keep-alive reset,
+streaming deadlines and disconnect behavior. The socketpair test drives repeated blocked and
 successful writes on a deferred response and verifies the armed timer.
+
+An accepted subscription fetch has a separate wait before the first
+response byte. Under load on KN-1910, a second 100,000-row manual sync
+lost the connection before its HTTP header. The new rows still reached
+the file and kernel sets. The read timer continued to run while the job
+waited for a worker and parsed the list.
+
+Give accepted subscription and Hosts fetches a single 120-second deadline
+from dispatch. This allows two waves of jobs in the four-job parse queue
+and time for parsing on small CPUs. Workers own all inputs by this point,
+so release the request buffer and its listener reservation. Preserve the
+15-second libcurl timeout, input limits and ordinary 30-second idle times.
+Other deferred operations keep their existing deadlines. Timeout or peer
+disconnect detaches the reply without cancelling an accepted update.
+The timer runs on the loop and cannot preempt a synchronous apply or save.
+
+As specified by D-66, persist only successful changed automatic refreshes.
+An attempted change can set the changed flag even after a failed rebuild
+restores the previous rules. Do not rewrite the file in that case.
+Manual sync still allows a retry of a previously failed save.
 
 ## Reject a permanent ipset overflow before filling a staging set
 

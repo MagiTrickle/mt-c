@@ -39,13 +39,16 @@
 #define MT_HTTPD_MAX_HEADER_BYTES 8192
 #define MT_HTTPD_MAX_BODY_BYTES ((size_t)1024 * 1024)
 /* Large rule edits/imports only; unrelated routes keep the 1 MiB cap.
- * Aggregate in-flight input reservation is per listener, released after each
- * response (including keep-alive), timeout, error and disconnect. */
+ * Aggregate input reservation is per listener. Release it once a subscription
+ * worker owns its inputs, or on response, timeout, error or disconnect. */
 #define MT_HTTPD_MAX_RULE_BODY_BYTES ((size_t)16 * 1024 * 1024)
 #define MT_HTTPD_MAX_INFLIGHT_BODY_BYTES ((size_t)32 * 1024 * 1024)
 #define MT_HTTPD_MAX_CONNS 64
 #define MT_HTTPD_MAX_PARAMS 4
 #define MT_HTTPD_IDLE_TIMEOUT_MS 30000
+/* Absolute wait while a queued subscription is downloaded and parsed.
+ * Reads and stalled writes still use the ordinary connection idle time. */
+#define MT_HTTPD_FETCH_WAIT_MS 120000
 
 typedef struct mt_httpd mt_httpd_t;
 typedef struct mt_http_req mt_http_req_t;
@@ -60,6 +63,8 @@ void mt_http_res_on_sent(mt_http_res_t *res, mt_http_sent_fn callback, void *use
  * Completion remains safe after peer disconnect/server destruction. On a
  * failed enqueue cancel the deferral and write a normal immediate error. */
 mt_http_deferred_t *mt_http_res_defer(mt_http_req_t *req, mt_http_res_t *res);
+/* Subscription fetchers must copy all inputs before the handler returns. */
+mt_http_deferred_t *mt_http_res_defer_fetch(mt_http_req_t *req, mt_http_res_t *res);
 void mt_http_res_cancel_defer(mt_http_res_t *res);
 void mt_http_deferred_json(mt_http_deferred_t *pending, int status, cJSON *obj);
 void mt_http_deferred_error(mt_http_deferred_t *pending, int status, const char *msg);
