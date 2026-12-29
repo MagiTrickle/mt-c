@@ -1,10 +1,11 @@
-# HTTP and DNS latency during rule exports
+# HTTP and DNS latency during rule exports and config saves
 
 This Linux host benchmark measures whether the event loop can serve a small
-HTTP request and a DNS query while preparing and sending a large HTTP reply.
+HTTP request and a DNS query during a large HTTP reply or a config save.
 The server uses the production config loader, matcher, DNS proxy, HTTP routes
-and event loop. The match sink only counts actions. It never starts routing,
-writes the config or needs root. All listeners and the UDP stub use ephemeral
+and event loop. The match sink only counts actions. The server never starts
+routing or needs root. The default export test is read-only. The optional save
+test writes to a private copy. All listeners and the UDP stub use ephemeral
 ports on 127.0.0.1. Use synthetic input because the test routes have no auth.
 
 ## Build and run
@@ -48,9 +49,60 @@ reference array contains 183,800,559 bytes including the brackets, with SHA-256
 `f4f647c262781f85264d121275d09c1b88de03535af8d3f0b48a122f516b763a`.
 Smaller runs use the first rules response as the array reference. The server
 buffers up to 250,000 timing records in memory. If it fills, reduce the trial
-count. Only the generated fixture, seed, cases and CSV need disk space.
+count. Only the generated fixture, seed, cases and CSV need disk space for
+exports.
 
-## Reading the CSV
+## Config saves
+
+Run the four cases separately using the same compact fixture and server.
+Set `TMPDIR` to choose the filesystem for writes. The examples use the work
+directory above.
+
+```sh
+save_latency() {
+    TMPDIR="$work" python3 -B tools/bench/http-latency/bench.py "$work/router.mtc" \
+        --rows "$rows" --trials 3 --interval-ms 5 --save "$@"
+}
+save_latency                         > "$work/unchanged-baseline.csv"
+save_latency --cooperative           > "$work/unchanged-cooperative.csv"
+save_latency --changed               > "$work/changed-baseline.csv"
+save_latency --changed --cooperative > "$work/changed-cooperative.csv"
+```
+
+Each invocation loads a fresh 0600 copy in a temporary directory. Allow room
+for two copies in addition to the original during atomic replacement. The
+client removes the directory on exit, including errors. It checks the original
+file identity and SHA-256 and verifies the compact signature, gzip trailer,
+settings version, group ID and row count. Each trial sends one empty
+`POST /api/v1/system/config/save` on a fresh connection and requires HTTP/1.1
+200, zero Content-Length and a clean close.
+
+* The default save must preserve the copy's device, inode, size, modification
+  and change timestamps and SHA-256. With `--changed`, the server toggles
+  `app.showAllInterfaces` just before dispatch to force a full write. The
+  client checks for a new inode, exactly that settings change and an identical
+  SHA-256 of the decoded binary rule records. File checks run outside the
+  measured interval.
+* Baseline uses one loop. With `--cooperative`, the DNS proxy runs on a child
+  loop polled during save on the same thread. The HTTP metadata probe stays
+  on the parent loop and can stall for the entire save.
+* Each CSV row covers one save. `duration_ms` and `cpu_ms` cover dispatch to
+  first header send, including DNS work on the server thread. `ttfb_ms` is
+  measured by the client. `peak_kib` is the server's high-water RSS for the
+  entire invocation, including startup. The `idle_` columns report the same
+  450 ms warmup before the first save.
+* The probes below also run during saves. Here `dns_sent` and `http_sent`
+  count sends from the client POST up to the server's header send. Maxima include
+  replies to those probes received after the save. `dns_inside` and
+  `http_inside` count round trips entirely between dispatch and header send.
+  A blank maximum means no query was sent in that window. Increase the row
+  count or shorten the interval if the save is too short to sample.
+
+These are warm-cache measurements with one outstanding probe per socket.
+They do not estimate sustained throughput. Filesystem latency, especially
+`fsync`, and host scheduling affect the observed stalls.
+
+## Reading the export CSV
 
 Each trial downloads three responses over fresh TCP connections.
 

@@ -420,6 +420,35 @@ tests. Shorter individual batches help other clients even when the full
 transfer takes longer. Median process high-water RSS was 226.0 MiB at
 baseline, 211.2 MiB incremental and 210.9 MiB cached.
 
+### DNS while saving an editable group
+
+[host-save-dns.csv](host-save-dns.csv) covers twelve requests to
+`POST /api/v1/system/config/save` on a two-million-row compact file.
+Use the [save benchmark](../../http-latency/README.md) with `--save`,
+`--trials 1 --interval-ms 5` and a fresh process and copy for each cell.
+Run unchanged first and then `--changed` in each of three rounds. Reverse
+the order of baseline and `--cooperative` in round two. Both modes use
+the same server binary. The cooperative mode polls only the DNS proxy
+while the parent HTTP handler saves the file.
+
+Each cell below is the median over three rounds. The last column gives
+the median of the worst DNS latency in each run. It includes probes
+that finished after the save.
+
+| File | Mode | Wall (ms) | CPU (ms) | DNS replies during save | Max DNS (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Unchanged | Baseline | 2,110 | 914 | 0 | 2,110 |
+| Unchanged | Cooperative | 3,362 | 1,533 | 319 | 97 |
+| Changed | Baseline | 7,784 | 3,072 | 0 | 7,783 |
+| Changed | Cooperative | 7,440 | 2,870 | 634 | 152 |
+
+All twelve saves returned HTTP 200. An unchanged file kept its inode and
+SHA-256. Changing one setting replaced the file and produced the same new
+SHA-256 in all six trials. The rule array stayed identical. Concurrent
+short HTTP probes still waited for the handler to finish. Host load from
+other emulator runs varied. Polling can add CPU and wall time and cannot
+bound stalls in a single filesystem call.
+
 ### Sizes of alternative rule encodings
 
 Run the size comparison on the host with Python 3.12.14 and zlib 1.3.2.

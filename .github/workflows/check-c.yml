@@ -98,6 +98,8 @@ jobs:
           BENCH_EXPORT=compact BENCH_GROUP_ROWS=10000 build/host/bench-rule-types "$work/seed" "$work/cases" "$work/router.mtc"
           python3 -B ../../tools/bench/http-latency/bench.py "$work/router.mtc" --rows 10000 --trials 1 > "$work/timing.csv"
           python3 -c 'import csv,sys; a=list(csv.DictReader(sys.stdin)); assert len(a)==6 and all(int(r["batches"])>1 for r in a if r["phase"]=="prep")' < "$work/timing.csv"
+          python3 -B ../../tools/bench/http-latency/bench.py "$work/router.mtc" --rows 10000 --trials 1 --save --cooperative
+          python3 -B ../../tools/bench/http-latency/bench.py "$work/router.mtc" --rows 10000 --trials 2 --save --cooperative --changed
       - name: Check platform payload isolation
         if: matrix.task == 'build-test'
         run: |

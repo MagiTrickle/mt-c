@@ -1,22 +1,31 @@
 #!/usr/bin/env python3
-"""Measure loopback HTTP and DNS during large rule responses. Emit CSV."""
+"""Measure loopback HTTP and DNS during rule exports or config saves. Emit CSV."""
 import argparse
 from collections import defaultdict
 import csv
+import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 import select
+import shutil
+import signal
 import socket
 import subprocess
 import sys
+import tempfile
 from time import monotonic_ns as now
+from typing import NamedTuple
+import zlib
 
 
 HOST = "127.0.0.1"
 SERVER = Path(__file__).resolve().parents[3] / "src/backend-c/build/host/bench-http-latency"
 ROUTES = {"rules": "/api/v1/groups/12345678/rules", "groups": "/api/v1/groups?with_rules=true",
           "snapshot": "/api/v1/system/config/snapshot"}
+SAVE = (f"POST /api/v1/system/config/save HTTP/1.1\r\nHost: {HOST}\r\n"
+        "Content-Length: 0\r\nConnection: close\r\n\r\n").encode()
 # Canonical JSON array, including brackets, for rule_types.py group router 2000000.
 ROUTER_2M = (183800559, "f4f647c262781f85264d121275d09c1b88de03535af8d3f0b48a122f516b763a")
 # A d00000000.zone00000.test, the first exact domain of the router fixture.
@@ -38,8 +47,10 @@ def request(path, connection):
 def header(buf):
     head, body = buf.split(b"\r\n\r\n", 1)
     check(head.startswith(b"HTTP/1.1 200 "), f"unexpected status {head[:64]!r}")
-    length, = [int(s.split(b":")[1]) for s in head.splitlines() if s.lower().startswith(b"content-length:")]
-    return length, body
+    check(b"\r\ntransfer-encoding:" not in head.lower(), "unexpected transfer encoding")
+    length, = [s.split(b":", 1)[1].strip() for s in head.splitlines() if s.lower().startswith(b"content-length:")]
+    check(length.isdigit(), "invalid Content-Length")
+    return int(length), body
 
 
 class Probes:
@@ -87,7 +98,7 @@ class Probes:
                 continue
             if sock is self.dns:
                 reply = sock.recv(4096)
-                check(reply[:8] == self.ident + REPLY[:6] and reply.endswith(REPLY[-4:]), "bad DNS reply")
+                check(reply == self.ident + REPLY, "bad DNS reply")
                 kind = "dns"
             else:
                 chunk = sock.recv(8192)
@@ -171,14 +182,99 @@ def download(port, probes, route, expected):
                                                 rules_sha256=signature[1], revision=meta.get("revision"))
 
 
+def post_save(port, probes):
+    with socket.create_connection((HOST, port), timeout=10) as sock:
+        buf = b""
+        first = 0
+        start = now()
+        sock.sendall(SAVE)
+        probes.due = dict.fromkeys(probes.due, start + probes.interval // 3)
+        while b"\r\n\r\n" not in buf:
+            if not probes.step(start + 60 * 10**9, sock):
+                continue
+            part = sock.recv(16384)
+            end = now()
+            first = first or end
+            buf += part
+            check(part and len(buf) <= 16384, "truncated or oversized save response")
+        check(header(buf) == (0, b"") and b"\r\nconnection: close\r\n" in buf.lower()
+              and not sock.recv(1), "wrong save response size or framing")
+        return start, first, end
+
+
+def sha256(stream):
+    digest = hashlib.sha256()
+    while block := stream.read(131072):
+        digest.update(block)
+    return digest.hexdigest()
+
+
+class Fingerprint(NamedTuple):
+    identity: tuple
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+    sha256: str
+
+
+def fingerprint(path):
+    with path.open("rb") as stream:
+        st = os.fstat(stream.fileno())
+        return Fingerprint((st.st_dev, st.st_ino), st.st_size, st.st_mtime_ns, st.st_ctime_ns, sha256(stream))
+
+
+def compact(path, rows, version):
+    """Check the compact envelope and hash the decoded rows through the gzip trailer."""
+    with path.open("rb") as stream:
+        check(stream.read(8) == b"\x89MTCFG1\n", "save tests require an MTCFG1 fixture")
+        with gzip.GzipFile(fileobj=stream) as data:
+            size = int.from_bytes(data.read(4), "little")
+            check(0 < size <= 8 * 1024 * 1024, "bad settings size")
+            settings = data.read(size)
+            check(len(settings) == size and settings.startswith(b"configVersion: " + version + b"\n"),
+                  "wrong settings version")
+            table = b"G" + bytes.fromhex("12345678") + rows.to_bytes(4, "little")
+            check(data.read(9) == table, "wrong group ID or rule count")
+            return settings, sha256(data)
+
+
+def save_trials(args, port, probes, idle, copy, version):
+    settings, rules = compact(copy, args.rows, version)
+    previous = fingerprint(copy)
+    source_sha = previous.sha256
+    requests = []
+    for trial in range(1, args.trials + 1):
+        times = post_save(port, probes)
+        probes.idle(120)  # Drain delayed probes before any client-side file verification.
+        current = fingerprint(copy)
+        same_inode = previous.identity == current.identity
+        if args.changed:
+            check(not same_inode and current.sha256 != previous.sha256, "changed save did not replace file")
+            key = b"  showAllInterfaces: "
+            old, new = (b"true", b"false") if key + b"true\n" in settings else (b"false", b"true")
+            check(settings.count(key + old + b"\n") == 1, "missing showAllInterfaces setting")
+            settings = settings.replace(key + old + b"\n", key + new + b"\n")
+            check(compact(copy, args.rows, version) == (settings, rules), "unexpected saved data")
+        else:
+            check(current == previous, "unchanged save changed file identity, timestamps or content")
+        result = dict(mode="cooperative" if args.cooperative else "baseline",
+                      variant="changed" if args.changed else "unchanged", interval_ms=args.interval_ms,
+                      status=200, config_version=version.decode(), same_inode=int(same_inode),
+                      file_bytes=current.size, source_sha256=source_sha, file_sha256=current.sha256,
+                      rules_sha256=rules, **{"idle_" + k: v for k, v in idle.items()})
+        requests.append((trial, "save", times, result))
+        previous = current
+    return requests
+
+
 def ms(n):
     return round(n / 1e6, 4) if n is not None else None
 
 
 def probe_metrics(samples, low, high, client_start):
     row = {}
-    for kind, pairs in samples.items():
-        span = [(a, b) for a, b in pairs if client_start <= a < high]
+    for kind in ("http", "dns"):  # Keep CSV columns stable regardless of which probe finished first.
+        span = [(a, b) for a, b in samples[kind] if client_start <= a < high]
         row[kind + "_sent"] = len(span)
         row[kind + "_inside"] = sum(low <= a < b <= high for a, b in span)
         row[kind + "_max_ms"] = ms(max((b - a for a, b in span), default=None))
@@ -197,6 +293,12 @@ def report(rows, requests, samples, trace):
     for req, (q, _, qcpu), (h, _, hcpu) in zip(requests, events[b"Q"], events[b"H"]):
         trial, route, (start, first, end), signature = req
         check(start <= q < h <= first <= end, "client/server clock mismatch")
+        if route == "save":
+            yield dict(trial=trial, rows=rows, route=route, duration_ms=ms(h - q),
+                       cpu_ms=ms(hcpu - qcpu), peak_kib=peak, ttfb_ms=ms(first - start),
+                       http_dispatch=sum(q < t < h for t, _, _ in events[b"P"]),
+                       **probe_metrics(samples, q, h, start), **signature)
+            continue
         for phase, low, high in (("prep", q, h), ("body", h, end)):
             # A batch spanning the first send belongs to preparation only.
             batches = [(b - a, c) for a, b, c in events[b"B"]
@@ -213,17 +315,26 @@ def report(rows, requests, samples, trace):
                        peak_kib=peak, **signature)
 
 
-def run(args):
+def run_server(args, copy=None):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stub:
         stub.bind((HOST, 0))
         cmd = [args.server.resolve(), args.config, str(stub.getsockname()[1])]
+        if copy:
+            cmd.extend(["--save", copy])
+            if args.cooperative:
+                cmd.append("--cooperative")
+            if args.changed:
+                cmd.append("--changed")
         with subprocess.Popen(cmd, stdout=subprocess.PIPE) as server:
             try:
                 check(select.select([server.stdout], [], [], 120)[0], "server startup timeout")
                 ready = server.stdout.readline().split()
-                check(len(ready) == 4 and ready[0] == b"READY", "server startup failed")
-                port, proxy, rows = map(int, ready[1:])
+                check(len(ready) == (7 if copy else 4) and ready[0] == b"READY", "server startup failed")
+                port, proxy, rows = map(int, ready[1:4])
                 check(rows == args.rows, f"expected {args.rows} rows, loaded {rows}")
+                if copy:
+                    check(ready[4] == (b"cooperative" if args.cooperative else b"baseline") and
+                          ready[5] == (b"changed" if args.changed else b"unchanged"), "wrong server mode")
                 expected = ROUTER_2M if rows == 2000000 else None
                 requests, signatures = [], {}
                 with socket.create_connection((HOST, port), timeout=10) as http, \
@@ -232,13 +343,17 @@ def run(args):
                     probes = Probes(http, dns, stub, args.interval_ms * 1000000)
                     before = now()
                     probes.idle(450)
-                    print("Idle probes", probe_metrics(probes.samples, before, now(), before), file=sys.stderr)
-                    for trial in range(1, args.trials + 1):
-                        for route in ROUTES:
-                            times, expected, result = download(port, probes, route, expected)
-                            check(signatures.setdefault(route, result) == result, f"{route} body changed")
-                            requests.append((trial, route, times, result))
-                            probes.idle(120)
+                    idle = probe_metrics(probes.samples, before, now(), before)
+                    print("Idle probes", idle, file=sys.stderr)
+                    if copy:
+                        requests = save_trials(args, port, probes, idle, copy, ready[6])
+                    else:
+                        for trial in range(1, args.trials + 1):
+                            for route in ROUTES:
+                                times, expected, result = download(port, probes, route, expected)
+                                check(signatures.setdefault(route, result) == result, f"{route} body changed")
+                                requests.append((trial, route, times, result))
+                                probes.idle(120)
                 server.terminate()
                 trace, _ = server.communicate(timeout=30)
                 check(server.returncode == 0, f"server exited with status {server.returncode}")
@@ -249,6 +364,27 @@ def run(args):
     return list(report(rows, requests, probes.samples, trace))
 
 
+def run(args):
+    if not args.save:
+        return run_server(args)
+    source = fingerprint(args.config)
+    with tempfile.TemporaryDirectory(prefix="mt-save-") as tmp:
+        copy = Path(tmp) / "router.mtc"
+        shutil.copyfile(args.config, copy)
+        copy.chmod(0o600)
+        with copy.open("rb") as stream:
+            os.fsync(stream.fileno())
+            check(sha256(stream) == source.sha256, "fixture copy mismatch")
+        records = run_server(args, copy)
+        check(fingerprint(args.config) == source, "original fixture changed")
+        return records
+
+
+def terminate(signum, _frame):
+    # Unwind the server and temporary-directory contexts on a timeout(1) signal.
+    raise SystemExit(128 + signum)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path, help="router fixture generated by bench-rule-types")
@@ -256,12 +392,19 @@ def main():
     parser.add_argument("--rows", type=int, default=2000000)
     parser.add_argument("--trials", type=int, choices=range(1, 6), default=3)
     parser.add_argument("--interval-ms", type=int, default=5)
+    parser.add_argument("--save", action="store_true", help="POST config saves on a private compact copy")
+    parser.add_argument("--cooperative", action="store_true", help="poll a DNS child loop during saves")
+    parser.add_argument("--changed", action="store_true", help="toggle showAllInterfaces before each save")
     args = parser.parse_args()
+    if (args.cooperative or args.changed) and not args.save:
+        parser.error("--cooperative and --changed require --save")
     if not 100 <= args.rows <= 2000000 or args.rows % 100 or not 2 <= args.interval_ms <= 100:
         parser.error("choose a multiple of 100 up to 2000000 rows and a 2..100 ms interval")
+    if args.save:
+        signal.signal(signal.SIGTERM, terminate)
     try:
         records = run(args)
-    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+    except (OSError, ValueError, KeyError, EOFError, zlib.error, subprocess.TimeoutExpired) as exc:
         parser.exit(1, f"{parser.prog}: {exc}\n")
     writer = csv.DictWriter(sys.stdout, fieldnames=records[0], lineterminator="\n")
     writer.writeheader()

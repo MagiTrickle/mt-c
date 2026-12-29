@@ -1,5 +1,5 @@
-/* Host-only HTTP and DNS loop. No routing backend, persistent configuration
- * path or mt_app_set_running(). See test_groups.c for the HTTP harness. */
+/* Host-only HTTP and DNS loop. No routing backend or mt_app_set_running().
+ * The optional save route requires a separate, disposable config copy. */
 #include <errno.h>
 #include <inttypes.h>
 #include <signal.h>
@@ -9,7 +9,9 @@
 #include <sys/epoll.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "magitrickle/dnspipeline.h"
 #include "magitrickle/dnsproxy.h"
@@ -38,7 +40,7 @@ typedef struct {
 
 static event_t events[250000];
 static size_t count, answers, matches;
-static bool awaiting_header;
+static bool awaiting_header, save_mode;
 
 static void record(char kind, uint64_t begin, uint64_t end, uint64_t cpu)
 {
@@ -53,6 +55,8 @@ int __real_epoll_wait(int, struct epoll_event *, int, int);
 int __wrap_epoll_wait(int fd, struct epoll_event *ev, int n, int timeout);
 int __wrap_epoll_wait(int fd, struct epoll_event *ev, int n, int timeout)
 {
+    /* A child poll during save is not a new batch on the HTTP loop. */
+    if (save_mode) { return __real_epoll_wait(fd, ev, n, timeout); }
     static uint64_t start, cpu;
     if (start) {
         record('B', start, ns(CLOCK_MONOTONIC), ns(CLOCK_THREAD_CPUTIME_ID) - cpu);
@@ -89,18 +93,25 @@ ssize_t __wrap_sendmsg(int fd, const struct msghdr *msg, int flags)
     return __real_sendmsg(fd, msg, flags);
 }
 
-static bool allow_get(mt_http_req_t *req, mt_http_res_t *res, void *ud)
+static bool allow_request(mt_http_req_t *req, mt_http_res_t *res, void *ud)
 {
-    (void)ud;
     const char *path = mt_http_req_path(req);
-    bool groups = !strcmp(path, "/api/v1/groups");
-    if (strcmp(mt_http_req_method(req), "GET") ||
-        (!groups && strcmp(path, "/api/v1/groups/12345678/rules") &&
-         strcmp(path, "/api/v1/system/config/snapshot"))) {
+    const char *method = mt_http_req_method(req);
+    bool get = !strcmp(method, "GET");
+    bool groups = get && !strcmp(path, "/api/v1/groups");
+    bool probe = groups && !mt_http_req_query_is_true(req, "with_rules");
+    bool download = !save_mode && get && (groups || !strcmp(path, "/api/v1/groups/12345678/rules") ||
+                                         !strcmp(path, "/api/v1/system/config/snapshot"));
+    bool save = save_mode && !strcmp(method, "POST") && !strcmp(path, "/api/v1/system/config/save");
+    if (!probe && !download && !save) {
         mt_http_res_write_error(res, 403, "unexpected benchmark request");
         return false;
     }
-    bool probe = groups && !mt_http_req_query_is_true(req, "with_rules");
+    if (save && ud) {
+        /* Change only a persisted display preference before each timed POST. */
+        mt_app_config_t *settings = ud;
+        settings->show_all_interfaces = !settings->show_all_interfaces;
+    }
     if (!probe) { awaiting_header = true; }
     uint64_t t = ns(CLOCK_MONOTONIC);
     record(probe ? 'P' : 'Q', t, t, ns(CLOCK_THREAD_CPUTIME_ID));
@@ -130,9 +141,24 @@ static void stop(mt_loop_t *loop, int signo, void *ud)
 
 int main(int argc, char **argv)
 {
-    if (argc != 3) {
-        fprintf(stderr, "usage: %s CONFIG STUB_PORT\n", argv[0]);
+    if (argc != 3 && (argc < 5 || argc > 7 || strcmp(argv[3], "--save"))) {
+        fprintf(stderr, "usage: %s CONFIG STUB_PORT [--save COPY [--cooperative] [--changed]]\n", argv[0]);
         return 2;
+    }
+    save_mode = argc >= 5;
+    bool cooperative = false, changed = false;
+    for (int i = 5; i < argc; i++) {
+        if (!strcmp(argv[i], "--cooperative") && !cooperative) { cooperative = true; }
+        else if (!strcmp(argv[i], "--changed") && !changed) { changed = true; }
+        else { fprintf(stderr, "unexpected option: %s\n", argv[i]); return 2; }
+    }
+    const char *copy = save_mode ? argv[4] : NULL;
+    if (copy) {
+        struct stat source, dest;
+        CHECK(!stat(argv[1], &source) && !lstat(copy, &dest));
+        CHECK(S_ISREG(dest.st_mode) && (dest.st_mode & 07777) == 0600 &&
+              dest.st_uid == geteuid() && dest.st_nlink == 1 &&
+              (source.st_dev != dest.st_dev || source.st_ino != dest.st_ino));
     }
     char *end;
     long port = strtol(argv[2], &end, 10);
@@ -141,9 +167,10 @@ int main(int argc, char **argv)
     mt_log_set_level(MT_LOG_ERROR);
     mt_config_t cfg;
     CHECK(mt_config_init_defaults(&cfg) == MT_OK);
-    mt_err_t err = mt_config_load_file(&cfg, argv[1]);
+    const char *path = copy ? copy : argv[1];
+    mt_err_t err = mt_config_load_file(&cfg, path);
     if (err != MT_OK) {
-        fprintf(stderr, "load %s: %s\n", argv[1], mt_err_str(err));
+        fprintf(stderr, "load %s: %s\n", path, mt_err_str(err));
         return 1;
     }
     CHECK(cfg.n_groups == 1 && cfg.n_subscriptions == 0 && cfg.groups[0]->n_rules);
@@ -162,6 +189,11 @@ int main(int argc, char **argv)
     CHECK(app);
     mt_loop_t *loop = NULL;
     CHECK(mt_loop_create(&loop) == MT_OK);
+    mt_loop_t *child = NULL;
+    if (cooperative) {
+        CHECK(mt_loop_create_child(loop, &child) == MT_OK);
+        mt_app_set_save_progress(app, mt_loop_poll_child, child);
+    }
     sigset_t signals;
     sigemptyset(&signals);
     sigaddset(&signals, SIGTERM);
@@ -170,20 +202,25 @@ int main(int argc, char **argv)
     mt_httpd_t *http = NULL;
     CHECK(mt_httpd_create(loop, &http) == MT_OK);
     mt_groups_ctx_t groups = {.app = app, .config_version = MT_CONFIG_VERSION};
-    mt_system_ctx_t system = {.app = app, .config_version = MT_CONFIG_VERSION};
+    mt_system_ctx_t system = {.app = app, .config_path = copy, .config_version = MT_CONFIG_VERSION};
     mt_groups_register_routes(http, &groups);
     mt_system_register_routes(http, &system);
-    mt_httpd_set_middleware(http, allow_get, NULL);
+    mt_httpd_set_middleware(http, allow_request, changed ? &cfg.app : NULL);
     CHECK(mt_httpd_listen_tcp(http, "127.0.0.1", 0) == MT_OK);
     mt_dnsproxy_config_t options = {
         .listen_addr = "127.0.0.1", .upstream_addr = "127.0.0.1", .upstream_port = (uint16_t)port,
         .timeout_ms = 20000, .max_concurrent = 32, .max_idle_conns = 2,
     };
     mt_dnsproxy_t *proxy = NULL;
-    CHECK(mt_dnsproxy_create(&options, loop, response, pipeline, &proxy) == MT_OK);
+    CHECK(mt_dnsproxy_create(&options, child ? child : loop, response, pipeline, &proxy) == MT_OK);
     CHECK(mt_dnsproxy_start(proxy) == MT_OK);
-    printf("READY %u %u %zu\n", mt_httpd_tcp_port(http), mt_dnsproxy_listen_port(proxy),
+    printf("READY %u %u %zu", mt_httpd_tcp_port(http), mt_dnsproxy_listen_port(proxy),
            cfg.groups[0]->n_rules);
+    if (copy) {
+        printf(" %s %s %s", cooperative ? "cooperative" : "baseline",
+               changed ? "changed" : "unchanged", MT_CONFIG_VERSION);
+    }
+    putchar('\n');
     CHECK(!fflush(stdout));
     CHECK(mt_loop_run(loop) == MT_OK);
     for (size_t i = 0; i < count; i++) {
@@ -194,6 +231,10 @@ int main(int argc, char **argv)
     CHECK(!getrusage(RUSAGE_SELF, &usage));
     printf("END %zu %zu %ld\n", answers, matches, usage.ru_maxrss);
     mt_dnsproxy_destroy(proxy);
+    if (child) {
+        mt_app_set_save_progress(app, NULL, NULL);
+        mt_loop_destroy(child);
+    }
     mt_httpd_destroy(http);
     mt_loop_destroy(loop);
     mt_app_destroy(app);

@@ -309,6 +309,15 @@ func main() {
 	conn, err := u.Dial(target)
 	must(err)
 	defer conn.Close()
+	// For an overlapping HTTP request, let the harness finish the
+	// expensive initial ipset read before it starts that request.
+	gated := os.Getenv("MT_PROBE_GATE") == "1"
+	if gated {
+		fmt.Println("READY DNS")
+		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		must(err)
+		check(line == "run\n", "expected run on stdin")
+	}
 	started := time.Now()
 	hits, ntcp := 0, 0
 	for i, s := range samples {
@@ -330,6 +339,9 @@ func main() {
 		check(r.Rcode == dns.RcodeSuccess && len(r.Answer) == 1, "unexpected answer for %s: %v", s.name, r)
 		a, ok := r.Answer[0].(*dns.A)
 		check(ok && a.A.String() == s.ip, "expected %s for %s, got %v", s.ip, s.name, r.Answer[0])
+		if gated {
+			fmt.Printf("ANSWER %d %s %d\n", i, proto, time.Since(started).Milliseconds())
+		}
 		if s.want {
 			hits++
 		}
