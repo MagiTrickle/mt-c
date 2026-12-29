@@ -508,7 +508,9 @@ static harness_t *harness_start_config(uint16_t upstream, bool enabled_group, bo
     mt_strset(&app->dns_proxy.upstream.address, mode == MT_DNS_MODE_NFQUEUE ? "unresolvable.invalid" : "127.0.0.1");
     app->dns_proxy.upstream.port = upstream;
     app->dns_proxy.disable_remap53 = true; app->netfilter.disable_ipv4 = !routing_unavailable; app->netfilter.disable_ipv6 = true;
-    if (ephemeral) {
+    /* The group fixture tests persistence with both IP families disabled.
+     * Enabling IPv4 there would send real route rules through the mock rtnl. */
+    if (ephemeral && !enabled_group) {
         app->dns_proxy.disable_remap53 = false;
         app->netfilter.disable_ipv4 = false;
         mt_strset(&app->link[0], "lo");
@@ -691,22 +693,31 @@ TEST dns_stub_retries_cross_protocol_port_collision_without_leaking_sockets(void
 
 TEST major_release_keeps_http_saved_configuration_reloadable(void)
 {
-    dns_stub_t stub; ASSERT(stub_start(&stub, 12)); harness_t *h = harness_start(stub.port, true); ASSERT(h);
+    /* Both the DNS proxy and the mock admin listener bind before the web
+     * listener. Let the kernel select each port at bind time. This test
+     * never queries DNS, so it needs no upstream thread. */
+    harness_t *h = harness_start_ports(53, true, true, MT_DNS_MODE_PROXY);
+    ASSERT(h);
     cJSON *response = NULL;
-    ASSERT_EQ(200, request(h->daemon.ports.http, "POST", "/api/v1/system/config/save", NULL, &response));
+    int status = request(h->daemon.ports.http, "POST", "/api/v1/system/config/save", NULL, &response);
     cJSON_Delete(response);
-    char *saved = read_file(h->path); ASSERT(saved);
+    char *saved = read_file(h->path);
+    mt_config_t restored = {0};
+    mt_err_t loaded = mt_config_init_defaults(&restored);
+    if (loaded == MT_OK) { loaded = mt_config_load_file(&restored, h->path); }
+    harness_stop(h);
+    ASSERT_EQ(200, status);
+    ASSERT(saved);
     ASSERT_STR_EQ("1.0.0", MT_VERSION);
     ASSERT(strstr(saved, "configVersion: 0.8.8\n") == saved);
     ASSERT(strstr(saved, "configVersion: 1.0.0") == NULL);
     free(saved);
-    mt_config_t restored; ASSERT_EQ(MT_OK, mt_config_init_defaults(&restored));
-    ASSERT_EQ(MT_OK, mt_config_load_file(&restored, h->path));
+    ASSERT_EQ(MT_OK, loaded);
     ASSERT_EQ((size_t)1, restored.n_groups);
     ASSERT_STR_EQ("Keep", restored.groups[0]->name);
     ASSERT_EQ((size_t)1, restored.groups[0]->n_rules);
     mt_config_clear(&restored);
-    harness_stop(h); stub_stop(&stub); PASS();
+    PASS();
 }
 
 TEST projection_is_strict_and_preserves_hidden_settings(void)
