@@ -45,7 +45,8 @@ touch "$ENTWARE_INIT_TEST_ROOT/ip6tables"
             "pidof": '''#!/bin/sh
 [ "$1" = magitrickled ] || exit 2
 [ -f "$ENTWARE_INIT_TEST_ROOT/running" ] || exit 1
-if [ -f "$ENTWARE_INIT_TEST_ROOT/stopping" ] && [ "${ENTWARE_INIT_REPLACED:-0}" = 1 ]; then
+if [ -f "$ENTWARE_INIT_TEST_ROOT/stopping" ] &&
+   [ "$(cat "$ENTWARE_INIT_TEST_ROOT/clock")" -ge "${ENTWARE_INIT_REPLACED_AT:-9999}" ]; then
     echo 4243
     exit 0
 fi
@@ -174,7 +175,7 @@ exec /bin/sleep 0.02
         self.env.pop("ENTWARE_INIT_HTTP_STATUS", None)
         self.env.pop("ENTWARE_INIT_HOLD_RETRY_SLEEP", None)
         self.env.pop("ENTWARE_INIT_UNLINK_AT", None)
-        self.env.pop("ENTWARE_INIT_REPLACED", None)
+        self.env.pop("ENTWARE_INIT_REPLACED_AT", None)
         self.env.pop("PRECMD", None)
         self.env.pop("POSTCMD", None)
 
@@ -303,10 +304,18 @@ exec /bin/sleep 0.02
 
     def test_replaced_process_cannot_extend_its_shutdown_wait(self):
         self.env.update(ENTWARE_INIT_STOP_AT="421", ENTWARE_INIT_UNLINK_AT="331",
-                        ENTWARE_INIT_CLOCK_STEP="15", ENTWARE_INIT_REPLACED="1")
+                        ENTWARE_INIT_CLOCK_STEP="15", ENTWARE_INIT_REPLACED_AT="361")
         result, actions = self.restart(running=True)
         self.assertEqual(255, result.returncode, result.stdout)
         self.assertIn("shutdown timed out after 90s", result.stdout)
+        self.assertEqual(["stop"], actions)
+
+    def test_replacement_cannot_inherit_the_old_process_cleanup_window(self):
+        self.env.update(ENTWARE_INIT_STOP_AT="451", ENTWARE_INIT_UNLINK_AT="331",
+                        ENTWARE_INIT_CLOCK_STEP="15", ENTWARE_INIT_REPLACED_AT="406")
+        result, actions = self.restart(running=True)
+        self.assertEqual(255, result.returncode, result.stdout)
+        self.assertEqual(406, int((self.directory / "clock").read_text()))
         self.assertEqual(["stop"], actions)
 
     def test_successful_restart_stops_before_starting(self):

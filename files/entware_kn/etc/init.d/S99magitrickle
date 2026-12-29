@@ -215,16 +215,15 @@ stop() {
     return 255
   fi
   stop_started=$(get_uptime)
-  stop_timeout=$SHUTDOWN_TIMEOUT
   while remaining=$(pidof "$PROC" 2>/dev/null); do
     stop_elapsed=$(( $(get_uptime) - stop_started ))
     # Teardown unlinks the API socket before removing the kernel sets
     # and freeing all rows. Give the same process one more window only
     # if we actually saw it close the socket.
+    stop_timeout=$SHUTDOWN_TIMEOUT
     if [ "$stop_elapsed" -ge "$SHUTDOWN_TIMEOUT" ] && [ -n "$cleanup_pid" ] &&
        [ "$remaining" = "$cleanup_pid" ] && [ ! -e "$SOCKET_PATH" ]; then
       stop_timeout=$((2 * SHUTDOWN_TIMEOUT))
-      cleanup_pid=
     fi
     if [ "$stop_elapsed" -ge "$stop_timeout" ]; then
       echo -e "            $ansi_red failed: shutdown timed out after ${stop_timeout}s. $ansi_std"
