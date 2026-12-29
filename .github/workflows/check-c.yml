@@ -50,6 +50,9 @@ jobs:
           export COUNT=2000001
           build/host/bench-namespace-list sorted | python3 ../../tools/compile_namespace.py --presorted --compact /dev/stdin "$RUNNER_TEMP/shared.mtn"
           build/host/bench-namespace-list check "$RUNNER_TEMP/shared.mtn"
+          python3 -B ../../tools/bench/namespace-storage.py 10000 --emit --scatter |
+            python3 ../../tools/compile_namespace.py --presorted --compact /dev/stdin "$RUNNER_TEMP/hex.mtn"
+          COUNT=10000 SCATTER=1 build/host/bench-namespace-list check "$RUNNER_TEMP/hex.mtn"
       - name: Check platform payload isolation
         if: matrix.task == 'build-test'
         run: |

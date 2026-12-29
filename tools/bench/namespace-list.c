@@ -2,10 +2,12 @@
  * tools/compile_namespace.py, then run "check FILE" on the target.
  * Optional starting offset 1 exercises a one-rule change on reload.
  * DIVERSE=1 selects 65,521 distinct suffixes in both modes.
+ * SCATTER=1 uses the same suffixes with 16 hex digits per host.
  * An explicit COUNT uses eight digits. "sorted" streams the single-zone
  * fixture in compiler order so large tests need no plaintext staging. */
 #include "magitrickle/rulesnap.h"
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,10 +28,14 @@ static double seconds(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-static bool diverse;
+static bool diverse, scatter;
 
 static int name_for(char *name, size_t capacity, unsigned i)
 {
+    if (scatter) {
+        return snprintf(name, capacity, "www.%016" PRIx64 ".zone%05u.test",
+                        i * UINT64_C(6364136223846793005), i % 65521u);
+    }
     if (diverse) {
         return snprintf(name, capacity, "www.h%0*u.zone%05u.test", width, i, i % 65521u);
     }
@@ -80,6 +86,7 @@ static void check_file(const char *path, unsigned first)
     double loaded = seconds();
     printf("validated and published %u keys in %.3f s\n", count, loaded - start);
     fflush(stdout);
+    unsigned next_report = 5000000;
     for (unsigned i = first; i < first + count; i++) {
         char name[64];
         int n = name_for(name, sizeof(name), i);
@@ -89,6 +96,10 @@ static void check_file(const char *path, unsigned first)
         if ((i - first) % 100 == 0) { CHECK(mt_matcher_match(matcher, name)); }
         name[4] = 'x';
         CHECK(!mt_matcher_match(matcher, name + 4));
+        if (i - first + 1 == next_report && next_report < count) {
+            fprintf(stderr, "checked %u of %u keys\n", next_report, count);
+            next_report += 5000000;
+        }
     }
     double done = seconds();
     struct rusage usage;
@@ -135,8 +146,9 @@ int main(int argc, char **argv)
         compare_files(argv[2], argv[3]);
         return 0;
     }
-    const char *shape = getenv("DIVERSE");
-    diverse = shape && !strcmp(shape, "1");
+    const char *shape = getenv("DIVERSE"), *hex = getenv("SCATTER");
+    scatter = hex && !strcmp(hex, "1");
+    diverse = scatter || (shape && !strcmp(shape, "1"));
     const char *limit = getenv("COUNT");
     if (limit) {
         char *end;

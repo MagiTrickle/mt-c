@@ -57,6 +57,28 @@ func snapshot() map[string]bool {
 const zones = 65521
 
 var digits = 7
+var scatter = os.Getenv("SCATTER") == "1"
+
+func hostFor(i int) string {
+	if scatter {
+		return fmt.Sprintf("%016x", uint64(i)*6364136223846793005)
+	}
+	return fmt.Sprintf("h%0*d", digits, i)
+}
+
+func hostNumber(host string) (int, bool) {
+	if scatter {
+		x, err := strconv.ParseUint(host, 16, 64)
+		// Undo the fixture's permutation modulo 2^64 before checking the zone.
+		v := x * 0xc097ef87329e28a5
+		return int(v), err == nil && v <= 100000000
+	}
+	if len(host) < digits+1 || host[0] != 'h' {
+		return 0, false
+	}
+	v, err := strconv.Atoi(host[1:])
+	return v, err == nil
+}
 
 // Independent suffix check for generated positive and negative expectations.
 // Parse the two trailing labels before .test and reject padding or zone mismatches.
@@ -74,16 +96,8 @@ func expected(name string, lo, hi int, diverse bool) bool {
 		return false
 	}
 	host := labels[n-3]
-	if len(host) < digits+1 || host[0] != 'h' {
-		return false
-	}
-	for _, d := range host[1:] {
-		if d < '0' || d > '9' {
-			return false
-		}
-	}
-	v, err := strconv.Atoi(host[1:])
-	if err != nil || v < lo || v >= hi || host != fmt.Sprintf("h%0*d", digits, v) {
+	v, valid := hostNumber(host)
+	if !valid || v < lo || v >= hi || host != hostFor(v) {
 		return false
 	}
 	if !diverse {
@@ -108,14 +122,14 @@ func main() {
 	check(phase >= 1 && phase <= 254 && lo >= 0 && hi >= lo && hi <= maxID+1, "invalid phase or range")
 	profile := os.Getenv("DIVERSE")
 	check(profile == "" || profile == "0" || profile == "1", "DIVERSE must be 0 or 1")
-	diverse := profile == "1"
+	diverse := profile == "1" || scatter
 	suffix := func(v int) string {
 		if diverse {
 			return fmt.Sprintf("zone%05d.test", v%zones)
 		}
 		return "bench.test"
 	}
-	domainFor := func(v int) string { return fmt.Sprintf("h%0*d.%s", digits, v, suffix(v)) }
+	domainFor := func(v int) string { return hostFor(v) + "." + suffix(v) }
 	selected := func(v int) bool { return v >= lo && v < hi }
 	samples := []sample{}
 	answers := map[string]net.IP{}
@@ -137,7 +151,7 @@ func main() {
 	add(domainFor(2000000), selected(2000000))
 	if diverse {
 		// Check a deliberately mismatched zone via both snapshot and ipset test.
-		add("h1999999."+suffix(2000000), false)
+		add(hostFor(1999999)+"."+suffix(2000000), false)
 	}
 	for _, domain := range []string{"notcontrol.test", "xcontrol.test", suffix(0), "x" + domainFor(1999999), domainFor(0) + ".invalid", "h1999999.test", "h" + strings.Repeat("0", digits+1) + "." + suffix(0), domainFor(2000001) + ".invalid"} {
 		add(domain, false)
@@ -152,7 +166,7 @@ func main() {
 			if v < 0 || v > maxID {
 				continue
 			}
-			wrong := fmt.Sprintf("h%0*d.%s", digits, v, suffix(v+1))
+			wrong := hostFor(v) + "." + suffix(v+1)
 			add(wrong, false)
 			add("www."+wrong, false)
 			add(suffix(v), false)
