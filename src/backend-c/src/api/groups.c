@@ -17,14 +17,19 @@
 
 /* ---- request body -> models (converters.go equivalents) -------------------- */
 
-static mt_err_t fill_rule_fields(mt_rule_t *rule, const cJSON *req, const mt_rule_t *previous) {
-    if (mt_strset(&rule->name, request_string(req, "name")) != MT_OK) { return MT_ERR_NOMEM; }
-    if (mt_strset(&rule->type, request_string(req, "type")) != MT_OK) { return MT_ERR_NOMEM; }
-    if (mt_strset(&rule->rule, request_string(req, "rule")) != MT_OK) { return MT_ERR_NOMEM; }
+static mt_err_t build_rule(const cJSON *req, mt_id_t id, const mt_rule_t *previous,
+                           mt_rule_t **out) {
+    mt_rule_t *rule = mt_rule_new_fields(request_string(req, "name"), request_string(req, "type"),
+                                         request_string(req, "rule"));
+    if (!rule) { return MT_ERR_NOMEM; }
+    rule->id = id;
     /* RuleReq.Enable is a plain bool in Go -- absent/wrong-type/null all
      * decode to its zero value, false. */
     rule->enable = request_enabled(req, false);
-    return mt_rule_prepare_namespace_list(rule, previous);
+    mt_err_t err = mt_rule_prepare_namespace_list(rule, previous);
+    if (err != MT_OK) { mt_rule_free(rule); return err; }
+    *out = rule;
+    return MT_OK;
 }
 
 /* Strict bulk rule PUT rejects unknown IDs. Nested group bodies and
@@ -43,13 +48,7 @@ static mt_err_t rule_from_index(const cJSON *req, const mt_id_set_t *baseline,
         err = mt_id_pool_unique(pool, baseline, &id);
         if (err != MT_OK) { return err; }
     }
-    mt_rule_t *rule = mt_rule_new();
-    if (!rule) { return MT_ERR_NOMEM; }
-    rule->id = id;
-    err = fill_rule_fields(rule, req, previous);
-    if (err != MT_OK) { mt_rule_free(rule); return err; }
-    *out = rule;
-    return MT_OK;
+    return build_rule(req, id, previous, out);
 }
 
 static mt_err_t build_rules(const cJSON *array, const mt_group_t *existing, bool strict,
@@ -73,11 +72,9 @@ static mt_err_t build_rules(const cJSON *array, const mt_group_t *existing, bool
 }
 
 static mt_err_t replace_rule_fields(mt_rule_t **slot, const cJSON *req) {
-    mt_rule_t *rule = mt_rule_new();
-    if (!rule) { return MT_ERR_NOMEM; }
-    rule->id = (*slot)->id;
-    mt_err_t err = fill_rule_fields(rule, req, *slot);
-    if (err != MT_OK) { mt_rule_free(rule); return err; }
+    mt_rule_t *rule;
+    mt_err_t err = build_rule(req, (*slot)->id, *slot, &rule);
+    if (err != MT_OK) { return err; }
     mt_rule_free(*slot);
     *slot = rule;
     return MT_OK;

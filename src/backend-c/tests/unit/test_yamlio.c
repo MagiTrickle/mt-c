@@ -539,6 +539,40 @@ TEST streamed_scalars_keep_yaml_types_and_quoted_text(void)
     PASS();
 }
 
+TEST group_row_strings_follow_the_last_owner(void)
+{
+    mt_config_t cfg;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, load_str(&cfg, "configVersion: 0.8\ngroups:\n- rules:\n"
+              "  - {id: abcd0001, name: 'Фильтр', type: domain, rule: first.test, enable: true}\n"
+              "  - {id: abcd0002, name: null, type: 'null', rule: ~}\n"));
+    mt_group_t shared = {0};
+    ASSERT_EQ(MT_OK, mt_group_share_rules(&shared, cfg.groups[0]));
+    mt_config_clear(&cfg);
+    ASSERT_EQ((size_t)2, shared.n_rules);
+    mt_rule_t *r = shared.rules[0];
+    ASSERT(r->inline_fields && r->enable);
+    ASSERT_STR_EQ("Фильтр", r->name);
+    ASSERT_STR_EQ("domain", r->type);
+    ASSERT_STR_EQ("first.test", r->rule);
+    ASSERT_STR_EQ("", shared.rules[1]->name);
+    ASSERT_STR_EQ("null", shared.rules[1]->type);
+    ASSERT_STR_EQ("", shared.rules[1]->rule);
+    ASSERT_FALSE(shared.rules[1]->enable);
+    mt_group_clear_rules(&shared);
+
+    const char *keys[] = {"name", "type", "rule"};
+    for (size_t i = 0; i < 3; i++) {
+        char doc[160];
+        snprintf(doc, sizeof(doc), "configVersion: 0.8\ngroups:\n- rules:\n"
+                 "  - {id: abcd0001, %s: [bad]}\n", keys[i]);
+        ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+        ASSERT_EQ(MT_ERR_INVAL, load_str(&cfg, doc));
+        mt_config_clear(&cfg);
+    }
+    PASS();
+}
+
 TEST priority_defaults_boundaries_and_save_reload(void)
 {
     mt_group_t *g = mt_group_new();
@@ -1020,6 +1054,7 @@ int main(int argc, char **argv)
     RUN_TEST(save_shape_matches_committed_fixture);
     RUN_TEST(quoted_id_shapes);
     RUN_TEST(streamed_scalars_keep_yaml_types_and_quoted_text);
+    RUN_TEST(group_row_strings_follow_the_last_owner);
     RUN_TEST(priority_defaults_boundaries_and_save_reload);
     RUN_TEST(invalid_priorities_preserve_config_before_any_overlay);
     RUN_TEST(priority_prevalidation_preserves_legacy_malformed_overlay_timing);

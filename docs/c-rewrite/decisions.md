@@ -5905,3 +5905,13 @@ in characters cannot match. A missing bound leaves matching unchanged.
 Individual PCRE2 expressions still require compilation and a linear scan.
 
 See [fixtures and measurements](../../tools/bench/results/rule-types/README.md).
+
+## Memory used by editable group rules
+
+Group edits replace a complete row. Use a single allocation for the row,
+name, type and pattern when reading YAML or accepting a group API request.
+The strings are owned by that row until its final release. The existing
+constructor for mutable rows retains separately owned strings. Subscription
+overrides still edit their own mutable copies. Neither change to a group nor
+a shared staged copy can leave a borrowed pointer to an old YAML event or
+HTTP request.

@@ -45,6 +45,7 @@
 typedef struct mt_rule {
     mt_id_t id;
     bool enable;
+    bool inline_fields; /* immutable strings follow this struct */
     uint16_t extra_refs; /* loop-owned, never serialized */
     char *name;
     char *type;
@@ -204,6 +205,9 @@ typedef struct mt_config {
 } mt_config_t;
 
 mt_rule_t *mt_rule_new(void);
+/* Group rules are replaced as a unit. The returned row owns a copy of
+ * each string in the same allocation. Do not assign fields via mt_strset. */
+mt_rule_t *mt_rule_new_fields(const char *name, const char *type, const char *text);
 /* Resolve a local list on a fresh user rule. A borrowed previous rule
  * can supply a validated index for comparison on reload. */
 mt_err_t mt_rule_prepare_namespace_list(mt_rule_t *r, const mt_rule_t *previous);

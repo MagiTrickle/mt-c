@@ -248,7 +248,7 @@ typedef enum getter_res {
     GET_ERR,
 } getter_res_t;
 
-static getter_res_t get_string(node_t *n, char **dst, mt_err_t *err)
+static getter_res_t get_text(node_t *n, const char **dst, mt_err_t *err)
 {
     if (n == NULL || node_is_null(n)) {
         return GET_ABSENT;
@@ -257,8 +257,17 @@ static getter_res_t get_string(node_t *n, char **dst, mt_err_t *err)
         *err = MT_ERR_INVAL;
         return GET_ERR;
     }
-    /* any scalar coerces to its literal text */
-    if (mt_strset(dst, scalar_text(n)) != MT_OK) {
+    /* Any scalar coerces to its literal text. Borrow until the next row. */
+    *dst = scalar_text(n);
+    return GET_OK;
+}
+
+static getter_res_t get_string(node_t *n, char **dst, mt_err_t *err)
+{
+    const char *text;
+    getter_res_t got = get_text(n, &text, err);
+    if (got != GET_OK) { return got; }
+    if (mt_strset(dst, text) != MT_OK) {
         *err = MT_ERR_NOMEM;
         return GET_ERR;
     }
@@ -626,38 +635,23 @@ static mt_err_t load_app(yaml_document_t *doc, node_t *app, mt_app_config_t *con
     return MT_OK;
 }
 
-static mt_err_t load_rule(yaml_document_t *doc, node_t *n, mt_rule_t *r)
-{
-    mt_err_t err = MT_OK;
-    if (n->type != YAML_MAPPING_NODE) {
-        return MT_ERR_INVAL;
-    }
-    GET_OR_FAIL(get_id(map_get(doc, n, "id"), &r->id, &err));
-    GET_OR_FAIL(get_string(map_get(doc, n, "name"), &r->name, &err));
-    GET_OR_FAIL(get_string(map_get(doc, n, "type"), &r->type, &err));
-    GET_OR_FAIL(get_string(map_get(doc, n, "rule"), &r->rule, &err));
-    GET_OR_FAIL(get_bool(map_get(doc, n, "enable"), &r->enable, &err));
-    if (r->name == NULL) {
-        err = mt_strset(&r->name, "");
-        if (err != MT_OK) {
-            return err;
-        }
-    }
-    if (r->type == NULL && (err = mt_strset(&r->type, "")) != MT_OK) {
-        return err;
-    }
-    if (r->rule == NULL && (err = mt_strset(&r->rule, "")) != MT_OK) {
-        return err;
-    }
-    return MT_OK;
-}
-
 static mt_err_t add_rule(yaml_document_t *doc, node_t *item, mt_group_t *g)
 {
-    mt_rule_t *rule = mt_rule_new();
+    if (item->type != YAML_MAPPING_NODE) { return MT_ERR_INVAL; }
+    mt_err_t err = MT_OK;
+    mt_id_t id = {0};
+    bool enable = false;
+    GET_OR_FAIL(get_id(map_get(doc, item, "id"), &id, &err));
+    const char *name = "", *type = "", *text = "";
+    GET_OR_FAIL(get_text(map_get(doc, item, "name"), &name, &err));
+    GET_OR_FAIL(get_text(map_get(doc, item, "type"), &type, &err));
+    GET_OR_FAIL(get_text(map_get(doc, item, "rule"), &text, &err));
+    GET_OR_FAIL(get_bool(map_get(doc, item, "enable"), &enable, &err));
+    mt_rule_t *rule = mt_rule_new_fields(name, type, text);
     if (!rule) { return MT_ERR_NOMEM; }
-    mt_err_t err = load_rule(doc, item, rule);
-    if (err == MT_OK) { err = mt_group_add_rule(g, rule); }
+    rule->id = id;
+    rule->enable = enable;
+    err = mt_group_add_rule(g, rule);
     if (err != MT_OK) { mt_rule_free(rule); }
     return err;
 }

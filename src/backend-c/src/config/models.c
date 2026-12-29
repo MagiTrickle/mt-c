@@ -47,6 +47,27 @@ mt_rule_t *mt_rule_new(void)
     return calloc(1, sizeof(mt_rule_t));
 }
 
+mt_rule_t *mt_rule_new_fields(const char *name, const char *type, const char *text)
+{
+    size_t names = strlen(name) + 1, types = strlen(type) + 1, texts = strlen(text) + 1;
+    size_t total = sizeof(mt_rule_t);
+    if (names > SIZE_MAX - total) { return NULL; }
+    total += names;
+    if (types > SIZE_MAX - total) { return NULL; }
+    total += types;
+    if (texts > SIZE_MAX - total) { return NULL; }
+    mt_rule_t *r = malloc(total + texts);
+    if (!r) { return NULL; }
+    *r = (mt_rule_t){.inline_fields = true};
+    r->name = (char *)(r + 1);
+    r->type = r->name + names;
+    r->rule = r->type + types;
+    memcpy(r->name, name, names);
+    memcpy(r->type, type, types);
+    memcpy(r->rule, text, texts);
+    return r;
+}
+
 mt_err_t mt_rule_prepare_namespace_list(mt_rule_t *r, const mt_rule_t *previous)
 {
     if (!r->type || strcmp(r->type, MT_RULE_NAMESPACE_LIST) != 0) { return MT_OK; }
@@ -83,9 +104,11 @@ void mt_rule_free(mt_rule_t *r)
     }
     if (r->extra_refs) { r->extra_refs--; return; }
     mt_namespace_index_release(r->namespace_index);
-    free(r->name);
-    free(r->type);
-    free(r->rule);
+    if (!r->inline_fields) {
+        free(r->name);
+        free(r->type);
+        free(r->rule);
+    }
     free(r);
 }
 
