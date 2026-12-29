@@ -31,6 +31,77 @@ static long peak_kib(void)
     return peak;
 }
 
+/* Generate the same rows as rule_types.py without storing a full YAML
+ * file on the guest. The seed contains the first 100 rows in order.
+ * This only measures the resident model and production matcher. */
+static unsigned fixture_kind(const mt_rule_t *r)
+{
+    if (!strcmp(r->type, MT_RULE_DOMAIN)) { return 1; }
+    if (!strcmp(r->type, MT_RULE_NAMESPACE)) { return 2; }
+    if (!strcmp(r->type, MT_RULE_WILDCARD)) {
+        if (!strncmp(r->rule, "*.", 2)) { return 3; }
+        if (!strncmp(r->rule, "*kw-", 4)) { return 4; }
+        if (!strncmp(r->rule, "sv?-*.", 6)) { return 8; }
+    }
+    if (!strcmp(r->type, MT_RULE_REGEX)) { return 5; }
+    if (!strcmp(r->type, MT_RULE_SUBNET)) { return 6; }
+    if (!strcmp(r->type, MT_RULE_SUBNET6)) { return 7; }
+    return 0;
+}
+
+static void expand_group(mt_config_t *cfg, const char *target)
+{
+    char *end;
+    unsigned long count = strtoul(target, &end, 10);
+    CHECK(!*end && count >= 100 && count <= 2000000 && count % 100 == 0);
+    CHECK(cfg->n_groups == 1 && !cfg->n_subscriptions);
+    mt_group_t *g = cfg->groups[0];
+    CHECK(g->n_rules == 100);
+    unsigned kinds[100], next[9] = {0};
+    for (size_t j = 0; j < 100; j++) {
+        kinds[j] = fixture_kind(g->rules[j]);
+        CHECK(kinds[j]);
+        next[kinds[j]]++;
+    }
+    while (g->n_rules < count) {
+        size_t pos = g->n_rules % 100;
+        unsigned k = kinds[pos], i = next[k]++;
+        uint32_t token = i * UINT32_C(2654435761);
+        uint32_t id = (i * 8u + k) * UINT32_C(2654435761);
+        char value[96], label[MT_ID_STR_LEN];
+        unsigned zone = i % 65521u;
+        int n;
+        if (k == 6) {
+            uint32_t ip = UINT32_C(0x0afffff8) - i * 8u;
+            n = snprintf(value, sizeof(value), "10.%u.%u.%u/29", (ip >> 16) & 255u,
+                         (ip >> 8) & 255u, ip & 255u);
+        } else if (k == 7) {
+            /* The first block already contains the zero address. */
+            n = (i & 65535u)
+                ? snprintf(value, sizeof(value), "2001:db8:%x:%x::/64", i >> 16, i & 65535u)
+                : snprintf(value, sizeof(value), "2001:db8:%x::/64", i >> 16);
+        } else if (k == 5) {
+            n = snprintf(value, sizeof(value), "^svc[0-9]+[.]r%08" PRIx32 "[.]zone%05u[.]test$", token, zone);
+        } else if (k == 4) {
+            n = snprintf(value, sizeof(value), "*kw-%08" PRIx32 "-x*", token);
+        } else {
+            const char *prefix = k == 1 ? "d" : k == 2 ? "n" : k == 3 ? "*.w" : "sv?-*.g";
+            n = snprintf(value, sizeof(value), "%s%08" PRIx32 ".zone%05u.test", prefix, token, zone);
+        }
+        CHECK(n > 0 && (size_t)n < sizeof(value));
+        mt_rule_t *row = mt_rule_new_fields("", g->rules[pos]->type, value);
+        if (!row || mt_group_add_rule(g, row) != MT_OK) {
+            fprintf(stderr, "cannot allocate group row %zu\n", g->n_rules + 1);
+            mt_rule_free(row);
+            mt_config_clear(cfg);
+            exit(3);
+        }
+        row->enable = true;
+        snprintf(label, sizeof(label), "%08" PRIx32, id);
+        CHECK(mt_id_parse(label, &row->id) == MT_OK);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 3 && argc != 4) {
@@ -50,6 +121,8 @@ int main(int argc, char **argv)
     uint64_t t = cpu_ns();
     mt_err_t err = mt_config_load_file(&cfg, argv[1]);
     if (err != MT_OK) { fprintf(stderr, "load: %s\n", mt_err_str(err)); return 1; }
+    const char *generate = getenv("BENCH_GROUP_ROWS");
+    if (generate) { expand_group(&cfg, generate); }
     uint64_t load = cpu_ns() - t;
     CHECK(cfg.n_groups + cfg.n_subscriptions == 1);
     size_t rows = cfg.n_groups ? cfg.groups[0]->n_rules : cfg.subscriptions[0]->n_rules;
@@ -57,6 +130,11 @@ int main(int argc, char **argv)
     t = cpu_ns();
     mt_ruleset_snapshot_t *snap = mt_ruleset_snapshot_build(&cfg);
     uint64_t build = cpu_ns() - t;
+    if (generate && !snap) {
+        fprintf(stderr, "cannot build snapshot for %zu rows, loaded_peak_kib=%ld\n", rows, loaded);
+        mt_config_clear(&cfg);
+        return 4;
+    }
     CHECK(snap && snap->n_groups == 1);
     mt_matcher_t *matcher = snap->groups[0]->matcher;
     FILE *cases = fopen(argv[2], "r");

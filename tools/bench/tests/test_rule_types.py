@@ -6,6 +6,7 @@ import gzip
 from ipaddress import ip_address, ip_network
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -79,6 +80,31 @@ class RuleTypes(unittest.TestCase):
                                 self.assertEqual(result["hits"], len(dns) - misses)
                                 self.assertEqual(result["misses"], misses)
                             self.assertEqual(saved.read_bytes(), gzip.decompress(packed.read_bytes()))
+
+    def test_in_memory_groups_match_the_full_file(self):
+        binary = BENCH.parents[1] / "src/backend-c/build/host/bench-rule-types"
+        if not binary.is_file():
+            self.skipTest("build bench_rule_types first")
+        with tempfile.TemporaryDirectory() as work:
+            source, cases, saved = (Path(work) / name for name in ("in", "cases", "out"))
+            env = dict(os.environ, BENCH_RESPONSE="1")
+            env.pop("BENCH_GROUP_ROWS", None)
+            for shape in (*fixture.TYPES, *fixture.MIXTURES):
+                with self.subTest(shape=shape):
+                    counts = fixture.quantities(shape, 1000)
+                    cases.write_text(capture(fixture.cases, counts, 0))
+                    source.write_text(capture(fixture.config, "group", counts, 0))
+                    command = [binary, source, cases, saved]
+                    reference = json.loads(subprocess.check_output(command, env=env))
+                    yaml = saved.read_bytes()
+                    seed = fixture.quantities(shape, 100)
+                    source.write_text(capture(fixture.config, "group", seed, 0))
+                    result = json.loads(subprocess.check_output(command, env=dict(env, BENCH_GROUP_ROWS="1000")))
+                    self.assertEqual(yaml, saved.read_bytes())
+                    for key in ("rows", "hits", "misses", "response_bytes", "response_crc32"):
+                        self.assertEqual(result[key], reference[key])
+                    self.assertGreater(result["response_bytes"], 0)
+
 
 
 if __name__ == "__main__":

@@ -81,3 +81,37 @@ subdomains and similar names that should miss. The loopback DNS upstream
 answers with a different IPv4 address per query. Verify the DNS answer
 and the resulting set membership over UDP and TCP. The optional
 `--selftest` bypasses the daemon and kernel, and checks only the DNS fixture.
+
+## Isolating the memory needed for the group and matcher
+
+A complete two-million-row input file exceeds the decoded gzip limit
+on these fixtures. To measure the in-memory stages independently, create
+the first 100 rows and the query file for the desired final count. Copy
+them and the matching target build of `bench-rule-types` to an idle
+disposable guest. Use a separate process with a conservative address
+space limit. For example, on the host run
+
+```sh
+python3 -B tools/bench/rule_types.py group no-namespace 100 > seed
+python3 -B tools/bench/rule_types.py cases no-namespace 2000000 > cases
+```
+
+In a guest with enough headroom for a 48 MiB test process, run
+
+```sh
+(ulimit -v 49152 && BENCH_GROUP_ROWS=2000000 ./bench-rule-types seed cases)
+```
+
+Use the unshifted seed and a multiple of 100. The helper expands it in
+RAM using the same editable row constructor, the same IDs and the same
+source strings. The fixture tests compare the serialized YAML byte for
+byte with the full file and check the response size and checksum. The
+`load_ns` field includes generation. Exit code 3 reports where row
+allocation failed and 4 reports snapshot construction failure. These
+limits apply to virtual memory including libraries. Peak RSS can be
+lower, particularly if the next large allocation failed.
+
+This isolates one group and its DNS matcher. It does not read the full
+YAML, process an HTTP upload, build kernel sets, save a new configuration
+or retain a second generation. A successful result here alone cannot
+establish that a router can run that configuration.
