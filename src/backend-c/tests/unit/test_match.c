@@ -474,6 +474,14 @@ TEST wildcard_index_length_boundaries(void)
         query[sizeof(query) - 1 - n] = 'X';
         ASSERT(!mt_matcher_find_rule(m, query));
     }
+    /* A short keyword shares the imported table with 64 different
+     * suffix lengths. The suffixes only apply at the right boundary. */
+    ASSERT_EQ(MT_OK, mt_matcher_add_rule(m, MT_RULE_WILDCARD, "@mtc:*x*", (mt_id_t){{70}}));
+    const mt_id_t *id = mt_matcher_find_rule(m, "X.Zaa");
+    ASSERT(id && id->b[0] == 3);
+    id = mt_matcher_find_rule(m, "ZaaX.");
+    ASSERT(id && id->b[0] == 70);
+    ASSERT(!mt_matcher_find_rule(m, "Zaa."));
     mt_matcher_free(m);
     PASS();
 }

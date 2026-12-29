@@ -417,7 +417,7 @@ static void exact_set_clear(exact_set_t *set)
 enum { LITERAL_LIMIT = 64, LINEAR_LIMIT = 16 };
 typedef struct literal_table {
     exact_set_t suffix, keyword;
-    uint64_t lengths;
+    uint64_t suffix_lengths, keyword_lengths;
 } literal_table_t;
 
 typedef struct literal_index {
@@ -458,7 +458,8 @@ static mt_err_t add_literal(literal_index_t **index, size_t scans, const char *r
     literal_rank_t rank = {.before = (uint32_t)scans, .order = (*index)->next};
     mt_err_t err = exact_set_insert(keyword ? &t->keyword : &t->suffix, key, id, &rank);
     if (err == MT_OK) {
-        t->lengths |= UINT64_C(1) << (len - 1);
+        uint64_t *lengths = keyword ? &t->keyword_lengths : &t->suffix_lengths;
+        *lengths |= UINT64_C(1) << (len - 1);
         (*index)->next++;
     }
     return err;
@@ -484,11 +485,13 @@ static void consider_literal(const exact_set_t *set, const char *key, size_t n,
 static void find_literals(const literal_table_t *t, bool imported, const char *domain,
                           size_t len, literal_result_t *best)
 {
-    if (!t->lengths) { return; }
+    if (!(t->suffix_lengths | t->keyword_lengths)) { return; }
     char key[LITERAL_LIMIT + 1];
     for (size_t end = len; end; end--) {
         size_t hash = mt_domain_hash("");
-        uint64_t mask = t->lengths;
+        /* Suffixes matter only on the first walk. A long suffix should
+         * never extend the search for a short keyword at every byte. */
+        uint64_t mask = t->keyword_lengths | (end == len ? t->suffix_lengths : 0);
         for (size_t n = 1; mask && n <= end; n++, mask >>= 1) {
             unsigned char c = (unsigned char)domain[end - n];
             if (imported) { c = fold_ascii(c); }
@@ -496,8 +499,9 @@ static void find_literals(const literal_table_t *t, bool imported, const char *d
             hash = mt_domain_hash_byte(hash, c);
             if (!(mask & 1)) { continue; }
             key[n] = '\0';
-            if (end == len && t->suffix.len) { consider_literal(&t->suffix, key, n, hash, best); }
-            if (t->keyword.len) { consider_literal(&t->keyword, key, n, hash, best); }
+            uint64_t bit = UINT64_C(1) << (n - 1);
+            if (end == len && (t->suffix_lengths & bit)) { consider_literal(&t->suffix, key, n, hash, best); }
+            if (t->keyword_lengths & bit) { consider_literal(&t->keyword, key, n, hash, best); }
         }
         if (!t->keyword.len) { break; }
     }

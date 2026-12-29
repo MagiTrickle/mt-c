@@ -204,6 +204,25 @@ against the earliest matching row, then `sv12-.NAME` and
 lookup went from 8,920 to 6.35 µs. The names come from a public list.
 The patterns and the traffic are synthetic.
 
+[host-lengths.csv](host-lengths.csv) tests a corner case where long
+suffixes and a short keyword share a matcher. Prefix each fixture with
+16 masks of the form `*.naN.test` for N from 0 to 15. For the mixed
+fixture append 64 masks with a leading star followed by 1 through 64
+copies of `b`, then `*z*`. For suffix-only drop that keyword. For
+keyword-only add a trailing star to every run of `b`. The basic fixture
+uses 64 `*.bN.test` suffixes and the same keyword. For subscriptions
+prefix each source with `DOMAIN-WILDCARD,`.
+
+Probe a negative name with 31 copies of `a` or four labels of 63, 63, 63
+and 61 copies separated by dots. Also verify the ID for `a.na0.test`
+and, where applicable, the same negative name with the first byte
+replaced by `z`. The median negative lookup over five trials on the
+253-byte mixed fixture fell from 283 to 12 µs for a group and from
+321 to 10 µs for a subscription. Separate length masks let only the
+first pass consider the long suffixes. The shorter walks only need to
+look for a single-byte keyword. Individual timings varied under load.
+No general speedup is implied for tables containing one type of pattern.
+
 ## Combining exact names with editable rules
 
 This fixture uses no namespace or namespace-list rules. It combines
