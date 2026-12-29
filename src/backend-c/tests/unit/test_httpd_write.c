@@ -114,6 +114,59 @@ TEST deferred_write_timeout_tracks_progress(void)
     PASS();
 }
 
+static char *no_events(void *ud, size_t *len)
+{
+    (void)ud;
+    *len = 0;
+    return NULL;
+}
+
+TEST delayed_maintenance_probes_an_idle_event_stream_before_timing_out(void)
+{
+    mt_loop_t *loop;
+    mt_httpd_t *server;
+    ASSERT_EQ(MT_OK, mt_loop_create(&loop));
+    ASSERT_EQ(MT_OK, mt_httpd_create(loop, &server));
+    for (int pending = 0; pending < 2; pending++) {
+        int pair[2];
+        mt_http_conn_t *c = open_connection(server, pair);
+        ASSERT(c);
+        mt_http_req_t req = {.conn = c};
+        mt_http_res_t res = {0};
+        mt_http_stream_t *s = mt_http_stream_open(&req, &res, no_events, NULL, NULL);
+        ASSERT(s);
+        stream_start(c);
+        if (!pending) {
+            /* No frame to write during a long synchronous config save. */
+            char buf[512];
+            on_stream_io(loop, pair[0], EPOLLOUT, c);
+            ASSERT(!s->writable);
+            ASSERT(recv(pair[1], buf, sizeof(buf), 0) > 0);
+            s->last_progress_ms -= MT_HTTPD_IDLE_TIMEOUT_MS;
+            stream_maintenance(loop, s);
+            ASSERT(server->conns == c && s->writable && s->heartbeat_due);
+            on_stream_io(loop, pair[0], EPOLLOUT, c);
+            ssize_t n = recv(pair[1], buf, sizeof(buf) - 1, 0);
+            ASSERT(n > 0);
+            buf[n] = '\0';
+            ASSERT(strstr(buf, ": heartbeat\n\n"));
+            ASSERT(!s->heartbeat_due && !s->writable);
+            /* The next heartbeat is due, but the peer never becomes writable. */
+            s->last_progress_ms -= MT_HTTP_STREAM_HEARTBEAT_MS;
+            stream_maintenance(loop, s);
+            ASSERT(server->conns == c && s->heartbeat_due);
+        }
+        /* An unsent header or overdue heartbeat still closes the socket. */
+        s->last_progress_ms -= MT_HTTPD_IDLE_TIMEOUT_MS;
+        stream_maintenance(loop, s);
+        ASSERT(!server->conns && !server->n_streams);
+        close(pair[1]);
+    }
+    mt_httpd_destroy(server);
+    mt_loop_destroy(loop);
+    PASS();
+}
+
 TEST late_fetch_completion_after_deadline_is_safe(void)
 {
     mt_loop_t *loop;
@@ -441,6 +494,7 @@ int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(deferred_write_timeout_tracks_progress);
+    RUN_TEST(delayed_maintenance_probes_an_idle_event_stream_before_timing_out);
     RUN_TEST(late_fetch_completion_after_deadline_is_safe);
     RUN_TEST(generated_reply_releases_input_before_first_write);
     RUN_TEST(generated_response_yields_and_rejects_length_mismatches);

@@ -65,7 +65,11 @@ static void stream_maintenance(mt_loop_t *loop, void *ud) {
     (void)loop;
     mt_http_stream_t *s = ud;
     uint64_t now = stream_now_ms();
-    if (s->failed || now - s->last_progress_ms >= MT_HTTPD_IDLE_TIMEOUT_MS) {
+    /* A synchronous save can delay the first heartbeat on an idle stream.
+     * Check the peer before treating the delay as socket backpressure.
+     * A pending heartbeat also covers a socket that never becomes writable. */
+    bool pending = s->heartbeat_due || s->conn->wbuf_sent < s->conn->wbuf_len;
+    if (s->failed || (pending && now - s->last_progress_ms >= MT_HTTPD_IDLE_TIMEOUT_MS)) {
         conn_close(s->conn);
         return;
     }

@@ -5993,6 +5993,14 @@ Other deferred operations keep their existing deadlines. Timeout or peer
 disconnect detaches the reply without cancelling an accepted update.
 The timer runs on the loop and cannot preempt a synchronous apply or save.
 
+An idle event stream can miss its first heartbeat while a large save
+occupies the loop. If there are no bytes in flight and no heartbeat has
+been requested yet, recheck authorization and try a heartbeat when the
+loop resumes. A partially sent header, an unsent event or a heartbeat
+waiting for writability still expires after 30 seconds without progress.
+The change preserves the periodic authorization check and the limits
+on stream count, frames and bytes.
+
 ## Finite responses containing large rule arrays
 
 Hold immutable row references, freeze override bytes and copy only the
