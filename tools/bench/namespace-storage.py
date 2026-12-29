@@ -34,7 +34,8 @@ def measure(count, scatter):
     encoder = zlib.compressobj(6, wbits=-15)
     payload = compressed = pages = n = 0
     first_over_limit = None
-    for n, record in compiler.compact_pages(generated_keys(count, scatter)):
+    keys = compiler.uncovered_keys(generated_keys(count, scatter))
+    for n, record in compiler.compact_pages(keys):
         pages += 1
         payload += len(record)
         compressed += len(encoder.compress(record))

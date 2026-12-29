@@ -2,7 +2,9 @@
 """Compile a plain domain list to a MagiTrickle namespace index."""
 
 import argparse
+from bisect import bisect_right
 from contextlib import closing, ExitStack
+import filecmp
 import gzip
 import heapq
 from itertools import groupby, islice
@@ -18,6 +20,7 @@ import zlib
 HEADER = struct.Struct("<8sIII")
 MAX_KEYS = 2_000_000
 MAX_COMPACT_KEYS = 100_000_000
+MAX_PARTS = 32
 PAGE_SIZE = 512
 DICT_LIMIT = 16 * 1024 * 1024
 U32 = struct.Struct("<I")
@@ -167,9 +170,8 @@ def encode_block(block):
     return stem, bytes(starts + records)
 
 
-def compact_pages(lines):
-    """Emit complete encoded pages, reporting the cumulative logical count."""
-    keys = uncovered_keys(lines)
+def compact_pages(keys):
+    """Encode the sorted, uncovered keys, reporting the cumulative count."""
     seen = {}
     count = dictionary_bytes = 0
     while block := list(islice(keys, PAGE_SIZE)):
@@ -190,10 +192,10 @@ def compact_pages(lines):
         yield count, record
 
 
-def write_compact(lines, output, directory):
+def write_compact(keys, output, directory):
     count = size = crc = 0
     with tempfile.TemporaryFile(dir=directory) as payload:
-        for count, record in compact_pages(lines):
+        for count, record in compact_pages(keys):
             size += len(record)
             if size > MAX_PAYLOAD:
                 raise ValueError(f"index payload exceeds {MAX_PAYLOAD} bytes before gzip "
@@ -219,23 +221,102 @@ def compile_index(source, destination, *, compact=False, presorted=False):
             ordered = presorted_keys(src) if presorted else sorted_keys(src, directory)
             with closing(ordered) as keys:
                 if compact:
-                    count, size = write_compact(keys, dst, directory)
+                    count, size = write_compact(uncovered_keys(keys), dst, directory)
                 else:
                     count, size = write_index(keys, dst)
         os.replace(candidate, destination)
     return count, size
 
 
+def initial_bounds(keys, parts, spool):
+    """Choose roughly equal contiguous ranges once, before the first deployment."""
+    if not 2 <= parts <= MAX_PARTS:
+        raise ValueError(f"parts must be between 2 and {MAX_PARTS}")
+    count = 0
+    for count, key in enumerate(keys, 1):
+        if count > MAX_COMPACT_KEYS:
+            raise ValueError(f"more than {MAX_COMPACT_KEYS} effective domains")
+        spool.write(key + b"\n")
+    if count < parts:
+        raise ValueError("fewer effective domains than parts")
+    cuts = {i * count // parts for i in range(1, parts)}
+    spool.seek(0)
+    bounds = [line[:-1] for i, line in enumerate(spool) if i in cuts]
+    spool.seek(0)
+    return bounds
+
+
+def compile_parts(source, destination, *, parts=None, previous=None, presorted=False):
+    """Keep cut points on the computer so insertions do not shift unrelated files."""
+    if (parts is None) == (previous is None):
+        raise ValueError("specify either the initial part count or the previous directory")
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("choose a new output directory")
+    results = []
+    with tempfile.TemporaryDirectory(dir=destination.parent) as work, ExitStack() as stack:
+        directory = Path(work)
+        candidate = directory / "output"
+        candidate.mkdir()
+        src = stack.enter_context(source.open("rb"))
+        ordered = presorted_keys(src) if presorted else sorted_keys(src, directory)
+        stack.enter_context(closing(ordered))
+        # A parent can cover records on both sides of a boundary.
+        keys = uncovered_keys(ordered)
+        if previous is None:
+            spool = stack.enter_context(tempfile.TemporaryFile(dir=directory))
+            bounds = initial_bounds(keys, parts, spool)
+            keys = (line[:-1] for line in spool)
+        else:
+            with (previous / "bounds.txt").open("rb") as saved:
+                bounds = [line[:-1] for line in islice(read_keys(saved), MAX_PARTS)]
+            if not 1 <= len(bounds) < MAX_PARTS or bounds != sorted(set(bounds)):
+                raise ValueError("invalid or unordered part boundaries")
+        with (candidate / "bounds.txt").open("wb") as saved:
+            saved.writelines(key[::-1] + b"\n" for key in bounds)
+        total = 0
+        for i, rows in groupby(keys, key=lambda key: bisect_right(bounds, key)):
+            if i != len(results):
+                raise ValueError("empty part, rebuild with --parts")
+            path = candidate / f"part{i + 1:02d}.mtn"
+            with path.open("wb") as output:
+                count, size = write_compact(rows, output, directory)
+            total += count
+            if total > MAX_COMPACT_KEYS:
+                raise ValueError(f"more than {MAX_COMPACT_KEYS} effective domains")
+            changed = previous is None or not filecmp.cmp(previous / path.name, path, shallow=False)
+            resident = size + 4 * ((count + PAGE_SIZE - 1) // PAGE_SIZE)
+            results.append((path.name, count, path.stat().st_size, resident, changed))
+        if len(results) != len(bounds) + 1:
+            raise ValueError("empty part, rebuild with --parts")
+        candidate.rename(destination)
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, help="one ASCII domain per line, # comments allowed")
-    parser.add_argument("output", type=Path, help="destination .mtn file")
+    parser.add_argument("output", type=Path, help="destination .mtn file or new directory for parts")
     parser.add_argument("--compact", action="store_true",
                         help="use gzip and shared blocks, remove covered subdomains (MTNSIDX2)")
     parser.add_argument("--presorted", action="store_true",
                         help="verify already sorted input (lowercase, byte-reversed order)")
+    split = parser.add_mutually_exclusive_group()
+    split.add_argument("--parts", type=int, help="split a compact list into stable ranges")
+    split.add_argument("--previous", type=Path, help="reuse ranges from a previous parts directory")
     args = parser.parse_args()
     try:
+        if args.parts is not None or args.previous is not None:
+            if not args.compact:
+                parser.error("--parts and --previous require --compact")
+            results = compile_parts(args.input, args.output, parts=args.parts, previous=args.previous,
+                                    presorted=args.presorted)
+            for name, count, disk, resident, changed in results:
+                action = "write" if changed else "reuse"
+                print(f"{action} {name}: {count} domains, {disk} file bytes, {resident} index bytes")
+            for title, subset in (("Total", results), ("To stage", [r for r in results if r[4]])):
+                print(f"{title}: {sum(r[2] for r in subset)} file bytes, "
+                      f"{sum(r[3] for r in subset)} index bytes in RAM plus overhead")
+            return
         count, size = compile_index(args.input, args.output, compact=args.compact, presorted=args.presorted)
     except (OSError, ValueError) as error:
         parser.error(str(error))

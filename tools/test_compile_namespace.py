@@ -55,8 +55,8 @@ class CompileNamespaceTest(unittest.TestCase):
             pos += tail
         self.assertEqual(pos, len(payload))
 
-    def read_compact(self):
-        raw = gzip.decompress(self.output.read_bytes())
+    def read_compact(self, path=None):
+        raw = gzip.decompress((path or self.output).read_bytes())
         magic, count, size, crc = struct.unpack_from("<8sIII", raw)
         self.assertEqual(magic, b"MTNSIDX2")
         body = raw[20:]
@@ -93,6 +93,66 @@ class CompileNamespaceTest(unittest.TestCase):
         self.assertEqual(count, len(names))
         self.assertEqual(pos, len(body))
         return names, links
+
+    def test_parts_are_stable_across_inserts_and_deletes(self):
+        names = [f"h{i:04d}.test".encode() for i in range(4097)]
+        ordered = sorted(names, key=lambda n: n[::-1])
+        self.source.write_bytes(b"\n".join(names + [b"H0000.test", b"WWW.h0000.test"]))
+        result = compiler.compile_parts(self.source, self.output, parts=8)
+        self.assertEqual(len(result), 8)
+        self.assertTrue(all(row[4] for row in result))
+        combined = []
+        for name, count, disk, resident, _ in result:
+            path = self.output / name
+            domains, _ = self.read_compact(path)
+            self.assertEqual(count, len(domains))
+            self.assertEqual(disk, path.stat().st_size)
+            self.assertEqual(resident, len(gzip.decompress(path.read_bytes())) - 20
+                             + 4 * ((count + 511) // 512))
+            combined.extend(domains)
+        self.assertEqual(combined, ordered)
+
+        updated = self.directory / "updated"
+        # Delete a boundary key and insert a name before the first key.
+        del ordered[512]
+        ordered.insert(0, b"000.test")
+        self.source.write_bytes(b"\n".join(ordered))
+        result = compiler.compile_parts(self.source, updated, previous=self.output, presorted=True)
+        self.assertEqual([r[0] for r in result if r[4]], ["part01.mtn", "part02.mtn"])
+        self.assertEqual((updated / "bounds.txt").read_bytes(), (self.output / "bounds.txt").read_bytes())
+        self.assertEqual([n for r in result for n in self.read_compact(updated / r[0])[0]], ordered)
+        again = compiler.compile_parts(self.source, self.directory / "again", previous=updated)
+        self.assertFalse(any(row[4] for row in again))
+
+    def test_parts_remove_covered_children_across_a_cut(self):
+        self.source.write_bytes(b"a.net\nfoo.test\nx.foo.test\nz.test\n")
+        compiler.compile_parts(self.source, self.output, parts=2)
+        self.assertEqual((self.output / "bounds.txt").read_bytes(), b"foo.test\n")
+        self.source.write_bytes(b"a.net\nfoo.test\nx.foo.test\nz.test\ntest\n")
+        with self.assertRaisesRegex(ValueError, "empty part"):
+            compiler.compile_parts(self.source, self.directory / "updated", previous=self.output)
+        self.assertFalse((self.directory / "updated").exists())
+        self.assertEqual(self.read_compact(self.output / "part02.mtn")[0], [b"foo.test", b"z.test"])
+
+    def test_invalid_parts_do_not_publish_partial_results(self):
+        self.source.write_bytes(b"b\na\nc\nd\n")
+        for parts in (0, 1, 5, compiler.MAX_PARTS + 1):
+            with self.assertRaises(ValueError):
+                compiler.compile_parts(self.source, self.output, parts=parts)
+        with self.assertRaisesRegex(ValueError, "reversed domain order"):
+            compiler.compile_parts(self.source, self.output, parts=2, presorted=True)
+        with patch.object(compiler, "MAX_PAYLOAD", 1), self.assertRaises(ValueError):
+            compiler.compile_parts(self.source, self.output, parts=2)
+        self.assertEqual(set(self.directory.iterdir()), {self.source})
+        self.output.mkdir()
+        with self.assertRaisesRegex(ValueError, "new output directory"):
+            compiler.compile_parts(self.source, self.output, parts=2)
+        new = self.directory / "new"
+        for contents in (b"", b"c\nb\n", b"a\na\n", b"not valid\n"):
+            (self.output / "bounds.txt").write_bytes(contents)
+            with self.assertRaises(ValueError):
+                compiler.compile_parts(self.source, new, previous=self.output)
+            self.assertFalse(new.exists())
 
     def test_compact_only_removes_covered_dot_boundaries(self):
         names = [b"a", b"a", b"x.a", b"x.y.a", b"-a", b"b.-a", b"_a", b"aa",
