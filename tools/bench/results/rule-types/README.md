@@ -2,8 +2,9 @@
 
 Use a disposable emulator. The guest template enables an unauthenticated
 API and configures a blackhole route. The subscription source is loopback.
-No public sites are queried. All fixtures use ordinary per-row IDs and no
-compiled lists.
+No public sites are queried. The first set of fixtures uses ordinary
+per-row IDs. The last experiment combines exact-name files with editable
+rows to measure the cost of a configuration that actually fits on flash.
 
 | Fixture | Group rule | Typed subscription | mixed | no-namespace |
 | --- | --- | --- | ---: | ---: |
@@ -115,3 +116,136 @@ This isolates one group and its DNS matcher. It does not read the full
 YAML, process an HTTP upload, build kernel sets, save a new configuration
 or retain a second generation. A successful result here alone cannot
 establish that a router can run that configuration.
+
+## Host measurements
+
+The CSV files record Linux x86-64 process CPU times and peak RSS. The
+machine was shared with the emulators. All times in the tables are
+medians of per-run means on the supplied query sets. These are isolated
+matcher measurements. They cannot predict DNS packet latency on a router.
+The host used regular seekable inputs, including Linux memory-backed files
+for very large generated YAML. The backing store is outside the process RSS.
+
+[host-memory.csv](host-memory.csv) contains one run for each size and
+collection. The initial implementation used separately allocated fields
+and a linear scan for masks. The packed build uses one allocation per
+editable group row, the indexed patterns and incremental JSON construction.
+The two input columns measure the generated YAML and gzip at level 1.
+The saved columns measure the daemon's canonical YAML and its level 1
+gzip output where available. The two representations differ. A blank
+cell means the measurement was omitted. The 2M runs use plain YAML.
+
+[response-memory.csv](response-memory.csv) isolates full response creation.
+Each variant returned identical byte counts and CRC32s for the same input.
+All three used the faster matcher. The middle variant serializes each row
+before constructing the response string. The last one also packs group
+fields. Subscription storage was already compact. At 100,000 mixed rules
+the median peak including the final JSON over three runs was
+
+| Collection | Original JSON tree, KiB | Per-row JSON, KiB | Packed fields too, KiB |
+| --- | ---: | ---: | ---: |
+| Group | 87,208 | 46,800 | 40,540 |
+| Subscription | 76,448 | 43,376 | 43,392 |
+
+The encoder still needs the complete HTTP body. Concurrent requests,
+kernel sets, an old snapshot during reload and the WebUI have separate
+costs. The peak reported here covers one process and one response.
+
+### Pattern performance
+
+[host-timings.csv](host-timings.csv) compares the original scan with the
+suffix and keyword tables and PCRE2 minimum-length check (`min`). Each
+entry below is the median of five runs of 100,000 rules in microseconds
+per negative query. Hits and misses are reported separately in the CSV.
+The generators deliberately include several short negative queries.
+The PCRE2 shortcut only helps if a name cannot reach the minimum length
+of the expression. Regex evaluation remains expensive for longer names.
+
+| Shape | Group before | Group after | Subscription before | Subscription after |
+| --- | ---: | ---: | ---: | ---: |
+| wildcard | 1,458.33 | 0.35 | 1,044.85 | 0.20 |
+| keyword | 4,868.89 | 1.22 | 5,692.77 | 0.84 |
+| mixed | 1,061.25 | 62.85 | 830.34 | 49.61 |
+| regex | 29,818.18 | 22,014.88 | 30,369.86 | 10,803.45 |
+
+[host-thresholds.csv](host-thresholds.csv) has three rounds each at
+100 and 10,000 rows. Variants 16, 64 and 256 leave that many patterns on
+the initial scan before indexing simple literals. [host-regex.csv](host-regex.csv)
+separates the minimum-length optimization from the variant with threshold
+16. Repetition counts vary by cost. Each ID check is still performed.
+
+[host-globs.csv](host-globs.csv) explores patterns with internal stars and
+question marks. Here `old` already includes the simple literal tables.
+These prototypes tested hashing a mandatory literal tail to select
+candidates for full wildcard matching. The entries below give tail lengths
+in bytes and bucket counts per length.
+
+| Trial | Variants |
+| --- | --- |
+| times | chain 12/1024, large 12/4096, wide 16/4096, short 8/4096 |
+| times-two | two 6+12/1024, full 6+16/4096, six 6/1024, pair 6+12/4096, four 6+16/1024 |
+| majestic | Same pair variant, with domain names from the [Majestic Million sample](../namespace-storage/README.md) |
+
+The selected pair variant checks a 12-byte tail when possible and falls
+back to six bytes. The prototypes enabled the index at 512 scanned
+patterns. The production threshold is 1,024 to reduce overhead on small
+groups. The table stores candidates in original order. Hash collisions,
+a short literal suffix shared by many patterns or patterns without any
+literal tail can still require long scans.
+
+At 100,000 group entries, the second trial reduced the median negative
+lookup from 4,767 to 1.79 µs for all globs and from 264 to 74.7 µs for
+the mix without namespace rules. For the Majestic experiment use the
+first 100,000 normalized names in input order. Create one `sv?-*.NAME`
+mask per row. Probe every 3,077th name from index zero and the last
+name, skipping labels longer than 239 bytes in total. Check `svc-.NAME`
+against the earliest matching row, then `sv12-.NAME` and
+`svc-.NAME.invalid` for misses. Over three trials, the median negative
+lookup went from 8,920 to 6.35 µs. The names come from a public list.
+The patterns and the traffic are synthetic.
+
+## Combining exact names with editable rules
+
+This fixture uses no namespace or namespace-list rules. It combines
+1,950,000 case-sensitive exact names with 15,000 simple wildcards,
+10,000 keyword masks, 5,000 general globs, 2,000 regexes, 12,000 IPv4
+networks and 6,000 IPv6 networks. Each of the eight files has one ID.
+The 50,000 remaining rows have individual IDs. A hit on an exact name
+does not cover its subdomains. A deployment that needs an ID or exception
+per name must keep the corresponding rows editable.
+
+Run the compiler on a workstation. Retain the output directories and their
+boundary files there. This example generates two versions in a new directory.
+
+```sh
+work=$(mktemp -d)
+fixture=tools/bench/mixed_domain_list.py
+compiler=tools/compile_namespace.py
+make -C src/backend-c CFLAGS_EXTRA=-Werror bench_namespace_list bench_rule_types
+for i in 0 1; do
+  python3 -B "$fixture" names --first "$i" > "$work/names"
+  if [ "$i" = 0 ]; then
+    python3 -B "$compiler" --compact --exact --parts 8 "$work/names" "$work/v0"
+    set --
+  else
+    python3 -B "$compiler" --compact --exact --previous "$work/v0" "$work/names" "$work/v1"
+    set -- --previous "$work/v0"
+  fi
+  python3 -B "$fixture" group --directory "$work/v$i" --first "$i" "$@" > "$work/group$i"
+  python3 -B "$fixture" cases --directory "$work/v$i" --first "$i" > "$work/cases$i"
+  EXACT=1 COUNT=1950000 src/backend-c/build/host/bench-namespace-list \
+    check-parts "$i" "$work/v$i"/part*.mtn
+done
+```
+
+With this input the initial eight files occupy 11,737,357 bytes and
+their index payloads with page offsets need 22,424,804 bytes. Each
+version passes 1,950,000 positive checks, the same number of wrong-case
+checks and 19,500 subdomain checks. Shifting the window changes two
+files. Stage `v1/part01.mtn` and `v1/part02.mtn` as `bpart01.mtn` and
+`bpart02.mtn` alongside the original files in the router's lists directory.
+The new group refers to those names and six original files. The two new
+files require 2,934,087 bytes of staging space and an extra 5,606,492
+bytes of index memory during reload. Keep the previous configuration
+and files until the new version is active. See the [installation and
+rollback procedure](../../../../docs/namespace-lists.md).
