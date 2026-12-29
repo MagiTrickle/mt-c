@@ -659,7 +659,7 @@ mt_err_t mt_hosts_answer(const mt_hosts_snapshot_t *snapshot,
     if (!answer) { return MT_ERR_NOMEM; }
     answer->id = request->id;
     /* Preserve RD/CD only. Locally configured data is never DNSSEC-validated. */
-    answer->flags = MT_DNS_FLAG_QR | MT_DNS_FLAG_RA | (request->flags & UINT16_C(0x0110));
+    answer->flags = (uint16_t)(MT_DNS_FLAG_QR | MT_DNS_FLAG_RA | (request->flags & UINT16_C(0x0110)));
     answer->questions = malloc(sizeof(*answer->questions));
     if (!answer->questions) { mt_dns_msg_free(answer); return MT_ERR_NOMEM; }
     answer->questions[0] = *question;

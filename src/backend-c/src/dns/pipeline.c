@@ -22,6 +22,7 @@ struct mt_dns_pipeline {
  * are borrowed, so buffered actions must own those bytes until flush. */
 #define ACTION_BATCH_CAP 32
 #define ACTION_NAME_CAP 4096
+_Static_assert(ACTION_BATCH_CAP <= UINT8_MAX, "Batch attempt count must fit in uint8_t");
 typedef struct action_batch {
     struct {
         mt_match_action_t action;
@@ -49,7 +50,8 @@ static void flush_actions(mt_dns_pipeline_t *p, action_batch_t *batch)
                              &batch->entries[j].action, batch->entries[j].addr)) {
                 /* Pass the retry budget to the next occurrence. The last
                  * write then has the full count without a second scan. */
-                batch->entries[j].action.attempts += action->attempts;
+                mt_match_action_t *next = &batch->entries[j].action;
+                next->attempts = (uint8_t)(next->attempts + action->attempts);
                 superseded = true;
                 break;
             }
