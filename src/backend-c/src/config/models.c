@@ -484,11 +484,14 @@ mt_err_t mt_subscription_overrides_copy(mt_subscription_t *dst, const mt_subscri
     return MT_OK;
 }
 
-mt_err_t mt_subscription_apply_overrides(const mt_subscription_t *sub,
-                                        mt_sub_rule_t **rules, size_t count)
+/* During cache restore, resolve defaults and overrides before writing anything
+ * to a row. Restoring and then overriding in separate passes would duplicate
+ * every shared row with a non-default setting, even on an unchanged reload. */
+static mt_err_t apply_overrides(const mt_subscription_t *sub, mt_sub_rule_t **rules,
+                                size_t count, bool restore)
 {
     if (!sub || (count && !rules)) { return MT_ERR_INVAL; }
-    if (!sub->n_overrides) { return MT_OK; }
+    if (!restore && !sub->n_overrides) { return MT_OK; }
     mt_lookup_t temporary = {0};
     const mt_lookup_t *index = &sub->override_index;
     mt_err_t err = MT_OK;
@@ -499,36 +502,37 @@ mt_err_t mt_subscription_apply_overrides(const mt_subscription_t *sub,
     for (size_t i = 0; err == MT_OK && i < count; i++) {
         mt_sub_rule_t *rule = rules[i];
         size_t j;
-        if (!rule || !rule->rule || !mt_lookup_get(index, rule->rule, strlen(rule->rule), &j)) { continue; }
-        const mt_sub_override_t *override = sub->overrides[j];
+        if (!rule || !rule->rule) { continue; }
+        const mt_sub_override_t *override = sub->n_overrides &&
+            mt_lookup_get(index, rule->rule, strlen(rule->rule), &j) ? sub->overrides[j] : NULL;
+        bool defaults = restore && *rule->rule;
+        if (!defaults && !override) { continue; }
+        const char *type = override ? override->type : NULL;
+        if (!type && defaults) { type = mt_sub_detect_type(rule->rule); }
+        bool enable = override && override->enable >= 0 ? override->enable != 0
+                                                       : defaults || rule->enable;
+        bool change_type = type && (!rule->type || strcmp(rule->type, type) != 0);
+        if (!change_type && enable == rule->enable) { continue; }
         err = mt_sub_rule_detach(&rules[i]);
         if (err != MT_OK) { break; }
         rule = rules[i];
-        if (override->type) { err = mt_strset(&rule->type, override->type); }
-        if (err == MT_OK && override->enable >= 0) { rule->enable = override->enable != 0; }
+        if (change_type) { err = mt_strset(&rule->type, type); }
+        if (err == MT_OK) { rule->enable = enable; }
     }
     mt_lookup_clear(&temporary);
     return err;
 }
 
+mt_err_t mt_subscription_apply_overrides(const mt_subscription_t *sub,
+                                        mt_sub_rule_t **rules, size_t count)
+{
+    return apply_overrides(sub, rules, count, false);
+}
+
 mt_err_t mt_subscription_restore_cached_rules(mt_subscription_t *sub)
 {
     if (!sub) { return MT_ERR_INVAL; }
-    for (size_t i = 0; i < sub->n_rules; i++) {
-        mt_sub_rule_t *rule = sub->rules[i];
-        if (!rule || !rule->rule || !*rule->rule) { continue; }
-        const char *type = mt_sub_detect_type(rule->rule);
-        if (rule->enable && rule->type && strcmp(rule->type, type) == 0) { continue; }
-        mt_err_t detach = mt_sub_rule_detach(&sub->rules[i]);
-        if (detach != MT_OK) { return detach; }
-        rule = sub->rules[i];
-        if (!rule->type || strcmp(rule->type, type) != 0) {
-            mt_err_t err = mt_strset(&rule->type, type);
-            if (err != MT_OK) { return err; }
-        }
-        rule->enable = true;
-    }
-    return mt_subscription_apply_overrides(sub, sub->rules, sub->n_rules);
+    return apply_overrides(sub, sub->rules, sub->n_rules, true);
 }
 
 /* ---- app config ---- */
