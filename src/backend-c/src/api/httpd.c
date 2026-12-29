@@ -27,6 +27,7 @@
 #define MT_HTTPD_MAX_RES_HEADERS 8
 #define MT_HTTPD_MAX_QUERY 16
 #define MT_HTTPD_MAX_SEGMENTS 8
+#define MT_HTTPD_GENERATE_BYTES (32u * 1024u)
 
 typedef struct kv {
     char name[64];
@@ -49,6 +50,13 @@ struct mt_http_req {
     size_t body_len;
 };
 
+typedef struct body_generator {
+    mt_http_generate_fn next;
+    mt_http_generate_free_fn release;
+    void *ud;
+    size_t remaining; /* not yet generated, excludes bytes awaiting send */
+} body_generator_t;
+
 struct mt_http_res {
     mt_http_deferred_t *deferred;
     bool waits_for_fetch;
@@ -57,6 +65,7 @@ struct mt_http_res {
     size_t n_headers;
     uint8_t *body;
     size_t body_len;
+    body_generator_t generator;
     bool responded;
     bool streaming;
     mt_http_sent_fn on_sent;
@@ -112,6 +121,7 @@ struct mt_http_conn {
     uint8_t *wbody;
     size_t wbody_len;
     size_t wbuf_sent;
+    body_generator_t generator;
     bool close_after_write;
     bool http_1_0;
     int idle_timer_id;
@@ -216,14 +226,47 @@ void mt_http_res_set_header(mt_http_res_t *res, const char *name, const char *va
     res->n_headers++;
 }
 
+static size_t generator_capacity(const body_generator_t *g) {
+    return g->remaining < MT_HTTPD_GENERATE_BYTES ? g->remaining : MT_HTTPD_GENERATE_BYTES;
+}
+
+static void release_generator(body_generator_t *g) {
+    if (g->release) { g->release(g->ud); }
+    *g = (body_generator_t){0};
+}
+
+static void discard_response_body(mt_http_res_t *res) {
+    release_generator(&res->generator);
+    free(res->body);
+    res->body = NULL;
+    res->body_len = 0;
+}
+
 void mt_http_res_write_owned(mt_http_res_t *res, int status, const char *content_type,
                              uint8_t *data, size_t len) {
-    free(res->body);
+    discard_response_body(res);
     res->body = data;
     res->body_len = data ? len : 0;
     res->status = status;
     if (content_type) { mt_http_res_set_header(res, "Content-Type", content_type); }
     res->responded = true;
+}
+
+bool mt_http_res_write_generated(mt_http_res_t *res, int status, const char *content_type,
+                                 size_t total, mt_http_generate_fn next,
+                                 mt_http_generate_free_fn release, void *ud) {
+    if (status == 204) { total = 0; }
+    body_generator_t g = {.next = next, .release = release, .ud = ud, .remaining = total};
+    if (!res || !next || res->streaming || res->deferred) {
+        release_generator(&g);
+        return false;
+    }
+    size_t cap = generator_capacity(&g);
+    uint8_t *buffer = cap ? malloc(cap) : NULL;
+    if (cap && !buffer) { release_generator(&g); return false; }
+    mt_http_res_write_owned(res, status, content_type, buffer, 0);
+    res->generator = g;
+    return true;
 }
 
 void mt_http_res_write(mt_http_res_t *res, int status, const char *content_type,
@@ -345,6 +388,7 @@ static void conn_destroy(mt_http_conn_t *c) {
     free(c->rbuf);
     free(c->wbuf);
     free(c->wbody);
+    release_generator(&c->generator);
     free(c);
 }
 
@@ -398,6 +442,7 @@ static void conn_reset_for_next_request(mt_http_conn_t *c) {
     c->wbody = NULL;
     c->wbody_len = 0;
     c->wbuf_sent = 0;
+    release_generator(&c->generator);
 }
 
 static void on_conn_writable(mt_loop_t *loop, int fd, uint32_t events, void *ud);
@@ -408,6 +453,16 @@ static void on_conn_readable(mt_loop_t *loop, int fd, uint32_t events, void *ud)
  * handles a fd requires del_fd + add_fd with the new callback, the same
  * pattern dns/proxy.c uses for its client-writable handoff. */
 static void start_write(mt_http_conn_t *c, bool first) {
+    /* At most one fill per loop turn. A short write retains its buffer
+     * and offset until all of those bytes have reached the socket. */
+    body_generator_t *g = &c->generator;
+    if (g->remaining && !c->wbody_len) {
+        size_t cap = generator_capacity(g);
+        size_t len = g->next(g->ud, c->wbody, cap);
+        if (!len || len > cap) { conn_close(c); return; }
+        g->remaining -= len;
+        c->wbody_len = len;
+    }
     size_t before = c->wbuf_sent;
     while (c->wbuf_sent < c->wbuf_len + c->wbody_len) {
         ssize_t n;
@@ -424,26 +479,33 @@ static void start_write(mt_http_conn_t *c, bool first) {
         }
         if (n < 0) {
             if (errno == EINTR) { continue; }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                /* A slow handler can spend the entire read deadline
-                 * preparing a large reply. Give the first write its own
-                 * idle interval, then renew only after actual progress. */
-                if (first || c->wbuf_sent != before) {
-                    reset_idle_timer(c);
-                    if (!c->idle_timer_id) { conn_close(c); return; }
-                }
-                mt_loop_del_fd(c->server->loop, c->fd);
-                if (mt_loop_add_fd(c->server->loop, c->fd, EPOLLOUT, on_conn_writable, c) !=
-                    MT_OK) {
-                    conn_close(c);
-                }
-                return;
-            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) { break; }
             conn_close(c);
             return;
         }
         if (n == 0) { conn_close(c); return; }
         c->wbuf_sent += (size_t)n;
+    }
+    bool drained = c->wbuf_sent == c->wbuf_len + c->wbody_len;
+    if (!drained || g->remaining) {
+        /* A slow handler can spend the entire read deadline preparing a
+         * large reply. Renew the write deadline only on socket progress. */
+        if (first || c->wbuf_sent != before) {
+            reset_idle_timer(c);
+            if (!c->idle_timer_id) { conn_close(c); return; }
+        }
+        if (drained) {
+            /* The next turn reuses wbody without repeating the header. */
+            c->wbuf_len = c->wbody_len = c->wbuf_sent = 0;
+        }
+        /* Level-triggered EPOLLOUT remains armed across subsequent turns. */
+        if (first) {
+            mt_loop_del_fd(c->server->loop, c->fd);
+            if (mt_loop_add_fd(c->server->loop, c->fd, EPOLLOUT, on_conn_writable, c) != MT_OK) {
+                conn_close(c);
+            }
+        }
+        return;
     }
     /* fully written */
     if (c->on_sent) {
@@ -501,6 +563,8 @@ static void send_response(mt_http_conn_t *c, mt_http_res_t *res) {
     c->on_sent_ud = res->on_sent_ud;
     c->wbody = res->body;
     c->wbody_len = res->status == 204 ? 0 : res->body_len;
+    c->generator = res->generator;
+    res->generator = (body_generator_t){0};
     res->body = NULL;
     res->body_len = 0;
 
@@ -516,14 +580,15 @@ static void send_response(mt_http_conn_t *c, mt_http_res_t *res) {
     c->wbuf = (uint8_t *)head;
     int off = snprintf(head, cap, "HTTP/1.1 %d %s\r\n", res->status, reason);
     for (size_t i = 0; i < res->n_headers; i++) {
-        if (res->status == 204 &&
+        if ((res->status == 204 || c->generator.next) &&
             (strcasecmp(res->headers[i].name, "Content-Length") == 0 ||
              strcasecmp(res->headers[i].name, "Transfer-Encoding") == 0)) { continue; }
         off += snprintf(head + off, cap - (size_t)off, "%s: %s\r\n",
                         res->headers[i].name, res->headers[i].value);
     }
     if (res->status != 204) {
-        off += snprintf(head + off, cap - (size_t)off, "Content-Length: %zu\r\n", c->wbody_len);
+        size_t total = c->generator.next ? c->generator.remaining : c->wbody_len;
+        off += snprintf(head + off, cap - (size_t)off, "Content-Length: %zu\r\n", total);
     }
     off += snprintf(head + off, cap - (size_t)off, "Connection: %s\r\n\r\n",
                     c->close_after_write ? "close" : "keep-alive");
@@ -557,15 +622,36 @@ void mt_http_res_cancel_defer(mt_http_res_t *res) {
     res->waits_for_fetch = false;
 }
 
-void mt_http_deferred_json(mt_http_deferred_t *p, int status, cJSON *obj) {
-    if (!p) { cJSON_Delete(obj); return; }
+static mt_http_conn_t *take_deferred(mt_http_deferred_t *p) {
+    if (!p) { return NULL; }
     mt_http_conn_t *c = p->conn;
     free(p);
-    if (!c) { cJSON_Delete(obj); return; }
+    if (!c) { return NULL; }
     c->pending = NULL;
     mt_httpd_revalidate_streams(c->server);
+    return c;
+}
+
+void mt_http_deferred_json(mt_http_deferred_t *p, int status, cJSON *obj) {
+    mt_http_conn_t *c = take_deferred(p);
+    if (!c) { cJSON_Delete(obj); return; }
     mt_http_res_t res = {0};
     mt_http_res_write_json(&res, status, obj);
+    send_response(c, &res);
+}
+
+void mt_http_deferred_generated(mt_http_deferred_t *p, int status, const char *content_type,
+                                size_t total, mt_http_generate_fn next,
+                                mt_http_generate_free_fn release, void *ud) {
+    mt_http_conn_t *c = take_deferred(p);
+    if (!c) {
+        if (release) { release(ud); }
+        return;
+    }
+    mt_http_res_t res = {0};
+    if (!mt_http_res_write_generated(&res, status, content_type, total, next, release, ud)) {
+        mt_http_res_write_error(&res, 500, "failed to encode response");
+    }
     send_response(c, &res);
 }
 
@@ -750,7 +836,7 @@ static void handle_complete_request(mt_http_conn_t *c) {
         mt_httpd_revalidate_streams(c->server);
     }
     if (res.streaming) {
-        free(res.body);
+        discard_response_body(&res);
         stream_start(c);
         return;
     }
@@ -758,7 +844,7 @@ static void handle_complete_request(mt_http_conn_t *c) {
         /* Queuing and parsing up to 100k rows can outlast a read timeout.
          * Drop the input before waiting. Completion starts a fresh write
          * timer on backpressure. HUP/ERR still detach the weak handle. */
-        free(res.body);
+        discard_response_body(&res);
         if (res.waits_for_fetch) {
             release_request(c);
             arm_connection_timer(c, MT_HTTPD_FETCH_WAIT_MS);
@@ -768,6 +854,9 @@ static void handle_complete_request(mt_http_conn_t *c) {
     }
     if (!res.responded) { mt_http_res_write_error(&res, 500, "handler produced no response"); }
 
+    /* Generators own their inputs. A slow reader must not keep the
+     * original upload or its share of the listener's body budget. */
+    if (res.generator.next) { release_request(c); }
     send_response(c, &res);
 }
 
@@ -890,7 +979,7 @@ static void on_conn_readable(mt_loop_t *loop, int fd, uint32_t events, void *ud)
                         c->close_after_write = true;
                         send_response(c, &auth); return;
                     }
-                    free(auth.body);
+                    discard_response_body(&auth);
                 }
                 if (c->content_length > MT_HTTPD_MAX_INFLIGHT_BODY_BYTES - c->server->reserved_body_bytes) {
                     reject_input(c, 503, "request body budget exhausted; retry later"); return;

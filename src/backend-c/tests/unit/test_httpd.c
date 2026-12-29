@@ -78,6 +78,28 @@ static void h_owned(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     mt_http_res_write_owned(res, empty ? 204 : 200, NULL, bytes, len);
 }
 
+#define GENERATED_LEN (2u * 1024u * 1024u + 17u)
+static size_t generate_binary(void *ud, uint8_t *dst, size_t capacity) {
+    size_t *offset = ud;
+    if (capacity > GENERATED_LEN - *offset || capacity > 64u * 1024u) { return 0; }
+    /* Short fills and a non-power-of-two pattern expose repeated offsets. */
+    size_t n = capacity < 16381 ? capacity : 16381;
+    for (size_t i = 0; i < n; ++i) { dst[i] = (uint8_t)((*offset + i) % 251); }
+    *offset += n;
+    return n;
+}
+
+static void h_generated(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
+    (void)req; (void)ud;
+    size_t *offset = calloc(1, sizeof(*offset));
+    mt_http_res_set_header(res, "Transfer-Encoding", "chunked");
+    mt_http_res_set_header(res, "Content-Length", "1");
+    if (!offset || !mt_http_res_write_generated(res, 200, "application/octet-stream",
+                                                 GENERATED_LEN, generate_binary, free, offset)) {
+        mt_http_res_write_error(res, 500, "out of memory");
+    }
+}
+
 static void h_not_found(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     (void)ud;
     (void)req;
@@ -128,6 +150,7 @@ static harness_t *harness_start(void) {
     if (mt_httpd_create(h->loop, &h->unix_srv) != MT_OK) { return NULL; }
     mt_httpd_route(h->unix_srv, "GET", "/hello", h_hello, NULL);
     mt_httpd_route(h->unix_srv, "GET", "/owned", h_owned, NULL);
+    mt_httpd_route(h->unix_srv, "GET", "/generated", h_generated, NULL);
     if (mt_httpd_listen_unix(h->unix_srv, unix_path) != MT_OK) { return NULL; }
 
     pthread_create(&h->thread, NULL, loop_thread, h);
@@ -366,6 +389,38 @@ static bool send_all(int fd, const char *body, size_t len) {
     return true;
 }
 
+TEST generated_binary_body_then_ordinary_keepalive_response(void) {
+    harness_t *h = harness_start(); ASSERT(h);
+    int fd = connect_unix(unix_path); ASSERT(fd >= 0);
+    const char *get = "GET /generated HTTP/1.1\r\nHost: x\r\n\r\n";
+    ASSERT(send_all(fd, get, strlen(get)));
+    size_t cap = GENERATED_LEN + 4096;
+    char *response = malloc(cap); ASSERT(response);
+    ssize_t n = recv_response(fd, response, cap);
+    ASSERT(n > 0);
+    ASSERT_EQ(200, status_code_of(response));
+    ASSERT(strstr(response, "Content-Type: application/octet-stream\r\n"));
+    ASSERT(!strstr(response, "Transfer-Encoding:"));
+    const char *length = strstr(response, "Content-Length:"); ASSERT(length);
+    ASSERT_EQ(GENERATED_LEN, strtoul(length + 15, NULL, 10));
+    ASSERT(!strstr(length + 1, "Content-Length:"));
+    const char *body = strstr(response, "\r\n\r\n"); ASSERT(body);
+    body += 4;
+    ASSERT_EQ(GENERATED_LEN, (size_t)(response + n - body));
+    for (size_t i = 0; i < GENERATED_LEN; ++i) {
+        if ((uint8_t)body[i] != (uint8_t)(i % 251)) { FAILm("corrupt generated body"); }
+    }
+    get = "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    ASSERT(send_all(fd, get, strlen(get)));
+    ASSERT(recv_response(fd, response, cap) > 0);
+    ASSERT_EQ(200, status_code_of(response));
+    ASSERT(strstr(body_of(response), "\"path\":\"/hello\""));
+    free(response);
+    close(fd);
+    harness_stop(h);
+    PASS();
+}
+
 TEST owned_binary_body_survives_short_writes_and_keepalive(void) {
     harness_t *h = harness_start(); ASSERT(h);
     int fd = connect_unix(unix_path); ASSERT(fd >= 0);
@@ -456,6 +511,7 @@ int main(int argc, char **argv) {
     RUN_TEST(large_rule_body_caps_budget_and_disconnect_cleanup);
     RUN_TEST(large_bodies_are_released_on_keepalive_not_retained_per_connection);
     RUN_TEST(owned_binary_body_survives_short_writes_and_keepalive);
+    RUN_TEST(generated_binary_body_then_ordinary_keepalive_response);
     RUN_TEST(get_with_query_param);
     RUN_TEST(encoding_failure_returns_a_complete_500);
     RUN_TEST(path_param_extraction);

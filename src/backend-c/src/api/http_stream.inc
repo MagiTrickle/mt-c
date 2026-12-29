@@ -38,7 +38,7 @@ static bool stream_authorized(mt_http_stream_t *s, uint64_t now) {
     mt_http_res_t res = {0};
     bool allowed = !c->server->middleware ||
         c->server->middleware(&c->req, &res, c->server->middleware_ud);
-    free(res.body);
+    discard_response_body(&res);
     if (res.deferred) { mt_http_res_cancel_defer(&res); allowed = false; }
     if (!allowed) { conn_close(c); return false; }
     s->last_auth_ms = now;

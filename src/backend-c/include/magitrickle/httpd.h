@@ -40,7 +40,8 @@
 #define MT_HTTPD_MAX_BODY_BYTES ((size_t)1024 * 1024)
 /* Large rule edits/imports only; unrelated routes keep the 1 MiB cap.
  * Aggregate input reservation is per listener. Release it once a subscription
- * worker owns its inputs, or on response, timeout, error or disconnect. */
+ * worker or a response generator owns its inputs, or on response, timeout,
+ * error or disconnect. */
 #define MT_HTTPD_MAX_RULE_BODY_BYTES ((size_t)16 * 1024 * 1024)
 #define MT_HTTPD_MAX_INFLIGHT_BODY_BYTES ((size_t)32 * 1024 * 1024)
 #define MT_HTTPD_MAX_CONNS 64
@@ -136,6 +137,25 @@ void mt_http_res_write(mt_http_res_t *res, int status, const char *content_type,
  * must not use data after this call, even for an empty or discarded body. */
 void mt_http_res_write_owned(mt_http_res_t *res, int status, const char *content_type,
                              uint8_t *data, size_t len);
+/* A finite response with a known Content-Length. On the loop thread next
+ * writes 1..capacity bytes at a time, up to total bytes in all. It may run
+ * after the handler returns, so ud must own everything it needs. Returning
+ * zero early or more than capacity aborts the connection. No calls to next
+ * are made for an empty body or 204.
+ *
+ * Always consumes ud. If supplied, release runs exactly once, even on
+ * replacement, disconnect or teardown. False means setup failed and res
+ * is unchanged. Use mt_http_res_on_sent for actual write completion. */
+typedef size_t (*mt_http_generate_fn)(void *ud, uint8_t *dst, size_t capacity);
+typedef void (*mt_http_generate_free_fn)(void *ud);
+bool mt_http_res_write_generated(mt_http_res_t *res, int status, const char *content_type,
+                                 size_t total, mt_http_generate_fn next,
+                                 mt_http_generate_free_fn release, void *ud);
+/* Complete a deferral on the loop thread. Consumes pending and ud even
+ * after disconnect or server teardown. A setup failure produces a 500. */
+void mt_http_deferred_generated(mt_http_deferred_t *pending, int status, const char *content_type,
+                                size_t total, mt_http_generate_fn next,
+                                mt_http_generate_free_fn release, void *ud);
 /* Consumes the JSON tree synchronously. NULL or an encoding failure
  * produces a 500 response and returns false. */
 bool mt_http_res_write_json(mt_http_res_t *res, int status, cJSON *obj);
