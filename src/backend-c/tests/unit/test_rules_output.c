@@ -248,6 +248,100 @@ TEST shared_group_survives_edits_and_out_of_order_disconnects(void)
     PASS();
 }
 
+TEST cached_lengths_follow_only_the_complete_immutable_vector(void)
+{
+    mt_group_t g = {.name = "shared"};
+    for (size_t i = 0; i < 1025; i++) {
+        mt_rule_t *r = mt_rule_new_fields("", "domain", i == 512 ? "escaped\"\n.test" : "x.test");
+        ASSERT(r);
+        r->enable = (i & 1) != 0;
+        ASSERT_EQ(MT_OK, mt_group_add_rule(&g, r));
+    }
+    mt_group_publish_rules(&g);
+    ASSERT(g.vector);
+    cJSON *ref = mt_group_json(&g, true);
+    ASSERT(ref);
+    char *expected = mt_json_dump(ref);
+    cJSON_Delete(ref);
+    ASSERT(expected);
+    mt_rows_output_t *first = NULL, *other = NULL;
+    cJSON *tree = mt_group_output(&g, true, &first);
+    ASSERT(tree && first);
+    visit_probe_t p = {.expected = expected, .length = strlen(expected)};
+    ASSERT_EQ(MT_ERR_AGAIN, mt_rows_visit_step(first, tree, check_piece, &p));
+    ASSERT(!p.pos && !mt_group_vector_json_size(g.vector)->bytes);
+
+    /* A concurrent reader finishes its measurement, then disconnects
+     * before sending any bytes. Its envelope has different metadata. */
+    cJSON *short_tree = mt_group_rules_output(&g, &other);
+    size_t length;
+    ASSERT(short_tree && other && mt_rows_prepare(other, short_tree, &length));
+    ASSERT(length < p.length && mt_group_vector_json_size(g.vector)->bytes);
+    mt_rows_release(other);
+    cJSON_Delete(short_tree);
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass) {
+            first = NULL;
+            tree = mt_group_output(&g, true, &first);
+            ASSERT(first && tree);
+            p.pos = 0;
+            ASSERT_EQ(MT_ERR_AGAIN, mt_rows_visit_step(first, tree, check_piece, &p));
+            ASSERT(p.pos > 0); /* the second request skipped the length pass */
+        }
+        mt_err_t err;
+        do { err = mt_rows_visit_step(first, tree, check_piece, &p); } while (err == MT_ERR_AGAIN);
+        ASSERT_EQ(MT_OK, err);
+        ASSERT(!p.mismatch && p.pos == p.length);
+        ASSERT(mt_rows_prepare(first, tree, &length));
+        ASSERT_EQ(p.length, length);
+        cJSON_Delete(tree);
+        mt_rows_release(first);
+    }
+    mt_group_t edited = {0};
+    ASSERT_EQ(MT_OK, mt_group_share_rules(&edited, &g));
+    mt_rule_t *last = mt_rule_new_fields("", "domain", "longer-replacement.example");
+    ASSERT(last);
+    mt_rule_free(edited.rules[1024]);
+    edited.rules[1024] = last;
+    mt_group_publish_rules(&edited);
+    ASSERT(edited.vector && !mt_group_vector_json_size(edited.vector)->bytes);
+    cJSON_free(expected);
+
+    /* Concatenate two warm arrays with uncached subscription rows,
+     * mutable overrides and a new generation with a longer final row. */
+    mt_sub_rule_t cached = {.type = "domain", .rule = "s.test"};
+    mt_sub_rule_t *sub[ROWS];
+    for (size_t i = 0; i < ROWS; i++) { sub[i] = &cached; }
+    mt_sub_override_t override = {.rule = "s.test", .type = "wildcard", .enable = 1};
+    mt_sub_override_t *overrides[] = {&override};
+    mt_subscription_t s = {.rules = sub, .n_rules = ROWS, .overrides = overrides, .n_overrides = 1};
+    ref = response(&g, &s, NULL);
+    ASSERT(ref && mt_json_add_static(ref, "changed", mt_group_output(&edited, true, NULL)));
+    expected = mt_json_dump(ref);
+    ASSERT(expected);
+    cJSON_Delete(ref);
+    first = NULL;
+    tree = response(&g, &s, &first);
+    ASSERT(tree && first && mt_json_add_static(tree, "changed", mt_group_output(&edited, true, &first)));
+    ASSERT(mt_rows_prepare(first, tree, &length));
+    ASSERT_EQ(strlen(expected), length);
+    ASSERT(mt_group_vector_json_size(edited.vector)->longest > mt_group_vector_json_size(g.vector)->longest);
+    cJSON_Delete(tree);
+    mt_group_clear_rules(&g);
+    mt_group_clear_rules(&edited);
+    uint8_t buf[71];
+    for (size_t pos = 0; pos < length;) {
+        size_t n = mt_rows_next(first, buf, sizeof(buf));
+        ASSERT(n && n <= length - pos && memcmp(expected + pos, buf, n) == 0);
+        pos += n;
+    }
+    ASSERT_EQ(0u, mt_rows_next(first, buf, sizeof(buf)));
+    mt_rows_release(first);
+    cJSON_free(expected);
+    ASSERT_EQ(0u, cached.extra_refs);
+    PASS();
+}
+
 TEST short_replies_and_aborted_sends(void)
 {
     mt_rule_t rule = {.type = "domain", .rule = "foo.test"};
@@ -314,6 +408,7 @@ int main(int argc, char **argv)
     RUN_TEST(bytes_and_content_length_survive_concurrent_edits);
     RUN_TEST(abort_during_measurement_or_partial_override_visit);
     RUN_TEST(shared_group_survives_edits_and_out_of_order_disconnects);
+    RUN_TEST(cached_lengths_follow_only_the_complete_immutable_vector);
     RUN_TEST(short_replies_and_aborted_sends);
     RUN_TEST(partial_arrays_and_missing_or_extra_markers_fail_closed);
     GREATEST_MAIN_END();

@@ -35,6 +35,7 @@ struct mt_rows_output {
     size_t budget, rows_length, longest, metadata_len;
     /* Separate from a->index, which only counts released references. */
     size_t cursor;
+    mt_group_json_size_t measuring;
     int status;
     bool measured;
     char *metadata, *scratch;
@@ -302,20 +303,35 @@ enum { PREPARE_BYTES = 64 * 1024, PREPARE_ROWS = 512 };
 static mt_err_t measure_step(mt_rows_output_t *out)
 {
     if (out->measured) { return MT_OK; }
-    size_t start = out->rows_length;
+    size_t left = PREPARE_BYTES;
     for (size_t i = 0; out->current; i++) {
-        if (i == PREPARE_ROWS || out->rows_length - start >= PREPARE_BYTES) { return MT_ERR_AGAIN; }
+        if (i == PREPARE_ROWS || !left) { return MT_ERR_AGAIN; }
         row_array_t *a = out->current;
+        /* Envelopes differ between endpoints. The encoded array and its
+         * largest row only depend on the published vector. Never switch
+         * to another reader's result midway through our own pass. */
+        if (a->vector && !out->cursor) {
+            out->measuring = *mt_group_vector_json_size(a->vector);
+            if (out->measuring.bytes) { out->cursor = a->count; }
+        }
         if (out->cursor < a->count) {
             size_t n = encode(a, out->cursor++, NULL, SIZE_MAX);
-            if (n > out->budget || n >= SIZE_MAX - out->rows_length) { return MT_ERR_NOMEM; }
-            out->rows_length += n;
-            if (n > out->longest) { out->longest = n; }
+            if (n > out->budget || n >= SIZE_MAX - out->measuring.bytes) { return MT_ERR_NOMEM; }
+            out->measuring.bytes += n;
+            if (n > out->measuring.longest) { out->measuring.longest = n; }
+            left = n < left ? left - n : 0;
+            if (out->cursor < a->count) { continue; }
+            if (a->vector) { *mt_group_vector_json_size(a->vector) = out->measuring; }
         }
-        if (out->cursor == a->count) {
-            out->current = a->next;
-            out->cursor = 0;
+        if (out->measuring.longest > out->budget ||
+            out->measuring.bytes >= SIZE_MAX - out->rows_length) {
+            return MT_ERR_NOMEM;
         }
+        out->rows_length += out->measuring.bytes;
+        if (out->measuring.longest > out->longest) { out->longest = out->measuring.longest; }
+        out->measuring = (mt_group_json_size_t){0};
+        out->current = a->next;
+        out->cursor = 0;
     }
     if (out->metadata_len > SIZE_MAX - out->rows_length) { return MT_ERR_NOMEM; }
     if (out->longest) {

@@ -6,6 +6,7 @@
 #include "magitrickle/app.h"
 #include "magitrickle/ipset.h"
 #include "magitrickle/profiles.h"
+#include "../../src/api/rules_output.h"
 
 /* Deterministic allocation failure before any privileged side effects. */
 mt_ipset_nl_t *__wrap_mt_ipset_nl_real_new(void);
@@ -302,10 +303,13 @@ TEST reused_snapshot_does_not_pin_a_second_set_of_domain_rows(void) {
     mt_config_t cfg;
     ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
     ASSERT_EQ(MT_OK, mt_config_load_buffer(&cfg, text, strlen(text)));
+    char label[1025];
+    memset(label, 'x', sizeof(label) - 1);
+    label[sizeof(label) - 1] = 0;
     for (unsigned i = 0; i < 2048; i++) {
         char name[64];
         snprintf(name, sizeof(name), "d%u.test", i);
-        mt_rule_t *row = mt_rule_new_fields("", MT_RULE_DOMAIN, name);
+        mt_rule_t *row = mt_rule_new_fields(i ? "" : label, MT_RULE_DOMAIN, name);
         ASSERT(row);
         row->enable = true;
         row->id = (mt_id_t){{(uint8_t)i, (uint8_t)(i >> 8), 1, 2}};
@@ -314,6 +318,14 @@ TEST reused_snapshot_does_not_pin_a_second_set_of_domain_rows(void) {
     mt_group_publish_rules(cfg.groups[0]);
     mt_group_vector_t *reader = mt_group_retain_vector(cfg.groups[0]);
     ASSERT(reader);
+    mt_rows_output_t *rows = NULL;
+    cJSON *tree = mt_group_rules_output(cfg.groups[0], &rows);
+    size_t length;
+    ASSERT(tree && rows && mt_rows_prepare(rows, tree, &length));
+    mt_rows_release(rows);
+    cJSON_Delete(tree);
+    size_t bytes = mt_group_vector_json_size(reader)->bytes;
+    ASSERT(bytes > 0 && mt_group_vector_json_size(reader)->longest > sizeof(label));
     mt_cache_t *cache = mt_cache_create(0); ASSERT(cache);
     mt_dns_pipeline_t *p = mt_dns_pipeline_create(cache, 0, NULL, NULL); ASSERT(p);
     mt_app_deps_t deps = {.cfg = &cfg, .cache = cache, .pipeline = p};
@@ -329,6 +341,7 @@ TEST reused_snapshot_does_not_pin_a_second_set_of_domain_rows(void) {
         ASSERT_EQ(generation, mt_dns_pipeline_snapshot_generation(p));
         ASSERT(first == cfg.groups[0]->rules[0]);
         ASSERT(reader == cfg.groups[0]->vector);
+        ASSERT_EQ(bytes, mt_group_vector_json_size(reader)->bytes);
         ASSERT_EQ(1u, first->extra_refs);
         /* Reject both an identical proposal and one needing a new matcher
          * at persistence time. Neither may retire live rows on rollback. */
@@ -338,6 +351,7 @@ TEST reused_snapshot_does_not_pin_a_second_set_of_domain_rows(void) {
         if (i != 0) { candidate.groups[0]->priority++; }
         ASSERT(mt_app_apply_config(app, &candidate, "/dev/null/config", "0.8") != MT_OK);
         ASSERT_EQ(generation, mt_dns_pipeline_snapshot_generation(p));
+        ASSERT(reader == cfg.groups[0]->vector && bytes == mt_group_vector_json_size(reader)->bytes);
         ASSERT(first == cfg.groups[0]->rules[0]);
         ASSERT_EQ(1u, first->extra_refs);
         mt_id_t group, rule;
@@ -346,6 +360,15 @@ TEST reused_snapshot_does_not_pin_a_second_set_of_domain_rows(void) {
         mt_config_clear(&candidate);
         ASSERT_EQ(0, unlink(path));
     }
+    /* A cached measurement still has to fit the current request's
+     * budget, including scratch space for the longest escaped row. */
+    staging_budget = cfg.groups[0]->n_rules * sizeof(mt_rule_t *) + 512;
+    rows = NULL;
+    tree = mt_group_rules_output(cfg.groups[0], &rows);
+    staging_budget = SIZE_MAX;
+    ASSERT(tree && rows && !mt_rows_prepare(rows, tree, &length));
+    mt_rows_release(rows);
+    cJSON_Delete(tree);
     mt_app_destroy(app); mt_config_clear(&cfg);
     ASSERT_EQ(1u, first->extra_refs);
     mt_group_release_vector(reader);

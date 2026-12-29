@@ -162,7 +162,13 @@ void mt_rule_free(mt_rule_t *r)
 struct mt_group_vector {
     mt_rule_t **rows;
     size_t count, refs;
+    mt_group_json_size_t json;
 };
+
+mt_group_json_size_t *mt_group_vector_json_size(mt_group_vector_t *v)
+{
+    return &v->json;
+}
 
 /* Pin a whole immutable vector in constant time on a read. A local list
  * can retain a much larger index than its JSON representation, so leave

@@ -6044,6 +6044,13 @@ vector still releases its rows. Subscriptions and groups containing local
 indexes keep individual references or copies to avoid retaining a large
 external index after reload.
 
+Keep two sizes with the immutable vector once a reader has measured
+every row. They cover the encoded rows with their separators and the
+largest scratch buffer needed by the encoder. Readers share no response
+bytes or partially computed lengths. Each one checks its own budget
+and measures its own envelope, mutable overrides and subscription rows.
+Recompute snapshot revisions over the full canonical JSON.
+
 Measuring the entire body and computing the revision can each take many
 turns on embedded CPUs. Copy metadata and retain the rows before yielding.
 Measure up to 512 records or about 64 KiB per turn (a single row is

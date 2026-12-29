@@ -230,6 +230,10 @@ void mt_group_clear_rules(mt_group_t *g);
 void mt_group_publish_rules(mt_group_t *g);
 mt_group_vector_t *mt_group_retain_vector(const mt_group_t *g);
 void mt_group_release_vector(mt_group_vector_t *vector);
+/* Filled by the loop's JSON encoder only after a complete length pass.
+ * Values are local to this immutable vector. No response bytes are kept. */
+typedef struct { size_t bytes, longest; } mt_group_json_size_t;
+mt_group_json_size_t *mt_group_vector_json_size(mt_group_vector_t *vector);
 /* A staged group has its own pointer array. Shared rows are read-only:
  * replace a changed row before releasing the previous reference. */
 mt_err_t mt_group_share_rules(mt_group_t *dst, const mt_group_t *source);
