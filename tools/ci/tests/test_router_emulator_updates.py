@@ -238,7 +238,8 @@ class HTTPSFixtureTests(unittest.TestCase):
                         self.assertEqual(verified, scenario not in ("tampered-signature", "wrong-key-signature"))
                 with self.assertRaises(urllib.error.HTTPError) as old_endpoint:
                     urllib.request.urlopen(control + old_path)
-                self.assertEqual(old_endpoint.exception.code, 404)
+                with old_endpoint.exception as response:
+                    self.assertEqual(response.code, 404)
                 before_hook.assert_called_once_with()
                 self.assertEqual(checkpoint.call_args_list,
                                  [call(scenarios[i - 1], scenarios[i]) for i in range(1, len(scenarios))])
@@ -246,10 +247,14 @@ class HTTPSFixtureTests(unittest.TestCase):
                 for scenario in ("missing-signature", "duplicate-signature", "missing-manifest-metadata",
                                  "tampered-signature", "wrong-key-signature", "relabelled-package", "wrong-target"):
                     path = urllib.parse.urlsplit(fixture.metadata(scenario)[0]["assets"][0]["browser_download_url"]).path
-                    fixture.record("https", "GET", path, 404)
-                    with self.subTest(scenario=scenario), self.assertRaisesRegex(updates.UpdateTestError, "requested the package"):
-                        fixture.require_backend_downloads()
-                    fixture.events.pop()
+                    injected = fixture.record("https", "GET", path, 404)
+                    try:
+                        with self.subTest(scenario=scenario), self.assertRaisesRegex(updates.UpdateTestError, "requested the package"):
+                            fixture.require_backend_downloads()
+                    finally:
+                        # The HTTP handler can log the control 404 after our synthetic event.
+                        with fixture.lock:
+                            fixture.events.remove(injected)
                 with self.assertRaisesRegex(updates.UpdateTestError, "did not download success"):
                     fixture.require_backend_downloads(signed_baseline=True)
                 for item in fixture.metadata("success")[0]["assets"][1:]:

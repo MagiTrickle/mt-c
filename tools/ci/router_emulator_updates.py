@@ -353,9 +353,11 @@ class GitHubFixture:
 
     def record(self, transport, method, path, status, size=None):
         with self.lock:
-            self.events.append(dict(transport=transport, method=method, path=path, status=status,
-                                    scenario=self.scenario, bytes=size))
+            event = dict(transport=transport, method=method, path=path, status=status,
+                         scenario=self.scenario, bytes=size)
+            self.events.append(event)
             (self.directory / "requests.json").write_text(json.dumps(self.events, indent=2) + "\n")
+            return event
 
     def require_backend_downloads(self, signed_baseline=False):
         requested = {event["path"] for event in self.events if event["transport"] == "https"}
