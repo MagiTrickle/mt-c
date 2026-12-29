@@ -21,7 +21,7 @@ jobs:
       - name: Install build and network-test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libyaml-dev libpcre2-dev libmnl-dev libcjson-dev libcurl4-openssl-dev iptables ipset iproute2
+          sudo apt-get install -y libyaml-dev libpcre2-dev libmnl-dev libcjson-dev libcurl4-openssl-dev zlib1g-dev iptables ipset iproute2
       - name: Build recovery tests with Keenetic code enabled
         working-directory: src/backend-c
         run: make -j"$(nproc)" ENTWARE_KN=1 CFLAGS_EXTRA=-Werror build/host/tests/test_nfrebuild_recovery build/host/tests/test_nfcommit build/host/tests/test_ipset_refresh build/host/tests/test_ipset_refresh_app build/host/tests/test_ipset_nl_parser build/host/tests/test_ipset_nl_commands

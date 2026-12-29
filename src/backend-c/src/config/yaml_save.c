@@ -9,11 +9,14 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <libgen.h>
+#include <limits.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <yaml.h>
+#include <zlib.h>
 
 #include "magitrickle/yamlio.h"
 #include "yaml_scalar.h"
@@ -711,11 +714,44 @@ mt_err_t mt_config_save_buffer(const mt_config_t *cfg, const char *version,
 typedef struct {
     int fd;
     mt_err_t err;
+    gzFile gzip;
+    size_t written;
 } file_output_t;
+
+/* Compression is an on-disk choice. A save through any API, including a
+ * complete settings replacement, must retain it. Never open a FIFO here. */
+static mt_err_t config_uses_gzip(const char *path, bool *compressed)
+{
+    *compressed = false;
+    struct stat st;
+    if (lstat(path, &st) < 0) { return errno == ENOENT ? MT_OK : mt_err_from_errno(errno); }
+    if (!S_ISREG(st.st_mode)) { return MT_OK; }
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) { return mt_err_from_errno(errno); }
+    unsigned char magic[2];
+    ssize_t n;
+    do { n = read(fd, magic, sizeof(magic)); } while (n < 0 && errno == EINTR);
+    mt_err_t err = n < 0 ? mt_err_from_errno(errno) : MT_OK;
+    close(fd);
+    *compressed = n == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
+    return err;
+}
 
 static int emit_file_write(void *output, unsigned char *data, size_t len)
 {
     file_output_t *file = output;
+    if (file->gzip) {
+        if (len > MT_CONFIG_GZIP_LIMIT - file->written || len > INT_MAX) {
+            file->err = MT_ERR_LIMIT;
+            return 0;
+        }
+        if (gzwrite(file->gzip, data, (unsigned)len) != (int)len) {
+            file->err = MT_ERR_IO;
+            return 0;
+        }
+        file->written += len;
+        return 1;
+    }
     while (len) {
         ssize_t n = write(file->fd, data, len);
         if (n < 0 && errno == EINTR) { continue; }
@@ -736,6 +772,10 @@ mt_err_t mt_config_save_file(const mt_config_t *cfg, const char *version,
     mt_err_t err = mt_profiles_validate(cfg, NULL, 0);
     if (err != MT_OK) { return err; }
 
+    bool compressed;
+    err = config_uses_gzip(path, &compressed);
+    if (err != MT_OK) { return err; }
+
     /* atomic write: tmp in same dir + fsync + rename + dir fsync */
     char tmp_path[4096];
     int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.XXXXXX", path);
@@ -752,8 +792,15 @@ mt_err_t mt_config_save_file(const mt_config_t *cfg, const char *version,
         close(fd); unlink(tmp_path); return err;
     }
     file_output_t file = {.fd = fd};
-    err = emit_yaml(cfg, version, emit_file_write, &file);
+    if (compressed) {
+        /* gzclose owns the duplicate. Keep fd for fsync after the trailer. */
+        int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        if (copy < 0) { err = mt_err_from_errno(errno); }
+        else if (!(file.gzip = gzdopen(copy, "wb1"))) { close(copy); err = MT_ERR_NOMEM; }
+    }
+    if (err == MT_OK) { err = emit_yaml(cfg, version, emit_file_write, &file); }
     if (file.err != MT_OK) { err = file.err; }
+    if (file.gzip && gzclose(file.gzip) != Z_OK && err == MT_OK) { err = MT_ERR_IO; }
     if (err == MT_OK && fsync(fd) != 0) { err = mt_err_from_errno(errno); }
     if (close(fd) != 0 && err == MT_OK) { err = mt_err_from_errno(errno); }
     if (err != MT_OK) {

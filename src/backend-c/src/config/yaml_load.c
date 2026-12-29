@@ -8,6 +8,7 @@
 #include <string.h>
 #include <yaml.h>
 
+#include "magitrickle/file_input.h"
 #include "magitrickle/log.h"
 #include "magitrickle/yamlio.h"
 #include "yaml_scalar.h"

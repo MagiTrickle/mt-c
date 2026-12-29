@@ -8,6 +8,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <zlib.h>
+
+#include "magitrickle/file_input.h"
 
 #include "magitrickle/yamlio.h"
 #include "magitrickle/version.h"
@@ -855,12 +858,149 @@ TEST streamed_rows_preserve_error_order_and_legacy_keys(void)
     PASS();
 }
 
+TEST compressed_file_preserves_rows_and_atomic_writes(void)
+{
+    char path[] = "/tmp/mt-yaml-gzip-XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT(fd >= 0);
+    gzFile gz = gzdopen(fd, "wb");
+    ASSERT(gz);
+    ASSERT(gzputs(gz, "configVersion: 0.8\ngroups:\n- id: abcd0001\n  name: First\n  rules:\n") > 0);
+    for (unsigned i = 1; i <= 1024; i++) {
+        ASSERT(gzprintf(gz, "  - {id: '%08x', rule: h%u.test, type: domain, enable: true}\n", i, i) > 0);
+    }
+    ASSERT(gzputs(gz, "subscriptions:\n- id: abcd0002\n  name: Sub\n"
+                      "  rules: [{id: '10000001', type: domain, rule: sub.test, enable: true}]\n"
+                      "  overrides: [{rule: sub.test, enable: false}]\n"
+                      "other: &x {nested: 1}\ncopy: *x\n") > 0);
+    ASSERT_EQ(Z_OK, gzclose(gz));
+    mt_config_t cfg;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, mt_config_load_file(&cfg, path));
+    ASSERT_EQ(1024u, cfg.groups[0]->n_rules);
+    ASSERT_STR_EQ("h1024.test", cfg.groups[0]->rules[1023]->rule);
+    ASSERT_EQ(1u, cfg.subscriptions[0]->n_overrides);
+    ASSERT_FALSE(cfg.subscriptions[0]->rules[0]->enable);
+    cfg.groups[0]->rules[0]->enable = false;
+    char *expected = NULL, *actual = NULL;
+    size_t len, other;
+    ASSERT_EQ(MT_OK, mt_config_save_buffer(&cfg, MT_CONFIG_VERSION, &expected, &len));
+    ASSERT_EQ(MT_OK, mt_config_save_file(&cfg, MT_CONFIG_VERSION, path));
+    struct stat st;
+    ASSERT_EQ(0, stat(path, &st));
+    ASSERT_EQ(0600, st.st_mode & 0777);
+    ASSERT(st.st_size > 16 && (size_t)st.st_size < len);
+    gz = gzopen(path, "rb");
+    ASSERT(gz && !gzdirect(gz));
+    actual = malloc(len + 1);
+    ASSERT(actual);
+    ASSERT_EQ((int)len, gzread(gz, actual, (unsigned)len + 1));
+    ASSERT_MEM_EQ(expected, actual, len);
+    ASSERT_EQ(Z_OK, gzclose(gz));
+    free(actual);
+
+    /* A short write during gzclose must fail before rename. */
+    pid_t child = fork();
+    ASSERT(child >= 0);
+    if (!child) {
+        struct rlimit limit = {16, 16};
+        if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &limit)) { _exit(2); }
+        cfg.groups[0]->rules[0]->enable = true;
+        _exit(mt_config_save_file(&cfg, MT_CONFIG_VERSION, path) == MT_OK ? 1 : 0);
+    }
+    int status;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    mt_config_clear(&cfg);
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, mt_config_load_file(&cfg, path));
+    ASSERT_EQ(MT_OK, mt_config_save_buffer(&cfg, MT_CONFIG_VERSION, &actual, &other));
+    ASSERT_EQ(len, other);
+    ASSERT_MEM_EQ(expected, actual, len);
+    free(expected);
+    free(actual);
+    mt_config_clear(&cfg);
+    ASSERT_EQ(0, unlink(path));
+    PASS();
+}
+
+TEST compressed_file_rejects_bad_trailers_before_overlay(void)
+{
+    char path[] = "/tmp/mt-yaml-footer-XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT(fd >= 0);
+    gzFile gz = gzdopen(fd, "wb");
+    ASSERT(gz);
+    ASSERT(gzputs(gz, "configVersion: 0.8\ngroups: []\n...\n#") > 0);
+    /* A valid YAML document can finish many reads before the gzip footer. */
+    for (unsigned i = 0; i < 8192; i++) { ASSERT(gzputs(gz, "abcdefgh") > 0); }
+    ASSERT_EQ(Z_OK, gzclose(gz));
+    struct stat st;
+    ASSERT_EQ(0, stat(path, &st));
+    for (unsigned i = 0; i < 3; i++) {
+        FILE *file = fopen(path, "r+b");
+        ASSERT(file);
+        if (!i) {
+            ASSERT_EQ(0, fseek(file, 0L, SEEK_END));
+            ASSERT_EQ(0, fputc(0, file));
+        } else if (i == 1) {
+            ASSERT_EQ(0, ftruncate(fileno(file), st.st_size));
+            ASSERT_EQ(0, fseek(file, -8L, SEEK_END));
+            int c = fgetc(file);
+            ASSERT(c >= 0);
+            ASSERT_EQ(0, fseek(file, -1L, SEEK_CUR));
+            ASSERT_EQ(c ^ 1, fputc(c ^ 1, file));
+        } else {
+            ASSERT_EQ(0, ftruncate(fileno(file), st.st_size - 8));
+        }
+        ASSERT_EQ(0, fclose(file));
+        mt_config_t cfg;
+        ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+        ASSERT_EQ(MT_OK, load_str(&cfg, "configVersion: 0.8\ngroups: [{id: aaaa0001, name: Keep}]\n"));
+        ASSERT_EQ(MT_ERR_PROTO, mt_config_load_file(&cfg, path));
+        ASSERT_EQ(1u, cfg.n_groups);
+        ASSERT_STR_EQ("Keep", cfg.groups[0]->name);
+        mt_config_clear(&cfg);
+    }
+    ASSERT_EQ(0, unlink(path));
+    PASS();
+}
+
+TEST compressed_input_limit_is_inclusive(void)
+{
+    char path[] = "/tmp/mt-yaml-limit-XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT(fd >= 0);
+    gzFile gz = gzdopen(fd, "wb");
+    ASSERT(gz);
+    ASSERT_EQ(8, gzputs(gz, "abcdefgh"));
+    ASSERT_EQ(Z_OK, gzclose(gz));
+    for (size_t limit = 7; limit <= 8; limit++) {
+        FILE *file = fopen(path, "rb");
+        ASSERT(file);
+        mt_file_input_t input;
+        ASSERT_EQ(MT_OK, mt_file_input_begin(&input, file, limit));
+        unsigned char buf[4];
+        size_t got;
+        ASSERT_EQ(MT_OK, mt_file_input_read(&input, buf, sizeof(buf), &got));
+        ASSERT_EQ(4u, got);
+        ASSERT_MEM_EQ("abcd", buf, 4);
+        ASSERT_EQ(limit == 8 ? MT_OK : MT_ERR_LIMIT, mt_file_input_finish(&input, true));
+        ASSERT_EQ(0, fclose(file));
+    }
+    ASSERT_EQ(0, unlink(path));
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(file_roundtrip_and_short_write_preserve_original);
+    RUN_TEST(compressed_file_preserves_rows_and_atomic_writes);
+    RUN_TEST(compressed_file_rejects_bad_trailers_before_overlay);
+    RUN_TEST(compressed_input_limit_is_inclusive);
     RUN_TEST(subscription_download_interface_roundtrip_and_validation);
     RUN_TEST(version_gate);
     RUN_TEST(streamed_collections_match_the_document_loader);

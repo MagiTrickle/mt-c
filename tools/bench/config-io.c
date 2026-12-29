@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <zlib.h>
 
 #include "magitrickle/hosts_json.h"
 #include "magitrickle/yamlio.h"
@@ -43,10 +44,17 @@ static void populate(mt_config_t *cfg, enum dataset kind)
         g->rules = calloc(ROWS, sizeof(*g->rules));
         CHECK(g->rules);
     }
+    bool scatter = getenv("SCATTER") != NULL;
     for (unsigned i = 1; i <= ROWS; i++) {
-        mt_id_t id = {{0, (uint8_t)(i >> 16), (uint8_t)(i >> 8), (uint8_t)i}};
+        uint32_t value = scatter ? i * UINT32_C(2654435761) : i;
+        mt_id_t id = {{(uint8_t)(value >> 24), (uint8_t)(value >> 16), (uint8_t)(value >> 8), (uint8_t)value}};
         char name[64];
-        snprintf(name, sizeof(name), "item%u.example.test", i);
+        if (scatter) {
+            snprintf(name, sizeof(name), "%016" PRIx64 ".zone%05u.test",
+                     i * UINT64_C(6364136223846793005), i % 65521);
+        } else {
+            snprintf(name, sizeof(name), "item%u.example.test", i);
+        }
         const char *address = i % 2 ? "192.0.2.1" : "2001:db8::1";
         if (s) {
             mt_hosts_record_t *r = calloc(1, sizeof(*r));
@@ -81,7 +89,7 @@ static void populate(mt_config_t *cfg, enum dataset kind)
 int main(int argc, char **argv)
 {
     if (argc != 4) {
-        fprintf(stderr, "usage: %s group|subscription|host-group|hosts write|read|json|api FILE\n", argv[0]);
+        fprintf(stderr, "usage: %s group|subscription|host-group|hosts write|gzip|read|json|api FILE\n", argv[0]);
         return 2;
     }
     enum dataset kind;
@@ -91,7 +99,8 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "hosts")) { kind = HOSTS; }
     else { return 2; }
     bool read_file = !strcmp(argv[2], "read");
-    bool write_file = !strcmp(argv[2], "write"), api = !strcmp(argv[2], "api");
+    bool gzip = !strcmp(argv[2], "gzip");
+    bool write_file = gzip || !strcmp(argv[2], "write"), api = !strcmp(argv[2], "api");
     CHECK(read_file || write_file || !strcmp(argv[2], "json") || (kind == HOSTS && api));
     mt_config_t cfg;
     CHECK(mt_config_init_defaults(&cfg) == MT_OK);
@@ -99,7 +108,14 @@ int main(int argc, char **argv)
     const char *path = argv[3];
     FILE *out = read_file ? NULL : fopen(path, "wx");
     CHECK(read_file || out);
-    if (write_file) { CHECK(fclose(out) == 0); out = NULL; }
+    if (write_file) {
+        CHECK(fclose(out) == 0);
+        out = NULL;
+        if (gzip) {
+            gzFile seed = gzopen(path, "wb");
+            CHECK(seed && gzputs(seed, "configVersion: 0.8.8\n") > 0 && gzclose(seed) == Z_OK);
+        }
+    }
     cJSON *json = NULL;
     char *wire = NULL;
     uint64_t start = cpu_ns();

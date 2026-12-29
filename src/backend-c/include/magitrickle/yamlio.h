@@ -25,6 +25,10 @@
  * modified — mirroring Go's LoadConfig, callers treat it as poisoned. */
 mt_err_t mt_config_load_buffer(mt_config_t *cfg, const char *buf, size_t len);
 
+/* The limit applies symmetrically to the decoded YAML on gzip load/save.
+ * New files and plain YAML retain their original format. */
+#define MT_CONFIG_GZIP_LIMIT ((size_t)64 * 1024 * 1024)
+
 /* Missing file == MT_ERR_NOENT. The caller decides whether to keep defaults. */
 mt_err_t mt_config_load_file(mt_config_t *cfg, const char *path);
 
@@ -36,7 +40,7 @@ mt_err_t mt_config_save_buffer(const mt_config_t *cfg, const char *version,
 /* Same field traversal as YAML, directly into a caller-owned JSON tree. */
 mt_err_t mt_config_save_json(const mt_config_t *cfg, const char *version, cJSON **out);
 
-/* Atomic write to path (0600). */
+/* Atomic write to path (0600), preserving gzip when already in use. */
 mt_err_t mt_config_save_file(const mt_config_t *cfg, const char *version,
                              const char *path);
 

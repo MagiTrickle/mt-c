@@ -118,11 +118,11 @@ def prepare(sdk, log, env):
         if top not in allowed or not (top / ".git").is_dir():
             raise ValueError(f"refusing to clean a non-root feed checkout: {feed}")
         run(["git", "clean", "-fd"], top, log, env)
-    run(["./scripts/feeds", "install", "libyaml", "pcre2", "libmnl", "libcurl", "openssl-util", "libubus", "libubox", "rpcd-mod-luci",
+    run(["./scripts/feeds", "install", "libyaml", "pcre2", "libmnl", "libcurl", "zlib", "openssl-util", "libubus", "libubox", "rpcd-mod-luci",
          "iptables-nft", "iptables-mod-conntrack-extra", "kmod-ipt-nat", "kmod-ipt-ipset", "ip6tables-nft", "libatomic"], sdk, log, env)
     run(["make", "defconfig"], sdk, log, env)
     run(["make", "-j2", "package/libubox/compile", "package/ubus/compile", "package/yaml/compile", "package/pcre2/compile",
-         "package/libmnl/compile", "package/curl/compile", "package/libcjson/compile", "V=s"], sdk, log, env)
+         "package/libmnl/compile", "package/zlib/compile", "package/curl/compile", "package/libcjson/compile", "V=s"], sdk, log, env)
 
 
 

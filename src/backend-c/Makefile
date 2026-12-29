@@ -8,10 +8,10 @@
 #                         SYSROOT=/path/to/sysroot BUILD=cross-mipsel
 #   Per-target CFLAGS/LDFLAGS come from the toolchain descriptor
 #   (docs/c-rewrite/toolchains.md); never use -march=native. SYSROOT must
-#   provide the 5 feed deps (libyaml, cJSON, PCRE2, libmnl, libcurl) built
+#   provide the 6 feed deps (libyaml, cJSON, PCRE2, libmnl, libcurl, zlib) built
 #   for that target/libc, or the link step fails -- this Makefile builds
 #   the full daemon (not just the dependency-free core) for any
-#   CROSS_COMPILE target given a sysroot with those 5 libs (Phase 8; see
+#   CROSS_COMPILE target given a sysroot with those 6 libs (Phase 8; see
 #   decisions.md D-37/D-38 for which real targets have been validated this
 #   way in this sandbox, and which remain unverified pending real
 #   Entware/OpenWrt toolchain+feed provisioning).
@@ -118,6 +118,7 @@ CONFIG_SRCS := \
     src/config/duration.c \
     src/config/id.c \
     src/config/models.c src/config/profiles.c src/config/hosts_models.c \
+    src/util/file_input.c \
     src/config/yaml_scalar.c \
     src/config/yaml_load.c \
     src/config/yaml_save.c \
@@ -212,7 +213,7 @@ CACHETOOL_OBJ := $(CACHETOOL_SRC:%.c=$(BUILDDIR)/%.o)
 
 PCRE2_LIB ?= -lpcre2-8
 CJSON_LIB ?= -lcjson
-DEP_LIBS := -lyaml $(PCRE2_LIB) -lmnl $(CJSON_LIB) -lm -lcurl
+DEP_LIBS := -lyaml $(PCRE2_LIB) -lmnl $(CJSON_LIB) -lm -lcurl -lz
 ifeq ($(PLATFORM),openwrt)
 DEP_LIBS += -lubus -lubox
 endif
@@ -240,7 +241,7 @@ FUZZ_BINS := $(FUZZ_SRCS:tests/fuzz/%.c=$(BUILDDIR)/fuzz/%)
 .PHONY: all core clean test sanitize static_analysis fuzz
 
 # The full daemon loads YAML config, so it links the config layer + deps
-# (libyaml/cJSON/PCRE2/libmnl/libcurl) -- cross builds need those 5 libs
+# (libyaml/cJSON/PCRE2/libmnl/libcurl/zlib) -- cross builds need those 6 libs
 # present in SYSROOT (Phase 8; `core` below remains available for anyone
 # who only wants the dependency-free subset, e.g. an early sysroot-less
 # cross smoke build).

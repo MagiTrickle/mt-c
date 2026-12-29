@@ -270,6 +270,11 @@ static mt_err_t read_document(reader_t *r, yaml_document_t *doc)
     return err;
 }
 
+static int read_yaml_file(void *source, unsigned char *data, size_t len, size_t *got)
+{
+    return mt_file_input_read(source, data, len, got) == MT_OK;
+}
+
 static mt_err_t parse_yaml(yaml_document_t *doc, rows_t *rows, FILE *file, const char *buf, size_t len)
 {
     fpos_t start;
@@ -277,8 +282,14 @@ static mt_err_t parse_yaml(yaml_document_t *doc, rows_t *rows, FILE *file, const
     for (;;) {
         yaml_parser_t parser;
         if (!yaml_parser_initialize(&parser)) { return MT_ERR_NOMEM; }
-        if (file) { yaml_parser_set_input_file(&parser, file); }
-        else { yaml_parser_set_input_string(&parser, (const unsigned char *)buf, len); }
+        mt_file_input_t input;
+        if (file) {
+            mt_err_t opened = mt_file_input_begin(&input, file, MT_CONFIG_GZIP_LIMIT);
+            if (opened != MT_OK) { yaml_parser_delete(&parser); return opened; }
+            yaml_parser_set_input(&parser, read_yaml_file, &input);
+        } else {
+            yaml_parser_set_input_string(&parser, (const unsigned char *)buf, len);
+        }
         rows->hosts_budget = 2000000;
         mt_err_t err;
         if (stream) {
@@ -291,6 +302,13 @@ static mt_err_t parse_yaml(yaml_document_t *doc, rows_t *rows, FILE *file, const
             err = yaml_parser_load(&parser, doc) ? MT_OK : MT_ERR_PROTO;
         }
         yaml_parser_delete(&parser);
+        if (file) {
+            mt_err_t input_err = mt_file_input_finish(&input, err == MT_OK);
+            if (input_err != MT_OK) {
+                if (err == MT_OK) { yaml_document_delete(doc); }
+                err = input_err;
+            }
+        }
         if (err == MT_OK) { return MT_OK; }
         clear_rows(rows);
         if (file && ferror(file)) { return MT_ERR_IO; }
