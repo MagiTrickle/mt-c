@@ -167,8 +167,19 @@ Forced termination before handoff or of the installer itself, or power loss,
 can prevent that cleanup; there is no automatic scavenger for those leftovers.
 Old binaries omitted from a new package are removed by the package manager.
 
-WebUI retains only its expected version/revision in **per-tab session storage**,
-not errors or an installation log. After restart, it waits for the installer lock
+On mt-c the WebUI allows up to 10 minutes for the single install request.
+The daemon saves the active configuration before returning HTTP 202.
+After a lost response, the page checks status with GET. While the service
+is restarting, the first failed status request starts a 35-minute reconnect
+window. A reply showing an active job resets the window. This covers older
+installers that can restart the service twice. After 20 seconds the page
+can warn that the version is unconfirmed while it keeps checking. After the
+window expires, use **Check for updates** to read the status and version
+before deciding whether to retry. A browser timeout alone cannot cancel a
+transaction on the router.
+
+WebUI retains the expected tag, version and revision in **per-tab session storage**.
+After restart, it waits for the installer lock
 to be released, checks the saved result and reads the running daemon's version.
 `failed` and `interrupted` take precedence over a matching version. An unchanged
 version is not success. Transport failures retry only GETs, never POST. An
