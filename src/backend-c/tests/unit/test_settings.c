@@ -288,7 +288,15 @@ static bool port_is_available(int type, uint16_t port)
     int fd = socket(AF_INET, type, 0);
     if (fd < 0) { return false; }
     struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    /* The real DNS TCP listener uses SO_REUSEADDR. A closed connection may
+     * remain in TIME_WAIT even though the same listener can be recreated.
+     * Keep UDP exclusive: two SO_REUSEADDR UDP sockets could both bind. */
+    int one = 1;
+    if (type == SOCK_STREAM && setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one))) {
+        close(fd); return false;
+    }
     bool available = bind(fd, (struct sockaddr *)&address, sizeof(address)) == 0;
+    if (available && type == SOCK_STREAM) { available = listen(fd, 1) == 0; }
     close(fd); return available;
 }
 
@@ -715,6 +723,40 @@ TEST dns_stub_retries_cross_protocol_port_collision_without_leaking_sockets(void
     PASS();
 }
 
+TEST tcp_port_probe_accepts_time_wait_but_rejects_live_listener(void)
+{
+    int listener = socket(AF_INET, SOCK_STREAM, 0), client = -1, peer = -1;
+    int one = 1;
+    struct timeval timeout = {1, 0};
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t address_size = sizeof(address);
+    bool live_rejected = false, reuse_available = false, closed = false;
+    char byte;
+    if (listener < 0 || setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) ||
+        bind(listener, (struct sockaddr *)&address, sizeof(address)) ||
+        getsockname(listener, (struct sockaddr *)&address, &address_size) || listen(listener, 1)) { goto done; }
+    uint16_t port = ntohs(address.sin_port);
+    live_rejected = !port_is_available(SOCK_STREAM, port);
+    client = connection(port);
+    if (client < 0) { goto done; }
+    peer = accept(listener, NULL, NULL);
+    if (peer < 0 || setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout))) { goto done; }
+    /* The server initiates the close, so its local port remains in TIME_WAIT. */
+    if (shutdown(peer, SHUT_WR) || recv(client, &byte, 1, 0) != 0) { goto done; }
+    close(client); client = -1;
+    if (recv(peer, &byte, 1, 0) != 0) { goto done; }
+    close(peer); peer = -1;
+    close(listener); listener = -1;
+    closed = true;
+    reuse_available = port_is_available(SOCK_STREAM, port);
+done:
+    if (peer >= 0) { close(peer); }
+    if (client >= 0) { close(client); }
+    if (listener >= 0) { close(listener); }
+    ASSERT(closed); ASSERT(live_rejected); ASSERT(reuse_available);
+    PASS();
+}
+
 TEST compact_file_survives_http_replacement_and_save(void)
 {
     harness_t *h = harness_start_ports(53, true, true, MT_DNS_MODE_PROXY);
@@ -1085,10 +1127,8 @@ TEST preview_classifies_actual_changes_without_mutating_or_resolving(void)
     free(before); free(after); cJSON_Delete(snapshot); cJSON_Delete(response); harness_stop(h); stub_stop(&stub); PASS();
 }
 
-TEST nfqueue_switch_preserves_proxy_settings_and_live_changes_do_not_restart(void)
+TEST check_nfqueue_switch(harness_t *h, uint16_t upstream_port)
 {
-    dns_stub_t stub; ASSERT(stub_start(&stub, 12));
-    harness_t *h = harness_start_ports(stub.port, false, true, MT_DNS_MODE_PROXY); ASSERT(h);
     uint16_t web = h->daemon.ports.http, dns = h->daemon.ports.dns;
     cJSON *snapshot = NULL, *ack = NULL, *state = NULL;
     ASSERT_EQ(200, request(web, "GET", "/api/v1/system/settings", NULL, &snapshot));
@@ -1103,8 +1143,13 @@ TEST nfqueue_switch_preserves_proxy_settings_and_live_changes_do_not_restart(voi
     ASSERT_EQ(0, h->config.app.dns_proxy.nfqueue.queue_num);
     ASSERT_EQ(dns, h->config.app.dns_proxy.host.port);
     ASSERT_STR_EQ("127.0.0.1", h->config.app.dns_proxy.upstream.address);
-    ASSERT_EQ(stub.port, h->config.app.dns_proxy.upstream.port);
-    ASSERT(port_is_available(SOCK_DGRAM, dns)); ASSERT(port_is_available(SOCK_STREAM, dns));
+    ASSERT_EQ(upstream_port, h->config.app.dns_proxy.upstream.port);
+    bool udp_available = port_is_available(SOCK_DGRAM, dns);
+    bool tcp_available = port_is_available(SOCK_STREAM, dns);
+    if (!udp_available || !tcp_available) {
+        cJSON_Delete(snapshot); cJSON_Delete(ack); cJSON_Delete(observing);
+    }
+    ASSERT(udp_available); ASSERT(tcp_available);
     ASSERT_EQ(200, request(web, "GET", "/test/state", NULL, &state));
     ASSERT(cJSON_IsFalse(item(state, "proxy"))); ASSERT(cJSON_IsFalse(item(state, "remap")));
     ASSERT(cJSON_IsTrue(item(state, "nfqueue"))); ASSERT_EQ(0, item(state, "queue_number")->valueint);
@@ -1138,7 +1183,20 @@ TEST nfqueue_switch_preserves_proxy_settings_and_live_changes_do_not_restart(voi
     ASSERT(cJSON_IsTrue(item(state, "proxy"))); ASSERT(cJSON_IsTrue(item(state, "remap")));
     ASSERT(cJSON_IsFalse(item(state, "nfqueue"))); ASSERT_EQ(0, item(state, "queue_rules")->valueint);
     cJSON_Delete(state); cJSON_Delete(snapshot); cJSON_Delete(ack); cJSON_Delete(proxy);
-    harness_stop(h); stub_stop(&stub); PASS();
+    PASS();
+}
+
+TEST nfqueue_switch_preserves_proxy_settings_and_live_changes_do_not_restart(void)
+{
+    dns_stub_t stub; ASSERT(stub_start(&stub, 12));
+    harness_t *h = harness_start_ports(stub.port, false, true, MT_DNS_MODE_PROXY);
+    if (!h) { stub_stop(&stub); FAILm("settings harness startup failed"); }
+    /* Greatest assertions return from the check immediately. Keep the
+     * fixture in this caller and always stop/join its threads before the
+     * stack-owned DNS stub can go out of scope. */
+    enum greatest_test_res result = check_nfqueue_switch(h, stub.port);
+    harness_stop(h); stub_stop(&stub);
+    return result;
 }
 
 TEST nfqueue_startup_policy_and_persistence_failures_roll_back_and_retry(void)
@@ -1933,6 +1991,7 @@ int main(int argc, char **argv)
     GREATEST_MAIN_BEGIN();
     mt_sub_fetch_global_init();
     RUN_TEST(dns_stub_retries_cross_protocol_port_collision_without_leaking_sockets);
+    RUN_TEST(tcp_port_probe_accepts_time_wait_but_rejects_live_listener);
     RUN_TEST(major_release_keeps_http_saved_configuration_reloadable);
     RUN_TEST(compact_file_survives_http_replacement_and_save);
     RUN_TEST(projection_is_strict_and_preserves_hidden_settings);
