@@ -196,6 +196,33 @@ class RuleTypes(unittest.TestCase):
                             self.assertEqual(sample["kept"], kept)
                             self.assertEqual(sample["shared"], kept if mode == "packed" else 0)
 
+    def test_router_measurement_waits_for_each_start_marker(self):
+        binary = BENCH.parents[1] / "src/backend-c/build/host/bench-rule-types"
+        if not binary.is_file():
+            self.skipTest("build bench_rule_types first")
+        with tempfile.TemporaryDirectory() as work:
+            source, cases, saved = (Path(work) / name for name in ("in", "cases", "out"))
+            counts = fixture.quantities("no-namespace", 100)
+            source.write_text(capture(fixture.config, "group", counts, 0))
+            cases.write_text(capture(fixture.cases, counts, 0))
+            env = dict(os.environ, BENCH_IO="sync", QUERY_REPEATS="2")
+            command = [binary, source, cases, saved]
+            markers = [f"{event} {phase}" for phase in ("load", "queries", "save")
+                       for event in ("begin", "end")]
+            for acks in range(4):
+                with self.subTest(acks=acks):
+                    run = subprocess.run(command, input="\n" * acks, env=env, text=True,
+                                         capture_output=True, timeout=10)
+                    if acks < 3:
+                        self.assertNotEqual(run.returncode, 0)
+                        self.assertFalse(saved.exists())
+                        self.assertEqual(run.stderr.splitlines()[:-1], markers[:acks * 2 + 1])
+                    else:
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        self.assertEqual(run.stderr.splitlines(), markers)
+                        self.assertEqual(json.loads(run.stdout)["rows"], 100)
+                        self.assertTrue(saved.is_file())
+
     def test_streamed_api_matches_cjson(self):
         binary = BENCH.parents[1] / "src/backend-c/build/host/bench-rule-types"
         if not binary.is_file():

@@ -70,6 +70,17 @@ active matcher and the final string. The byte count, CRC32 and additional
 high-water measurement describe the encoded response before the transport.
 The load and query peaks exclude that optional step.
 
+For remote timing, set `BENCH_IO=sync` and run the guest process with a
+pipe for standard input. Read standard error line by line. On each
+`begin load`, `begin queries` or `begin save` line, sample the host clocks
+and flush one newline to the process. Take the second sample when the
+matching `end` line arrives. The query markers require `QUERY_REPEATS`
+and the save markers require a destination path. A missing acknowledgement
+fails the run. This handshake keeps SSH from delivering both timestamps
+together and includes a transport round trip. Check an empty round trip
+and use longer trials for short operations. `BENCH_IO=1` still works for
+local runs without acknowledgements.
+
 ## Router checks
 
 Build [the DNS probe](../namespace-list-2m/README.md) for the guest.
@@ -579,7 +590,10 @@ different resources.
   number of queries including repetitions. This excludes most startup,
   parsing and snapshot work. Background guest activity, marker transport
   and clock granularity affect the measurements. The guest clock itself
-  could move backwards under load.
+  could move backwards under load. The original one-way markers arrived
+  together for KN-3812 glob subscription round 2 with the updated matcher.
+  Its two zeros represent missing timing data. Exclude this pair from
+  timing comparisons.
 * [router-live.csv](router-live.csv) runs the actual daemon with a
   gzip configuration, DNS clients over UDP and TCP and both kernel sets.
   For each full run, start a group or sync a typed feed over loopback HTTP,

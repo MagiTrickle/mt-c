@@ -15,6 +15,16 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "failed at line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
+/* With BENCH_IO=sync the remote driver starts its clock and acknowledges
+ * the line before work begins. SSH can otherwise batch both markers. */
+static void begin_phase(const char *name, bool wait_for_ack)
+{
+    fprintf(stderr, "begin %s\n", name);
+    if (wait_for_ack) {
+        CHECK(fflush(stderr) == 0 && getchar() == '\n');
+    }
+}
+
 static uint64_t cpu_ns(void)
 {
     struct timespec ts;
@@ -168,8 +178,9 @@ int main(int argc, char **argv)
     mt_config_t cfg;
     CHECK(mt_config_init_defaults(&cfg) == MT_OK);
     const char *format = getenv("BENCH_EXPORT");
-    bool markers = getenv("BENCH_IO") != NULL;
-    if (markers) { fputs("begin load\n", stderr); }
+    const char *markers = getenv("BENCH_IO");
+    bool sync_markers = markers && !strcmp(markers, "sync");
+    if (markers) { begin_phase("load", sync_markers); }
     uint64_t t = cpu_ns();
     mt_err_t err = mt_config_load_file(&cfg, argv[1]);
     if (err != MT_OK) {
@@ -199,7 +210,7 @@ int main(int argc, char **argv)
     unsigned hits = 0, misses = 0;
     uint64_t hit_ns = 0, miss_ns = 0;
     char line[512];
-    if (repeat) { fprintf(stderr, "begin queries\n"); }
+    if (repeat) { begin_phase("queries", sync_markers); }
     while (fgets(line, sizeof(line), cases)) {
         char expected[MT_ID_STR_LEN], name[254], extra;
         if (!strncmp(line, "4 ", 2) || !strncmp(line, "6 ", 2)) { continue; }
@@ -287,7 +298,7 @@ int main(int argc, char **argv)
             else if (!strcmp(format, "gzip")) { mode = MT_CONFIG_GZIP; }
             else { CHECK(!strcmp(format, "yaml")); }
         }
-        if (markers) { fputs("begin save\n", stderr); }
+        if (markers) { begin_phase("save", sync_markers); }
         t = cpu_ns();
         err = format ? mt_config_export_file(&cfg, "0.8.8", argv[3], mode)
                      : mt_config_save_file(&cfg, "0.8.8", argv[3]);
