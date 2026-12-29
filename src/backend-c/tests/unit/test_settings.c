@@ -6,6 +6,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -1991,6 +1992,38 @@ TEST legacy_ephemeral_ports_are_usable_and_rollback_restores_both_transports(voi
     harness_stop(h); stub_stop(&stub); PASS();
 }
 
+TEST auto_update_persists_only_committed_changes(void)
+{
+    mt_config_t cfg;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    mt_app_deps_t deps = {.cfg = &cfg};
+    char path[] = "/tmp/mt-auto-save-XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT(fd >= 0);
+    struct stat original, current;
+    ASSERT_EQ(0, fstat(fd, &original));
+    struct daemon d = {.app = mt_app_create(&deps), .config_path = path};
+    ASSERT(d.app);
+    mt_id_t id = {{1}};
+
+    /* A failed rebuild reports changed=true even after rollback. */
+    auto_update_done(&d, id, MT_ERR_IO, true);
+    ASSERT_EQ(0, stat(path, &current));
+    ASSERT(original.st_ino == current.st_ino);
+    auto_update_done(&d, id, MT_OK, false);
+    ASSERT_EQ(0, stat(path, &current));
+    ASSERT(original.st_ino == current.st_ino);
+    auto_update_done(&d, id, MT_OK, true);
+    ASSERT_EQ(0, stat(path, &current));
+    ASSERT(original.st_ino != current.st_ino && current.st_size > 0);
+
+    close(fd);
+    unlink(path);
+    mt_app_destroy(d.app);
+    mt_config_clear(&cfg);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 int main(int argc, char **argv)
 {
@@ -2000,6 +2033,7 @@ int main(int argc, char **argv)
     RUN_TEST(tcp_port_probe_accepts_time_wait_but_rejects_live_listener);
     RUN_TEST(major_release_keeps_http_saved_configuration_reloadable);
     RUN_TEST(compact_file_survives_http_replacement_and_save);
+    RUN_TEST(auto_update_persists_only_committed_changes);
     RUN_TEST(projection_is_strict_and_preserves_hidden_settings);
     RUN_TEST(dns_transport_projection_accepts_legacy_clients_without_resetting_mode);
     RUN_TEST(dns_transport_projection_rejects_invalid_fields);

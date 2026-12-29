@@ -326,7 +326,11 @@ static void auto_update_done(void *ud, mt_id_t id, mt_err_t err, bool changed)
     (void)id;
     struct daemon *d = ud;
     if (err == MT_ERR_CANCELED || err == MT_ERR_STATE || err == MT_ERR_NOENT) { return; }
-    if (err != MT_OK) { MT_ERROR("failed to sync subscription: %s", mt_err_str(err)); }
+    if (err != MT_OK) {
+        /* A rejected rebuild can report an attempted change after rollback. */
+        MT_ERROR("failed to sync subscription: %s", mt_err_str(err));
+        return;
+    }
     if (changed) {
         mt_err_t serr = mt_app_save_config(d->app, d->config_path, MT_CONFIG_VERSION);
         if (serr != MT_OK) { MT_ERROR("failed to save config file: %s", mt_err_str(serr)); }
