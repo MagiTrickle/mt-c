@@ -55,6 +55,8 @@ typedef struct emitter_ctx {
     bool failed;
     bool json;
     bool header;
+    mt_config_json_rows_fn rows;
+    void *rows_ud;
     cJSON *root;
     struct { cJSON *node; const char *key; } stack[8];
     size_t depth;
@@ -238,6 +240,17 @@ static void seq_end(emitter_ctx_t *ctx)
     emit_event(ctx, &ev);
 }
 
+static bool custom_rows(emitter_ctx_t *ctx, const mt_group_t *g, const mt_subscription_t *s,
+                        bool overrides)
+{
+    if (!ctx->rows) { return false; }
+    if (!ctx->failed && (!ctx->depth || !ctx->rows(ctx->rows_ud, ctx->stack[ctx->depth - 1].node,
+                                                  g, s, overrides))) {
+        ctx->failed = true;
+    }
+    return true;
+}
+
 static void emit_rule(emitter_ctx_t *ctx, const mt_rule_t *r)
 {
     map_start(ctx);
@@ -275,8 +288,9 @@ static void emit_group(emitter_ctx_t *ctx, const mt_config_t *cfg, const mt_grou
     emit_bool(ctx, g->enable);
     emit_key(ctx, "priority");
     emit_u64(ctx, g->priority);
-    emit_key(ctx, "rules");
     size_t rows = ctx->header ? 0 : g->n_rules;
+    if (rows && custom_rows(ctx, g, NULL, false)) { map_end(ctx); return; }
+    emit_key(ctx, "rules");
     seq_start(ctx, !rows);
     for (size_t i = 0; i < rows && !ctx->failed; i++) {
         emit_rule(ctx, g->rules[i]);
@@ -328,7 +342,8 @@ static void emit_subscription(emitter_ctx_t *ctx, const mt_config_t *cfg, const 
     emit_u64(ctx, s->interval);
     emit_key(ctx, "last_update");
     emit_u64(ctx, s->last_update);
-    if (s->overrides_present || s->n_overrides > 0) {
+    if ((s->overrides_present || s->n_overrides > 0) &&
+        !(s->n_overrides && custom_rows(ctx, NULL, s, true))) {
         emit_key(ctx, "overrides");
         seq_start(ctx, s->n_overrides == 0);
         for (size_t i = 0; i < s->n_overrides && !ctx->failed; i++) {
@@ -341,8 +356,9 @@ static void emit_subscription(emitter_ctx_t *ctx, const mt_config_t *cfg, const 
         }
         seq_end(ctx);
     }
-    emit_key(ctx, "rules");
     size_t rows = ctx->header ? 0 : s->n_rules;
+    if (rows && custom_rows(ctx, NULL, s, false)) { map_end(ctx); return; }
+    emit_key(ctx, "rules");
     seq_start(ctx, !rows);
     for (size_t i = 0; i < rows && !ctx->failed; i++) {
         emit_sub_rule(ctx, s->rules[i]);
@@ -650,11 +666,17 @@ static void emit_config(emitter_ctx_t *ctx, const mt_config_t *cfg, const char *
 
 mt_err_t mt_config_save_json(const mt_config_t *cfg, const char *version, cJSON **out)
 {
+    return mt_config_save_json_rows(cfg, version, out, NULL, NULL);
+}
+
+mt_err_t mt_config_save_json_rows(const mt_config_t *cfg, const char *version, cJSON **out,
+                                  mt_config_json_rows_fn rows, void *ud)
+{
     if (!cfg || !version || !out) { return MT_ERR_INVAL; }
     *out = NULL;
     mt_err_t err = mt_profiles_validate(cfg, NULL, 0);
     if (err != MT_OK) { return err; }
-    emitter_ctx_t ctx = {.json = true};
+    emitter_ctx_t ctx = {.json = true, .rows = rows, .rows_ud = ud};
     emit_config(&ctx, cfg, version);
     *out = json_finish(&ctx);
     return *out ? MT_OK : MT_ERR_NOMEM;

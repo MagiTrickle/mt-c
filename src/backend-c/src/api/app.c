@@ -1770,6 +1770,11 @@ mt_err_t mt_app_config_snapshot_json(mt_app_t *app, const char *version, cJSON *
     return mt_config_save_json(app->cfg, version, out);
 }
 
+mt_err_t mt_app_config_snapshot_rows(mt_app_t *app, const char *version, cJSON **out,
+                                     mt_config_json_rows_fn rows, void *ud) {
+    return mt_config_save_json_rows(app->cfg, version, out, rows, ud);
+}
+
 #include "hosts_app.inc"
 
 void mt_app_set_port_remap(mt_app_t *app, mt_port_remap_t *remap) {

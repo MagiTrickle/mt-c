@@ -53,6 +53,13 @@ mt_err_t mt_config_save_buffer(const mt_config_t *cfg, const char *version,
 /* Same field traversal as YAML, directly into a caller-owned JSON tree. */
 mt_err_t mt_config_save_json(const mt_config_t *cfg, const char *version, cJSON **out);
 
+/* Keep the canonical key order when a client supplies its own encoding of
+ * nonempty rule or override arrays. Exactly one owner is non-NULL. */
+typedef bool (*mt_config_json_rows_fn)(void *ud, cJSON *parent, const mt_group_t *group,
+                                        const mt_subscription_t *sub, bool overrides);
+mt_err_t mt_config_save_json_rows(const mt_config_t *cfg, const char *version, cJSON **out,
+                                  mt_config_json_rows_fn rows, void *ud);
+
 typedef enum {
     MT_CONFIG_YAML, MT_CONFIG_GZIP, MT_CONFIG_COMPACT
 } mt_config_format_t;

@@ -337,6 +337,8 @@ mt_err_t mt_app_reload_config(mt_app_t *app, const char *path);
 mt_err_t mt_app_save_config(mt_app_t *app, const char *path, const char *version);
 /* Read the live in-memory configuration without persisting it. */
 mt_err_t mt_app_config_snapshot_json(mt_app_t *app, const char *version, cJSON **out);
+mt_err_t mt_app_config_snapshot_rows(mt_app_t *app, const char *version, cJSON **out,
+                                     mt_config_json_rows_fn rows, void *ud);
 /* Parse a complete import into a fresh candidate. Clear it on failure. */
 mt_err_t mt_app_prepare_import(mt_app_t *app, mt_config_t *candidate, const char *text);
 /* Apply a complete prepared model. Consumes/zeros candidate on every valid

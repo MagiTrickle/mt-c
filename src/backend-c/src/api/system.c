@@ -20,6 +20,7 @@
 
 #include "magitrickle/log.h"
 #include "magitrickle/json.h"
+#include "rules_output.h"
 
 static void must_route(mt_httpd_t *h, const char *method, const char *pattern, mt_http_handler_fn fn,
                        void *ud) {
@@ -113,27 +114,38 @@ static const char *transfer_version(const mt_system_ctx_t *ctx) {
     return version && strncmp(version, "0.", 2) == 0 ? version : "0.0.0";
 }
 
-static void config_revision(const char *data, size_t size, char out[17]) {
-    uint64_t hash = UINT64_C(14695981039346656037);
+static void config_revision(void *ud, const char *data, size_t size) {
+    uint64_t hash = *(uint64_t *)ud;
     for (size_t i = 0; i < size; i++) {
         hash ^= (unsigned char)data[i];
         hash *= UINT64_C(1099511628211);
     }
-    snprintf(out, 17, "%016" PRIx64, hash);
+    *(uint64_t *)ud = hash;
+}
+
+static bool snapshot_rows(void *ud, cJSON *parent, const mt_group_t *g,
+                          const mt_subscription_t *s, bool overrides) {
+    if (overrides) { return mt_rows_add_overrides(ud, parent, s); }
+    if (g) { return mt_rows_add(ud, parent, g->rules, NULL, g->n_rules); }
+    return mt_rows_add(ud, parent, NULL, s->rules, s->n_rules);
 }
 
 /* Revision is an opaque token over the canonical JSON snapshot. A preview
  * made by a previous daemon version must be refreshed, never guessed current. */
-static mt_err_t snapshot_json(mt_system_ctx_t *ctx, cJSON **out, char revision[17]) {
+static mt_err_t snapshot_json(mt_system_ctx_t *ctx, cJSON **out, char revision[17],
+                              mt_rows_output_t **rows) {
     *out = NULL;
-    mt_err_t err = mt_app_config_snapshot_json(ctx->app, transfer_version(ctx), out);
+    mt_err_t err = mt_app_config_snapshot_rows(ctx->app, transfer_version(ctx), out, snapshot_rows, rows);
     if (err != MT_OK) { return err; }
-    if (!cJSON_GetObjectItemCaseSensitive(*out, "profiles") &&
-        !cJSON_AddArrayToObject(*out, "profiles")) { cJSON_Delete(*out); *out = NULL; return MT_ERR_NOMEM; }
-    char *text = cJSON_PrintUnformatted(*out);
-    if (!text) { cJSON_Delete(*out); *out = NULL; return MT_ERR_NOMEM; }
-    config_revision(text, strlen(text), revision);
-    free(text);
+    uint64_t hash = UINT64_C(14695981039346656037);
+    if ((!cJSON_GetObjectItemCaseSensitive(*out, "profiles") &&
+         !cJSON_AddArrayToObject(*out, "profiles")) ||
+        !mt_rows_visit(*rows, *out, config_revision, &hash)) {
+        cJSON_Delete(*out);
+        *out = NULL;
+        return MT_ERR_NOMEM;
+    }
+    snprintf(revision, 17, "%016" PRIx64, hash);
     return MT_OK;
 }
 
@@ -154,7 +166,8 @@ static bool settings_fields_supported(const cJSON *existing, const cJSON *reques
 /* Missing rules means preserve the existing download cache for the same ID
  * and URL. An explicit empty array means reset. The web client therefore
  * sends a small metadata-only request even with very large subscriptions. */
-static bool inherit_cached_subscriptions(cJSON *candidate, const cJSON *current) {
+static bool inherit_cached_subscriptions(mt_app_t *app, cJSON *candidate, const cJSON *current,
+                                        const mt_subscription_t **sources) {
     /* Older clients know only routing. Omitting this newer section must not
      * delete independent domain addresses while importing their settings. */
     if (!cJSON_GetObjectItemCaseSensitive(candidate, "hosts")) {
@@ -170,7 +183,9 @@ static bool inherit_cached_subscriptions(cJSON *candidate, const cJSON *current)
     const cJSON *before = cJSON_GetObjectItemCaseSensitive(current, "subscriptions");
     if (!cJSON_IsArray(next) || !cJSON_IsArray(before)) return false;
     cJSON *entry = NULL;
+    size_t index = 0;
     cJSON_ArrayForEach(entry, next) {
+        size_t slot = index++;
         if (!cJSON_IsObject(entry)) return false;
         /* Unlike legacy config.yaml, a complete portable request describes the
          * target exceptions. Omission from older WebUIs means an empty list;
@@ -186,28 +201,45 @@ static bool inherit_cached_subscriptions(cJSON *candidate, const cJSON *current)
         const cJSON *url = cJSON_GetObjectItemCaseSensitive(entry, "url");
         const cJSON *match = NULL;
         const cJSON *old = NULL;
+        size_t old_index = 0;
         cJSON_ArrayForEach(old, before) {
             const cJSON *old_id = cJSON_GetObjectItemCaseSensitive(old, "id");
             const cJSON *old_url = cJSON_GetObjectItemCaseSensitive(old, "url");
             if (cJSON_IsString(id) && cJSON_IsString(url) && cJSON_IsString(old_id) &&
                 cJSON_IsString(old_url) && strcmp(id->valuestring, old_id->valuestring) == 0 &&
                 strcmp(url->valuestring, old_url->valuestring) == 0) {
-                match = old; break;
+                match = old;
+                sources[slot] = mt_app_subscription_at(app, old_index);
+                if (!sources[slot]) { return false; }
+                break;
             }
+            old_index++;
         }
-        const cJSON *previous_rules = cJSON_GetObjectItemCaseSensitive(match, "rules");
-        cJSON *rules = cJSON_IsArray(previous_rules)
-                       ? cJSON_Duplicate(previous_rules, 1) : cJSON_CreateArray();
-        if (!rules) return false;
-        if (!cJSON_AddItemToObject(entry, "rules", rules)) {
-            cJSON_Delete(rules); return false;
-        }
+        /* Parse just the client's settings. The cache stays in the loop's
+         * live model until the full document has been validated. */
         const cJSON *last = cJSON_GetObjectItemCaseSensitive(match, "last_update");
         cJSON_DeleteItemFromObjectCaseSensitive(entry, "last_update");
         if (!cJSON_AddNumberToObject(entry, "last_update",
                 cJSON_IsNumber(last) ? last->valuedouble : 0)) return false;
     }
     return true;
+}
+
+static mt_err_t restore_import_caches(mt_config_t *candidate, const mt_subscription_t *const *sources,
+                                      size_t count) {
+    if (candidate->n_subscriptions != count) { return MT_ERR_INVAL; }
+    for (size_t i = 0; i < count; i++) {
+        const mt_subscription_t *old = sources[i];
+        if (!old) { continue; }
+        mt_subscription_t *next = candidate->subscriptions[i];
+        if (!mt_id_equal(next->id, old->id) || strcmp(next->url, old->url ? old->url : "")) {
+            return MT_ERR_INVAL;
+        }
+        mt_err_t err = mt_subscription_share_rules(next, old);
+        if (err == MT_OK) { err = mt_subscription_restore_cached_rules(next); }
+        if (err != MT_OK) { return err; }
+    }
+    return MT_OK;
 }
 
 /* Config snapshots encode integers with 16+ decimal digits as JSON
@@ -258,17 +290,23 @@ static void handle_config_snapshot(mt_http_req_t *req, mt_http_res_t *res, void 
     mt_system_ctx_t *ctx = ud;
     cJSON *config = NULL;
     char revision[17];
-    mt_err_t err = snapshot_json(ctx, &config, revision);
-    if (err != MT_OK) { mt_http_res_write_error(res, 500, mt_err_str(err)); return; }
+    mt_rows_output_t *rows = NULL;
+    mt_err_t err = snapshot_json(ctx, &config, revision, &rows);
+    if (err != MT_OK) {
+        mt_rows_release(rows);
+        mt_http_res_write_error(res, 500, mt_err_str(err)); return;
+    }
     cJSON *out = cJSON_CreateObject();
     if (!out || !cJSON_AddStringToObject(out, "revision", revision)) {
+        mt_rows_release(rows);
         cJSON_Delete(config); cJSON_Delete(out);
         mt_http_res_write_error(res, 500, "out of memory"); return;
     }
     if (!mt_json_add_static(out, "config", config)) {
+        mt_rows_release(rows);
         cJSON_Delete(out); mt_http_res_write_error(res, 500, "out of memory"); return;
     }
-    mt_http_res_write_json(res, 200, out);
+    mt_rows_send(res, NULL, 200, out, rows);
 }
 
 static void handle_config_apply(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
@@ -286,7 +324,7 @@ static void handle_config_apply(mt_http_req_t *req, mt_http_res_t *res, void *ud
     }
     cJSON *request = mt_json_parse_document((const char *)body, body_len);
     const cJSON *base = cJSON_GetObjectItemCaseSensitive(request, "revision");
-    const cJSON *config = cJSON_GetObjectItemCaseSensitive(request, "config");
+    cJSON *config = cJSON_GetObjectItemCaseSensitive(request, "config");
     if (!cJSON_IsObject(request) || !cJSON_IsString(base) ||
         !cJSON_IsObject(config) ||
         !cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(config,"app")) ||
@@ -299,7 +337,9 @@ static void handle_config_apply(mt_http_req_t *req, mt_http_res_t *res, void *ud
     }
     cJSON *previous = NULL;
     char revision[17];
-    mt_err_t err = snapshot_json(ctx, &previous, revision);
+    mt_rows_output_t *rows = NULL;
+    mt_err_t err = snapshot_json(ctx, &previous, revision, &rows);
+    mt_rows_release(rows);
     if (err != MT_OK) {
         cJSON_Delete(request);
         mt_http_res_write_error(res, 500, "failed to snapshot current state"); return;
@@ -317,36 +357,41 @@ static void handle_config_apply(mt_http_req_t *req, mt_http_res_t *res, void *ud
         mt_http_res_write_error(res, 409, "configuration changed; refresh import preview");
         return;
     }
-    cJSON *document = cJSON_Duplicate(config, 1);
-    if (!document) {
+    /* The request owns this document until serialization. Do not build
+     * a second tree of its groups or expand omitted subscription caches. */
+    size_t count = (size_t)cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(config, "subscriptions"));
+    const mt_subscription_t **sources = count ? calloc(count, sizeof(*sources)) : NULL;
+    if (count && !sources) {
         cJSON_Delete(previous); cJSON_Delete(request);
         mt_http_res_write_error(res, 500, "out of memory"); return;
     }
-    if (!inherit_cached_subscriptions(document, previous)) {
-        cJSON_Delete(document); cJSON_Delete(previous); cJSON_Delete(request);
+    if (!inherit_cached_subscriptions(ctx->app, config, previous, sources)) {
+        free(sources); cJSON_Delete(previous); cJSON_Delete(request);
         mt_http_res_write_error(res, 500, "failed to preserve subscription caches");
         return;
     }
     cJSON_Delete(previous);
-    cJSON_DeleteItemFromObjectCaseSensitive(document, "configVersion");
-    if (!cJSON_AddStringToObject(document, "configVersion", transfer_version(ctx))) {
-        cJSON_Delete(document); cJSON_Delete(request);
+    cJSON_DeleteItemFromObjectCaseSensitive(config, "configVersion");
+    if (!cJSON_AddStringToObject(config, "configVersion", transfer_version(ctx))) {
+        free(sources); cJSON_Delete(request);
         mt_http_res_write_error(res, 500, "out of memory"); return;
     }
-    if (!restore_lossless_uint64(document)) {
-        cJSON_Delete(document); cJSON_Delete(request);
+    if (!restore_lossless_uint64(config)) {
+        free(sources); cJSON_Delete(request);
         mt_http_res_write_error(res, 400, "invalid or inexact uint64 configuration field");
         return;
     }
-    char *serialized = cJSON_PrintUnformatted(document);
-    cJSON_Delete(document);
+    char *serialized = cJSON_PrintUnformatted(config);
     cJSON_Delete(request);
     if (!serialized) {
+        free(sources);
         mt_http_res_write_error(res, 500, "out of memory"); return;
     }
     mt_config_t candidate = {0};
     err = mt_app_prepare_import(ctx->app, &candidate, serialized);
     free(serialized);
+    if (err == MT_OK) { err = restore_import_caches(&candidate, sources, count); }
+    free(sources);
     if (err != MT_OK) {
         mt_config_clear(&candidate);
         mt_http_res_write_error(res, 400, "invalid or unsupported configuration"); return;
