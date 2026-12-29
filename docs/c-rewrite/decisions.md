@@ -5877,7 +5877,10 @@ the status API. In the KN-1910 emulator a two-million-name list delayed
 the first usable socket beyond the previous 60 s deadline. The daemon
 continued to start successfully after the package script reported failure.
 
-Allow a newly launched process up to 120 s to produce a first response.
+Allow a newly launched process up to 180 s to produce a first response.
+An additional stress test delayed exec by 70 s on a busy KN-3812 emulator.
+One run exceeded 120 s before a response and a second run succeeded.
+The margin applies only while a new process loads its initial state.
 Skip socat while the socket is absent. Start the 60 s routing deadline
 once on receipt of a response. An existing process gets just the 60 s
 deadline. Repeated pending responses never extend it. Only HTTP 204

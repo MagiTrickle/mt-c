@@ -6,7 +6,7 @@ ARGS=""
 PREARGS=""
 DESC="MagiTrickle Daemon"
 PATH=/opt/sbin:/opt/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-STARTUP_TIMEOUT=120
+STARTUP_TIMEOUT=180
 READY_TIMEOUT=60
 SOCKET_PATH=/opt/var/run/magitrickle.sock
 

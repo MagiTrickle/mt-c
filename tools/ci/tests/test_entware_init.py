@@ -401,13 +401,13 @@ exec /bin/sleep 0.02
         self.assertGreaterEqual(int((self.directory / "clock").read_text()), 304)
 
     def test_slow_initial_load_leaves_time_for_routing(self):
-        self.env["ENTWARE_INIT_SOCKET_AT"] = "376"
-        self.env["ENTWARE_INIT_READY_AT"] = "421"
+        self.env["ENTWARE_INIT_SOCKET_AT"] = "436"
+        self.env["ENTWARE_INIT_READY_AT"] = "481"
         self.env["ENTWARE_INIT_CLOCK_STEP"] = "15"
         result, actions = self.restart(running=False)
         self.assertEqual(0, result.returncode, result.stdout)
         self.assertEqual(1, actions.count("start"))
-        self.assertEqual(421, int((self.directory / "clock").read_text()))
+        self.assertEqual(481, int((self.directory / "clock").read_text()))
 
     def test_pending_routing_cannot_extend_the_second_deadline(self):
         self.env["ENTWARE_INIT_SOCKET_AT"] = "376"
@@ -424,10 +424,10 @@ exec /bin/sleep 0.02
         self.env["ENTWARE_INIT_CLOCK_STEP"] = "15"
         result, actions = self.restart(running=False)
         self.assertEqual(255, result.returncode, result.stdout)
-        self.assertIn("startup timed out after 120s", result.stdout)
+        self.assertIn("startup timed out after 180s", result.stdout)
         self.assertEqual(["start"], actions)
         self.assertFalse(list(self.directory.glob("request.*")))
-        self.assertEqual(421, int((self.directory / "clock").read_text()))
+        self.assertEqual(481, int((self.directory / "clock").read_text()))
 
     def test_existing_process_without_socket_keeps_short_deadline(self):
         self.socket_path.unlink()
