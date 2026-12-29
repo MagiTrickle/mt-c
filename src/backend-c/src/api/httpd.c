@@ -398,7 +398,8 @@ static void on_conn_readable(mt_loop_t *loop, int fd, uint32_t events, void *ud)
  * bound to the fd (see loop.c watch_t) -- switching which callback
  * handles a fd requires del_fd + add_fd with the new callback, the same
  * pattern dns/proxy.c uses for its client-writable handoff. */
-static void start_write(mt_http_conn_t *c) {
+static void start_write(mt_http_conn_t *c, bool first) {
+    size_t before = c->wbuf_sent;
     while (c->wbuf_sent < c->wbuf_len + c->wbody_len) {
         ssize_t n;
         if (c->wbuf_sent < c->wbuf_len) {
@@ -415,6 +416,13 @@ static void start_write(mt_http_conn_t *c) {
         if (n < 0) {
             if (errno == EINTR) { continue; }
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                /* A slow handler can spend the entire read deadline
+                 * preparing a large reply. Give the first write its own
+                 * idle interval, then renew only after actual progress. */
+                if (first || c->wbuf_sent != before) {
+                    reset_idle_timer(c);
+                    if (!c->idle_timer_id) { conn_close(c); return; }
+                }
                 mt_loop_del_fd(c->server->loop, c->fd);
                 if (mt_loop_add_fd(c->server->loop, c->fd, EPOLLOUT, on_conn_writable, c) !=
                     MT_OK) {
@@ -455,7 +463,7 @@ static void on_conn_writable(mt_loop_t *loop, int fd, uint32_t events, void *ud)
         conn_close(c);
         return;
     }
-    start_write(c);
+    start_write(c, false);
 }
 
 static const char *reason_phrase(int status) {
@@ -512,7 +520,7 @@ static void send_response(mt_http_conn_t *c, mt_http_res_t *res) {
                     c->close_after_write ? "close" : "keep-alive");
     c->wbuf_len = (size_t)off;
     c->wbuf_sent = 0;
-    start_write(c);
+    start_write(c, true);
 }
 
 mt_http_deferred_t *mt_http_res_defer(mt_http_req_t *req, mt_http_res_t *res) {

@@ -5931,3 +5931,18 @@ The status, field order, per-row IDs and response body stay identical.
 This still buffers the resulting JSON for short writes. It reduces the
 cost of encoding an entire group or subscription but does not reduce
 the size transferred to the browser.
+
+## Idle timeout while writing a finite HTTP response
+
+A manual sync with 100,000 typed rules on KN-3812 applied the rules and
+saved the file, but a client reading over a slow pipe received an incomplete
+JSON body. The previous write path kept the read timer armed through
+synchronous response construction and partial writes. A pending expiration
+could therefore close a connection that was still making progress.
+
+When the response first blocks, start a fresh 30-second idle timer. Renew
+it only when another write has advanced the byte offset. A spurious
+writable event cannot extend a stall. Keep the existing timeout while
+waiting for an asynchronous callback, keep-alive reset, streaming deadlines
+and disconnect behavior. The socketpair test drives repeated blocked and
+successful writes on a deferred response and verifies the armed timer.
