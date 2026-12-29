@@ -6349,3 +6349,22 @@ Do not poll while a proposed model is subject to rollback, including
 asynchronous subscription creation and configuration import. Keep the
 existing NFQUEUE path. This does not bound filesystem latency, time spent
 in an individual DNS callback, or the cost of building a new matcher.
+
+### Keep large user data out of the opkg conffile backup
+
+In Router Emulator, Entware opkg copied a locally modified 28,641,854-byte
+conffile into `config.yaml-opkg.backup` before installing the package.
+This happens even after the daemon verifies an unchanged compact save.
+Keep the package paths, ordinary YAML and existing single-file formats.
+An administrator may manually replace the regular `config.yaml` with
+exactly `@config.mtc` and one LF after installing a compatible version.
+This is an on-disk choice. No normal load, update or save enables it.
+
+Only that basename and marker select the sibling `config.mtc` in the same
+directory. It must be a regular MTCFG1 file. Check both opened files
+against their directory entries. Missing data is an error distinct from
+the first startup with no configuration. There is no general path lookup,
+recursive reference or API input syntax. Apply the same selection on
+offline reads, daemon start, reload and persistence. Exclusive exports
+still refuse occupied paths. Save by atomic replacement of the data file
+alone. Retain the normal startup progress checks for either file.
