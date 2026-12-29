@@ -5868,3 +5868,19 @@ the file synchronously and a reordered list may need another allocation.
 
 See [operator notes](../namespace-lists.md) and
 [storage measurements](../../tools/bench/results/namespace-storage/README.md).
+
+## Keenetic startup with large local lists
+
+Amends the timeout in "Keenetic startup without uptime retry loop". A
+new process reads and validates the whole configuration before starting
+the status API. In the KN-1910 emulator a two-million-name list delayed
+the first usable socket beyond the previous 60 s deadline. The daemon
+continued to start successfully after the package script reported failure.
+
+Allow a newly launched process up to 120 s to produce a first response.
+Skip socat while the socket is absent. Start the 60 s routing deadline
+once on receipt of a response. An existing process gets just the 60 s
+deadline. Repeated pending responses never extend it. Only HTTP 204
+indicates readiness. Legacy HTTP 200, process exit and both timeouts
+remain failures that propagate through postinst. The script still launches
+once and leaves a running daemon to finish recovery on its own.

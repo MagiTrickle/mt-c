@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shlex
 import signal
+import socket
 import subprocess
 import tempfile
 import time
@@ -114,6 +115,13 @@ exec /bin/sleep 0.02
         script, count = re.subn(r"^PATH=.*$", path_assignment,
                                 INIT.read_text(), count=1, flags=re.MULTILINE)
         self.assertEqual(1, count, "test must isolate the init script's process commands")
+        self.socket_path = self.directory / "routing.sock"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(listener.close)
+        listener.bind(str(self.socket_path))
+        script, count = re.subn(r"^SOCKET_PATH=.*$", "SOCKET_PATH=" + shlex.quote(str(self.socket_path)),
+                                script, count=1, flags=re.MULTILINE)
+        self.assertEqual(1, count)
         self.script = self.directory / "S99magitrickle"
         self.script.write_text(script)
         (self.directory / "clock").write_text("301\n")
@@ -391,6 +399,44 @@ exec /bin/sleep 0.02
         self.assertEqual(0, result.returncode, result.stdout)
         self.assertEqual("start", actions[0])
         self.assertGreaterEqual(int((self.directory / "clock").read_text()), 304)
+
+    def test_slow_initial_load_leaves_time_for_routing(self):
+        self.env["ENTWARE_INIT_SOCKET_AT"] = "376"
+        self.env["ENTWARE_INIT_READY_AT"] = "421"
+        self.env["ENTWARE_INIT_CLOCK_STEP"] = "15"
+        result, actions = self.restart(running=False)
+        self.assertEqual(0, result.returncode, result.stdout)
+        self.assertEqual(1, actions.count("start"))
+        self.assertEqual(421, int((self.directory / "clock").read_text()))
+
+    def test_pending_routing_cannot_extend_the_second_deadline(self):
+        self.env["ENTWARE_INIT_SOCKET_AT"] = "376"
+        self.env["ENTWARE_INIT_READY_AT"] = "1000"
+        self.env["ENTWARE_INIT_CLOCK_STEP"] = "15"
+        result, actions = self.restart(running=False)
+        self.assertEqual(255, result.returncode, result.stdout)
+        self.assertIn("routing readiness timed out after 60s", result.stdout)
+        self.assertEqual(1, actions.count("start"))
+        self.assertEqual(436, int((self.directory / "clock").read_text()))
+
+    def test_missing_socket_has_a_bounded_startup_wait_without_socat(self):
+        self.socket_path.unlink()
+        self.env["ENTWARE_INIT_CLOCK_STEP"] = "15"
+        result, actions = self.restart(running=False)
+        self.assertEqual(255, result.returncode, result.stdout)
+        self.assertIn("startup timed out after 120s", result.stdout)
+        self.assertEqual(["start"], actions)
+        self.assertFalse(list(self.directory.glob("request.*")))
+        self.assertEqual(421, int((self.directory / "clock").read_text()))
+
+    def test_existing_process_without_socket_keeps_short_deadline(self):
+        self.socket_path.unlink()
+        self.env["ENTWARE_INIT_CLOCK_STEP"] = "15"
+        result, actions = self.service_action("start", running=True)
+        self.assertEqual(255, result.returncode, result.stdout)
+        self.assertIn("routing readiness timed out after 60s", result.stdout)
+        self.assertEqual([], actions)
+        self.assertEqual(361, int((self.directory / "clock").read_text()))
 
     def test_failed_daemon_exits_before_readiness_deadline(self):
         self.env["ENTWARE_INIT_DAEMON_FAIL"] = "1"

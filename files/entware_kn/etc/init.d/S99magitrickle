@@ -6,6 +6,7 @@ ARGS=""
 PREARGS=""
 DESC="MagiTrickle Daemon"
 PATH=/opt/sbin:/opt/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+STARTUP_TIMEOUT=120
 READY_TIMEOUT=60
 SOCKET_PATH=/opt/var/run/magitrickle.sock
 
@@ -30,8 +31,17 @@ get_uptime() {
 wait_for_routing() {
   routing_pid=$1
   routing_request='{"action":"status"}'
+  # A new daemon validates its configuration and lists before opening
+  # the API. An already running daemon gets only the routing deadline.
+  waiting_for_api=no
+  timeout=$READY_TIMEOUT
   routing_failure="routing readiness timed out after ${READY_TIMEOUT}s"
-  deadline=$(( $(get_uptime) + READY_TIMEOUT ))
+  if [ -n "$routing_pid" ]; then
+    waiting_for_api=yes
+    timeout=$STARTUP_TIMEOUT
+    routing_failure="daemon startup timed out after ${STARTUP_TIMEOUT}s without a routing API response"
+  fi
+  deadline=$(( $(get_uptime) + timeout ))
   while [ "$(get_uptime)" -lt "$deadline" ]; do
     if [ -n "$routing_pid" ]; then
       if ! kill -0 "$routing_pid" 2>/dev/null; then
@@ -44,12 +54,24 @@ wait_for_routing() {
         return 1
       fi
     fi
+    # Avoid starting socat once a second during a long initial read.
+    if [ ! -S "$SOCKET_PATH" ]; then
+      sleep 1
+      continue
+    fi
     # Query the existing hook without asking it to rebuild the rules.
     # Readiness includes policy resolution and the applied netfilter generation.
     response=$(
       printf 'POST /api/v1/system/hooks/netfilterd HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' "${#routing_request}" "$routing_request" |
         socat -T 1 - UNIX-CONNECT:"$SOCKET_PATH",connect-timeout=1 2>/dev/null
     )
+    # Start the routing deadline once. Further 503s or a disappearing
+    # socket must never extend it.
+    if [ "$waiting_for_api" = yes ] && [ -n "$response" ]; then
+      waiting_for_api=no
+      routing_failure="routing readiness timed out after ${READY_TIMEOUT}s"
+      deadline=$(( $(get_uptime) + READY_TIMEOUT ))
+    fi
     case "$response" in
       'HTTP/1.1 204 '*|'HTTP/1.0 204 '*) return 0 ;;
       'HTTP/1.1 200 '*|'HTTP/1.0 200 '*)
