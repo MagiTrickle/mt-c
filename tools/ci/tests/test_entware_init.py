@@ -100,6 +100,13 @@ if [ -d "$ENTWARE_INIT_TEST_ROOT/fdinfo" ]; then
     pos=1024
     if [ -f "$ENTWARE_INIT_TEST_ROOT/advance" ]; then pos=$(( $(cat "$clock") * 1024 )); fi
     printf 'pos: %s\\nflags: 0\\n' "$pos" > "$ENTWARE_INIT_TEST_ROOT/fdinfo/8"
+    now=$(cat "$clock")
+    if [ "$now" -ge "${ENTWARE_INIT_CLOSE_CONFIG_AT:-9999}" ]; then
+        rm -f "$ENTWARE_INIT_TEST_ROOT/fd/8"
+    fi
+    if [ "${ENTWARE_INIT_INDEX_GROWING:-0}" = 1 ]; then
+        printf 'Name: magitrickled\\nVmRSS:\\t %s kB\\n' "$((now * 128))" > "$ENTWARE_INIT_TEST_ROOT/status"
+    fi
 fi
 if [ -S "$ENTWARE_INIT_TEST_ROOT/pending.sock" ] &&
    [ "$(cat "$clock")" -ge "$ENTWARE_INIT_BIND_AT" ]; then
@@ -465,6 +472,7 @@ exec /bin/sleep 0.02
             (self.directory / "advance").touch()
         self.script.write_text(self.script.read_text()
                                .replace("/proc/$routing_pid/fd", str(self.directory / "fd"))
+                               .replace("/proc/$routing_pid/status", str(self.directory / "status"))
                                .replace("/opt/var/lib/magitrickle/config.yaml", str(conf)))
         self.env["ENTWARE_INIT_CLOCK_STEP"] = "15"
 
@@ -478,6 +486,48 @@ exec /bin/sleep 0.02
         self.assertEqual(["start", "probe", "probe", "probe"], actions)
         self.assertEqual(541, int((self.directory / "clock").read_text()))
 
+    def test_fast_read_followed_by_slow_index_build(self):
+        self.mock_config_read()
+        self.socket_path.rename(self.directory / "pending.sock")
+        self.env["ENTWARE_INIT_CLOSE_CONFIG_AT"] = "346"
+        self.env["ENTWARE_INIT_BIND_AT"] = "556"
+        self.env["ENTWARE_INIT_READY_AT"] = "571"
+        result, actions = self.restart(running=False)
+        self.assertEqual(0, result.returncode, result.stdout)
+        self.assertEqual(["start", "probe", "probe"], actions)
+
+    def test_growing_index_gets_time_after_config_has_closed(self):
+        self.mock_config_read()
+        self.socket_path.rename(self.directory / "pending.sock")
+        self.env["ENTWARE_INIT_CLOSE_CONFIG_AT"] = "421"
+        self.env["ENTWARE_INIT_INDEX_GROWING"] = "1"
+        self.env["ENTWARE_INIT_BIND_AT"] = "871"
+        self.env["ENTWARE_INIT_READY_AT"] = "901"
+        result, actions = self.restart(running=False)
+        self.assertEqual(0, result.returncode, result.stdout)
+        self.assertEqual(["start", "probe", "probe", "probe"], actions)
+
+    def test_index_growth_cannot_extend_routing_deadline(self):
+        self.mock_config_read()
+        self.socket_path.rename(self.directory / "pending.sock")
+        self.env["ENTWARE_INIT_INDEX_GROWING"] = "1"
+        self.env["ENTWARE_INIT_BIND_AT"] = "871"
+        self.env["ENTWARE_INIT_READY_AT"] = "2000"
+        result, _ = self.restart(running=False)
+        self.assertEqual(255, result.returncode, result.stdout)
+        self.assertIn("routing readiness timed out after 60s", result.stdout)
+        self.assertEqual(931, int((self.directory / "clock").read_text()))
+
+    def test_index_growth_has_a_hard_limit(self):
+        self.mock_config_read()
+        self.env["ENTWARE_INIT_INDEX_GROWING"] = "1"
+        self.socket_path.unlink()
+        result, actions = self.restart(running=False)
+        self.assertEqual(255, result.returncode, result.stdout)
+        self.assertIn("startup timed out after 720s", result.stdout)
+        self.assertEqual(["start"], actions)
+        self.assertEqual(1021, int((self.directory / "clock").read_text()))
+
     def test_reading_config_does_not_allow_an_unbounded_start(self):
         self.mock_config_read()
         self.socket_path.unlink()
@@ -489,6 +539,7 @@ exec /bin/sleep 0.02
 
     def test_stalled_config_read_keeps_normal_deadline(self):
         self.mock_config_read(moving=False)
+        self.env["ENTWARE_INIT_INDEX_GROWING"] = "1"
         self.socket_path.unlink()
         result, actions = self.restart(running=False)
         self.assertEqual(255, result.returncode, result.stdout)
