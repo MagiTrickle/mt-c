@@ -248,6 +248,48 @@ Both fit the decoded file limit. Neither fits a 128 MiB router as
 individual objects. Atomic replacement also needs room for the complete
 next file. See [manual selection and rollback](../../../../docs/config-storage.md).
 
+### Reading and exporting 100,000 rows in Router Emulator
+
+[router-store-io.csv](router-store-io.csv) uses `bench-rule-types` with
+the daemon stopped and `ulimit -v 49152` (48 MiB). Generate the
+`no-namespace` group and subscription separately. Use the offline
+converter to create gzip YAML and MTCFG1, and confirm that converting
+the latter back to YAML gives the decompressed former byte for byte.
+Copy both pairs and the cases to the guest's tmpfs. Use the same inputs
+on both models. For each pair run the following on a new output path.
+
+```sh
+BENCH_IO=sync BENCH_EXPORT="$format" ./bench-rule-types "$input" cases "$output"
+```
+
+Read the phase markers over SSH. For each `begin` line record the host
+wall clock and QEMU process CPU time before sending a newline to let the
+guest proceed. Record both clocks again on `end`. This prevents a pair of
+markers arriving together from producing a spurious zero. The `ack`
+columns time a separate empty exchange. Times include delivery of the
+acknowledgement and the ending marker. Discarded earlier unsynchronized
+trials are excluded. Verify 21 matches and 48 misses, and check the full
+decoded SHA-256 of every output before using that output as the next
+input. Reverse the collection and format order in the second round.
+
+Medians of three trials, in wall seconds, for the file operations alone.
+Each export writes a new file. The comparison that can skip a flash
+write is a separate experiment. Individual times varied with host load.
+
+| Router | Collection | Load gzip | Load compact | Export gzip | Export compact |
+| --- | --- | ---: | ---: | ---: | ---: |
+| KN-3812 | Group | 40.22 | 3.23 | 21.88 | 3.26 |
+| KN-3812 | Subscription | 38.31 | 2.21 | 17.91 | 2.01 |
+| KN-1910 | Group | 123.20 | 1.98 | 84.75 | 5.63 |
+| KN-1910 | Subscription | 248.02 | 3.89 | 89.02 | 8.15 |
+
+MTCFG1 reduced the group file from 1,716,974 to 1,468,787 bytes and
+the subscription file from 1,753,152 to 1,538,375 bytes. Peak RSS with
+the matcher on KN-1910 was about 10 MiB for the group in either format.
+For subscriptions the median dropped from 14,928 to 12,124 KiB.
+DNS listeners, the rest of the daemon and kernel sets need additional
+memory. These tests do not measure end-to-end startup.
+
 ### Memory during load and reload
 
 [host-store-packed.csv](host-store-packed.csv) isolates the allocation
