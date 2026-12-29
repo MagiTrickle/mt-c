@@ -118,12 +118,20 @@ int main(int argc, char **argv)
     }
     mt_config_t cfg;
     CHECK(mt_config_init_defaults(&cfg) == MT_OK);
+    const char *format = getenv("BENCH_EXPORT");
+    bool markers = getenv("BENCH_IO") != NULL;
+    if (markers) { fputs("begin load\n", stderr); }
     uint64_t t = cpu_ns();
     mt_err_t err = mt_config_load_file(&cfg, argv[1]);
-    if (err != MT_OK) { fprintf(stderr, "load: %s\n", mt_err_str(err)); return 1; }
+    if (err != MT_OK) {
+        fprintf(stderr, "load: %s\n", mt_err_str(err));
+        mt_config_clear(&cfg);
+        return 1;
+    }
     const char *generate = getenv("BENCH_GROUP_ROWS");
     if (generate) { expand_group(&cfg, generate); }
     uint64_t load = cpu_ns() - t;
+    if (markers) { fputs("end load\n", stderr); }
     CHECK(cfg.n_groups + cfg.n_subscriptions == 1);
     size_t rows = cfg.n_groups ? cfg.groups[0]->n_rules : cfg.subscriptions[0]->n_rules;
     long loaded = peak_kib();
@@ -192,14 +200,30 @@ int main(int argc, char **argv)
         cJSON_free(payload);
     }
     mt_ruleset_snapshot_free(snap);
-    if (argc == 4) { CHECK(mt_config_save_file(&cfg, "0.8.8", argv[3]) == MT_OK); }
+    uint64_t save = 0;
+    if (argc == 4) {
+        mt_config_format_t mode = MT_CONFIG_YAML;
+        if (format) {
+            if (!strcmp(format, "compact")) { mode = MT_CONFIG_COMPACT; }
+            else if (!strcmp(format, "gzip")) { mode = MT_CONFIG_GZIP; }
+            else { CHECK(!strcmp(format, "yaml")); }
+        }
+        if (markers) { fputs("begin save\n", stderr); }
+        t = cpu_ns();
+        err = format ? mt_config_export_file(&cfg, "0.8.8", argv[3], mode)
+                     : mt_config_save_file(&cfg, "0.8.8", argv[3]);
+        save = cpu_ns() - t;
+        if (markers) { fputs("end save\n", stderr); }
+        if (err != MT_OK) { fprintf(stderr, "save: %s\n", mt_err_str(err)); }
+        CHECK(err == MT_OK);
+    }
     printf("{\"repetitions\":%u,\"rows\":%zu,\"load_ns\":%" PRIu64 ",\"build_ns\":%" PRIu64
            ",\"load_peak_kib\":%ld,\"peak_kib\":%ld,\"hits\":%u,\"misses\":%u,"
            "\"hit_ns\":%" PRIu64 ",\"miss_ns\":%" PRIu64 ","
            "\"response_bytes\":%zu,\"response_crc32\":%lu,\"response_ns\":%" PRIu64
-           ",\"response_peak_kib\":%ld}\n",
+           ",\"response_peak_kib\":%ld,\"save_ns\":%" PRIu64 "}\n",
            repetitions, rows, load, build, loaded, peak, hits, misses, hit_ns, miss_ns,
-           bytes, checksum, encode, response_peak);
+           bytes, checksum, encode, response_peak, save);
     mt_config_clear(&cfg);
     return 0;
 }

@@ -6,16 +6,16 @@ No public sites are queried. The first set of fixtures uses ordinary
 per-row IDs. The last experiment combines exact-name files with editable
 rows to measure the cost of a configuration that actually fits on flash.
 
-| Fixture | Group rule | Typed subscription | mixed | no-namespace |
-| --- | --- | --- | ---: | ---: |
-| domain | exact host | DOMAIN | 50% | 60% |
-| namespace | host and subdomains | DOMAIN-SUFFIX | 25% | 0% |
-| wildcard | `*.host` | DOMAIN-WILDCARD | 10% | 12% |
-| keyword | `*literal*` | DOMAIN-KEYWORD | 5% | 10% |
-| regex | anchored PCRE2 pattern | DOMAIN-REGEX | 1% | 1% |
-| subnet | IPv4 /29 | IP-CIDR | 6% | 10% |
-| subnet6 | IPv6 /64 | IP-CIDR6 | 3% | 5% |
-| glob | `sv?-*.host` | DOMAIN-WILDCARD | 0% | 2% |
+| Fixture | Group rule | Typed subscription | mixed | no-namespace | router |
+| --- | --- | --- | ---: | ---: | ---: |
+| domain | exact host | DOMAIN | 50% | 60% | 78% |
+| namespace | host and subdomains | DOMAIN-SUFFIX | 25% | 0% | 0% |
+| wildcard | `*.host` | DOMAIN-WILDCARD | 10% | 12% | 8% |
+| keyword | `*literal*` | DOMAIN-KEYWORD | 5% | 10% | 8% |
+| regex | anchored PCRE2 pattern | DOMAIN-REGEX | 1% | 1% | 1% |
+| subnet | IPv4 /29 | IP-CIDR | 6% | 10% | 2% |
+| subnet6 | IPv6 /64 | IP-CIDR6 | 3% | 5% | 1% |
+| glob | `sv?-*.host` | DOMAIN-WILDCARD | 0% | 2% | 2% |
 
 The ratios are synthetic. The generator repeats each mix every 100
 rows. A single-type fixture uses 100% of the indicated pattern. Use a
@@ -27,11 +27,11 @@ from the HTTP source receive IDs from the daemon.
 ## Local checks
 
 Run from the repository root. The C program accepts a regular file for
-the normal streaming YAML loader. Piping into a non-seekable file can
+the normal streaming configuration loader. Piping into a non-seekable file can
 select a different parser. Use a fresh directory for these files.
 
 ```sh
-make -C src/backend-c CFLAGS_EXTRA=-Werror bench_rule_types
+make -C src/backend-c CFLAGS_EXTRA=-Werror all bench_rule_types
 python3 -B tools/bench/tests/test_rule_types.py
 work=$(mktemp -d)
 fixture=tools/bench/rule_types.py
@@ -85,7 +85,7 @@ and the resulting set membership over UDP and TCP. The optional
 
 ## Isolating the memory needed for the group and matcher
 
-A complete two-million-row input file exceeds the decoded gzip limit
+A complete two-million-row YAML input exceeds the decoded gzip limit
 on these fixtures. To measure the in-memory stages independently, create
 the first 100 rows and the query file for the desired final count. Copy
 them and the matching target build of `bench-rule-types` to an idle
@@ -176,6 +176,136 @@ size is 172,333,840 bytes. Loading that gzip file returned the configured
 size-limit error on both the host and KN-3812. Even a small compressed
 file can exceed the decode budget. The size of an active configuration
 also excludes any staging space required to replace it.
+
+### Full configuration storage
+
+Build the daemon and harness as in the local checks. Run in a fresh
+directory for the generated files. The commands below use repository
+paths from the root.
+
+```sh
+python3 -B tools/bench/tests/test_rule_store.py
+python3 -B tools/bench/rule_store_io.py --rows 100000 --trials 3 > host-store-io.csv
+bench=src/backend-c/build/host/bench-rule-types
+work=$(mktemp -d)
+for shape in no-namespace router
+do
+  python3 -B tools/bench/rule_types.py group "$shape" 100 > "$work/seed"
+  python3 -B tools/bench/rule_types.py cases "$shape" 2000000 > "$work/cases"
+  BENCH_EXPORT=compact BENCH_GROUP_ROWS=2000000 \
+    "$bench" "$work/seed" "$work/cases" "$work/$shape.mtc"
+  python3 -B tools/bench/rule_storage.py --verify "$work/$shape.mtc" \
+    --shapes "$shape" --count 2000000
+  "$bench" "$work/$shape.mtc" "$work/cases"
+done
+```
+
+[host-store-io.csv](host-store-io.csv) uses the offline converter to
+produce canonical plain YAML, gzip YAML and MTCFG1 files from the same
+seed. The canonical exports match byte for byte. Each process loads one
+file, builds a snapshot, checks sampled names and saves over that file.
+Check the SHA-256 again after each save. Rotate format order between the
+three trials. The table reports median process CPU milliseconds and peak
+RSS in MiB through the queries for 100,000 rows. The save includes
+compression. Process CPU omits time blocked on storage.
+
+| Collection | Workload | Load gzip | Load compact | Save gzip | Save compact | Peak gzip | Peak compact |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Group | no-namespace | 558.4 | 68.2 | 390.7 | 72.0 | 19.1 | 19.1 |
+| Group | mixed | 636.0 | 95.3 | 379.9 | 118.5 | 22.1 | 22.2 |
+| Group | domain | 653.8 | 55.6 | 460.7 | 67.1 | 21.0 | 21.0 |
+| Subscription | no-namespace | 644.4 | 83.8 | 369.7 | 96.8 | 22.8 | 22.7 |
+| Subscription | mixed | 633.7 | 75.3 | 425.7 | 93.9 | 24.6 | 24.6 |
+| Subscription | domain | 433.6 | 48.2 | 366.4 | 58.9 | 23.9 | 24.0 |
+
+[host-store-large.csv](host-store-large.csv) covers two full compact
+files with two million individually editable rules and no namespace
+entries. The first command generates the model in memory and exports it.
+The second process loads the complete saved file from disk before
+building the snapshot. The independent verifier compares every record,
+including ordered IDs and raw strings. The matcher tests 21 positive
+and 48 negative queries per file. These runs do not install routes.
+
+| Group | Stored MiB | Decoded MiB | Reload peak MiB | With matcher MiB | IPv4 | IPv6 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| no-namespace | 28.1 | 54.6 | 212.2 | 278.0 | 200,000 | 100,000 |
+| router | 28.7 | 56.3 | 216.4 | 283.4 | 40,000 | 20,000 |
+
+The first workload exceeds the default 65,536-entry limit per family
+and set. The second retains all seven rule shapes with fewer networks.
+Both fit the decoded file limit. Neither fits a 128 MiB router as
+individual objects. Atomic replacement also needs room for the complete
+next file. See [manual selection and rollback](../../../../docs/config-storage.md).
+
+### Sizes of alternative rule encodings
+
+Run the size comparison on the host with Python 3.12.14 and zlib 1.3.2.
+
+```sh
+python3 -B tools/bench/rule_storage.py --shapes mixed no-namespace router domain subnet subnet6 > host-rule-storage.csv
+python3 -B tools/bench/rule_storage.py --domains domains.txt --shapes domain > host-rule-corpus.csv
+```
+
+[host-rule-storage.csv](host-rule-storage.csv) compares the row payloads
+from the existing group and typed subscription fixtures. Each row keeps
+its type, source string, enable flag and four-byte ID. The YAML measurement
+uses the generated flow-style rows. JSON is one compact array of objects
+with the same fields. Neither text fixture includes an empty rule name.
+The shuffled runs permute the same IDs with Python's `Random(120)`,
+preserving row order and the set of IDs. This breaks the relationship
+between synthetic host labels and their IDs.
+
+[host-rule-corpus.csv](host-rule-corpus.csv) replaces synthetic exact names
+with the first 100,000 entries of the
+[Majestic Million sample](../namespace-storage/README.md#real-names)
+in their original order, with lower-case ASCII names, one per line.
+
+Each test compresses the payload as one level 1 gzip member. The byte
+counts exclude all shared settings, collection headers, counts and file
+headers outside gzip. They cannot predict the file size after a daemon
+save, CPU cost, UBIFS allocation or peak memory.
+
+All binary estimates store raw IDs and a flag byte with a type code.
+`nul` terminates each original UTF-8 string with a zero byte. `length`
+uses a single byte for its length, valid for every tested string.
+`reverse` reverses string bytes before adding the terminator.
+`columns256` groups 256 IDs, followed by their flags and NUL-terminated
+strings. `cidr` stores the prefix length and significant address bytes
+for canonical network literals. `typed` represents known feed prefixes
+using the flag byte, including a distinct keyword code. `typed-cidr`
+combines the two. For a cross-check, strip the metadata length,
+YAML metadata and single nine-byte collection header from each decoded
+compact C output. Its rule bytes matched the `nul` layout exactly for
+all 11 fixtures at 300 rows each in both collections. The other binary
+layouts are experimental and have no production reader.
+
+Gzip level 1, bytes per 100,000 rows with fixture IDs.
+
+| Workload | Collection | YAML | JSON | NUL | Length | Separate columns |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| no-namespace | group | 1,667,301 | 1,644,081 | 1,468,207 | 1,489,176 | 1,403,798 |
+| no-namespace | subscription | 1,680,408 | 1,690,148 | 1,537,736 | 1,550,173 | 1,471,185 |
+| router | group | 1,730,157 | 1,698,375 | 1,504,360 | 1,535,731 | 1,441,291 |
+| router | subscription | 1,732,196 | 1,749,742 | 1,582,432 | 1,603,468 | 1,506,640 |
+| corpus-domain | group | 1,595,224 | 1,570,591 | 1,273,640 | 1,321,106 | 1,216,858 |
+| corpus-domain | subscription | 1,582,829 | 1,604,851 | 1,385,950 | 1,407,628 | 1,277,504 |
+| subnet | group | 1,001,243 | 1,006,961 | 699,094 | 743,702 | 719,450 |
+| subnet | subscription | 1,010,932 | 1,008,946 | 708,636 | 755,089 | 732,771 |
+| subnet6 | group | 941,859 | 967,032 | 674,951 | 671,918 | 700,876 |
+| subnet6 | subscription | 963,897 | 975,615 | 708,925 | 708,404 | 712,665 |
+
+For the no-namespace fixture the NUL layout reduces the decoded group
+payload from 8,613,428 to 2,861,428 bytes. With gzip, the saving is 11.9%
+for groups and 8.5% for subscriptions. With shuffled IDs it becomes
+16.1% and 11.7% respectively. For real names the corresponding savings
+with fixture IDs are 20.2% and 12.4%.
+
+Separating ID and flag columns reduces compressed size on these domain
+fixtures but increases it for the two network-only groups with fixture
+IDs. The optional binary network encoding takes 577,190 bytes for IPv4
+and 583,860 bytes for IPv6 in those groups. On the no-namespace group
+it saves only 32,778 bytes beyond the NUL layout. The network inputs
+use consecutive aligned prefixes, so the results depend on list order.
 
 ### Pattern performance
 

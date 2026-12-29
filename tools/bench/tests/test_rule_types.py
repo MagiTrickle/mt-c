@@ -17,6 +17,7 @@ import unittest
 BENCH = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BENCH))
 import rule_types as fixture
+import rule_storage
 import mixed_domain_list as mixed
 
 
@@ -132,6 +133,22 @@ class RuleTypes(unittest.TestCase):
                                 self.assertEqual(result["hits"], len(dns) - misses)
                                 self.assertEqual(result["misses"], misses)
                             self.assertEqual(saved.read_bytes(), gzip.decompress(packed.read_bytes()))
+                            # Export from gzip, then save over the compact file using
+                            # the normal format-preserving path and read it once more.
+                            compact = Path(work) / "compact"
+                            restored = Path(work) / "restored"
+                            subprocess.run([binary, packed, cases, compact], check=True,
+                                           env=dict(os.environ, BENCH_EXPORT="compact"),
+                                           capture_output=True)
+                            before = compact.read_bytes()
+                            self.assertTrue(before.startswith(b"\x89MTCFG1\n"))
+                            with compact.open("rb") as stream:
+                                rule_storage.verify_compact(stream, kind, shape, 1000, first)
+                            subprocess.run([binary, compact, cases, compact], check=True, capture_output=True)
+                            self.assertEqual(before, compact.read_bytes())
+                            subprocess.run([binary, compact, cases, restored], check=True, capture_output=True)
+                            self.assertEqual(saved.read_bytes(), restored.read_bytes())
+                            compact.unlink()
 
     def test_in_memory_groups_match_the_full_file(self):
         binary = BENCH.parents[1] / "src/backend-c/build/host/bench-rule-types"

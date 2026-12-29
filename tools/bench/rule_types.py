@@ -20,6 +20,8 @@ TYPES = {
 MIXTURES = {
     "mixed": dict(domain=50, namespace=25, wildcard=10, keyword=5, regex=1, subnet=6, subnet6=3),
     "no-namespace": dict(domain=60, wildcard=12, keyword=10, regex=1, subnet=10, subnet6=5, glob=2),
+    # At two million rows both families still fit default 65,536-entry sets.
+    "router": dict(domain=78, wildcard=8, keyword=8, regex=1, subnet=2, subnet6=1, glob=2),
 }
 TEMPLATE = Path(__file__).parent / "results/namespace-list-2m/guest.yaml"
 
