@@ -270,7 +270,8 @@ port verbatim). C-verify: DIFF corpus (see regex plan in
 - `namespace-list` (user groups only): case-insensitive ASCII namespace
   matching against an administrator-installed compiled file. The journal
   selects an exact rule, then an ordinary namespace, then the first
-  matching list in group order, followed by scanned patterns. All list
+  matching list in group order, then wildcard and regex in their original
+  relative order. All list
   members use the ID of the referencing rule. See
   [local lists](../namespace-lists.md) for deployment and reload semantics.
 - `wildcard`: `*` any run of bytes (including empty), `?` exactly one byte,
@@ -279,7 +280,9 @@ port verbatim). C-verify: DIFF corpus (see regex plan in
   intentionally removed (decisions.md, **Wildcard literal matching**), matching
   upstream fix `9a640be`. No new escape syntax or label-boundary restriction.
   Imported `@mtc:` runtime patterns retain their separate ASCII case folding
-  and backslash escaping.
+  and backslash escaping. Indexing simple suffixes and keywords must
+  preserve the ID of the first matching pattern across both dialects
+  and intervening regexes.
 - `regex`: dlclark/regexp2 (.NET semantics), compiled with IgnoreCase,
   **unanchored substring match**; invalid regex matches nothing (and
   API/subscription validation may reject earlier); no match timeout is set

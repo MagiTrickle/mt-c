@@ -15,8 +15,9 @@
  *
  * mt_matcher_t is the per-group index (decisions D-12 consumer arrives in
  * Phase 4): exact domains in a hash table, namespaces in a reversed-label
- * trie, other matchers scanned linearly (only regex is compiled). The DNS
- * journal returns the first ID in this order, including the first matching
+ * trie, then local lists and wildcard/regex rules. Large groups index
+ * simple wildcard suffixes and keywords while preserving the original
+ * wildcard/regex scan order. The journal includes the first matching
  * suffix encountered from the root of the trie.
  */
 #ifndef MAGITRICKLE_MATCH_H

@@ -446,6 +446,46 @@ static void scan_growth_and_retry(void)
     }
 }
 
+static void literal_growth_and_retry(void)
+{
+    size_t calls = 0;
+    for (size_t fail = 0; fail == 0 || fail <= calls; fail++) {
+        mt_matcher_t *m = compact_matcher_new();
+        CHECK(m != NULL);
+        for (size_t j = 0; j < 32; j++) {
+            CHECK(compact_matcher_add(m, MT_RULE_WILDCARD, "other*.invalid") == MT_OK);
+        }
+        allocation_calls = 0;
+        fail_at = fail;
+        for (unsigned i = 0; i < 160; i++) {
+            char pattern[48], key[32];
+            snprintf(key, sizeof(key), ".host%03u.test", i);
+            snprintf(pattern, sizeof(pattern), "%s*%s%s", (i & 1) ? "@mtc:" : "", key, (i & 2) ? "*" : "");
+            mt_id_t id = {{(uint8_t)i}};
+            mt_err_t err = compact_matcher_add_rule(m, MT_RULE_WILDCARD, pattern, id);
+            if (err != MT_OK) {
+                CHECK(err == MT_ERR_NOMEM && fail_at && allocation_calls == fail_at);
+                CHECK(!compact_matcher_match(m, key));
+                fail_at = 0;
+                CHECK(compact_matcher_add_rule(m, MT_RULE_WILDCARD, pattern, id) == MT_OK);
+            }
+            size_t before = allocation_calls;
+            CHECK(compact_matcher_add(m, MT_RULE_WILDCARD, pattern) == MT_OK);
+            CHECK(before == allocation_calls);
+        }
+        if (!fail) { calls = allocation_calls; }
+        CHECK(fail_at == 0);
+        for (unsigned i = 0; i < 160; i++) {
+            char name[32];
+            snprintf(name, sizeof(name), "www.host%03u.test", i);
+            const mt_id_t *id = compact_matcher_find_rule(m, name);
+            CHECK(id && id->b[0] == (uint8_t)i);
+        }
+        compact_matcher_free(m);
+        CHECK(live_blocks == 0 && live_bytes == 0);
+    }
+}
+
 static void compact_storage_bound(void)
 {
     ns_trie_t current = {0};
@@ -475,7 +515,8 @@ int main(void)
     mixed_rules_keep_their_semantics();
     exact_growth_and_retry();
     scan_growth_and_retry();
+    literal_growth_and_retry();
     compact_storage_bound();
-    printf("PASS: 11 compact matcher test groups, %zu checks\n", checks);
+    printf("PASS: 12 compact matcher test groups, %zu checks\n", checks);
     return 0;
 }

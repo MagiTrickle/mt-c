@@ -149,6 +149,12 @@ static mt_err_t compile_rule(compiled_rule_t *m, rule_kind_t kind, const char *r
             pcre2_set_match_limit(w->context, MT_REGEX_MATCH_LIMIT);
             pcre2_set_depth_limit(w->context, MT_REGEX_DEPTH_LIMIT);
         }
+        /* PCRE2 supplies a lower bound in characters, or zero when
+         * unknown. A UTF-8 string has at most one character per byte. */
+        uint32_t minimum;
+        if (m->re && pcre2_pattern_info(m->re, PCRE2_INFO_MINLENGTH, &minimum) == 0) {
+            m->rule_len = minimum;
+        }
         return MT_OK;
     }
     if (kind == RK_NEVER) { return MT_OK; }
@@ -275,14 +281,14 @@ static bool rule_matches(const compiled_rule_t *m, regex_workspace_t *w,
             return domain_len >= m->rule_len - 1 &&
                    literal_matches(m->rule + m->after_star, domain + domain_len - suffix,
                                    suffix, m->imported) &&
-                   literal_matches(m->rule, domain, m->after_star - 1, m->imported);
+                   literal_matches(m->rule, domain, m->after_star - 1u, m->imported);
         }
         if (m->imported) {
             return m->compile_ok && domain_wildcard_match(m->rule, domain);
         }
         return mt_wildcard_match(m->rule, domain);
     case RK_REGEX: {
-        if (m->re == NULL) {
+        if (m->re == NULL || domain_len < m->rule_len) {
             return false;
         }
         int rc = pcre2_match(m->re, (PCRE2_SPTR)domain, domain_len, 0, 0,
@@ -363,7 +369,13 @@ static size_t exact_slot(const exact_set_t *set, const char *s, size_t hash)
     return idx;
 }
 
-static mt_err_t exact_set_insert(exact_set_t *set, const char *s, mt_id_t id)
+/* Only wildcard tables carry this trailer. The byte pool need not be
+ * aligned, so access it with memcpy. "before" is the number of unindexed
+ * patterns preceding this entry, "order" breaks ties across tables. */
+typedef struct literal_rank { uint32_t before, order; } literal_rank_t;
+
+static mt_err_t exact_set_insert(exact_set_t *set, const char *s, mt_id_t id,
+                                 const literal_rank_t *rank)
 {
     size_t hash = mt_domain_hash(s);
     size_t idx = 0;
@@ -377,11 +389,13 @@ static mt_err_t exact_set_insert(exact_set_t *set, const char *s, mt_id_t id)
         idx = exact_slot(set, s, hash);
     }
     size_t len = strlen(s);
-    if (len >= SIZE_MAX - sizeof(exact_rule_t)) { return MT_ERR_NOMEM; }
-    exact_rule_t *entry = mt_byte_pool_alloc(&set->keys, sizeof(*entry) + len + 1, set->len);
+    size_t header = sizeof(exact_rule_t) + (rank ? sizeof(*rank) : 0);
+    if (len >= SIZE_MAX - header) { return MT_ERR_NOMEM; }
+    exact_rule_t *entry = mt_byte_pool_alloc(&set->keys, header + len + 1, set->len);
     if (!entry) { return MT_ERR_NOMEM; }
     entry->id = id;
     memcpy(entry->domain, s, len + 1);
+    if (rank) { memcpy(entry->domain + len + 1, rank, sizeof(*rank)); }
     set->slots[idx] = entry;
     set->len++;
     return MT_OK;
@@ -392,6 +406,99 @@ static void exact_set_clear(exact_set_t *set)
     mt_byte_pool_clear(set->keys);
     free(set->slots);
     memset(set, 0, sizeof(*set));
+}
+
+/* A group with many simple globs need not test every pattern for every
+ * name. Use the existing exact table for reversed *literal and *literal*
+ * keys. Walk a suffix once, or start a new walk at each byte for keywords.
+ * The two source dialects must keep their own case rules. */
+enum { LITERAL_LIMIT = 64, LINEAR_LIMIT = 16 };
+typedef struct literal_table {
+    exact_set_t suffix, keyword;
+    uint64_t lengths;
+} literal_table_t;
+
+typedef struct literal_index {
+    literal_table_t plain, imported;
+    uint32_t next;
+} literal_index_t;
+
+static void literal_clear(literal_table_t *t)
+{
+    exact_set_clear(&t->suffix);
+    exact_set_clear(&t->keyword);
+}
+
+static mt_err_t add_literal(literal_index_t **index, size_t scans, const char *rule, mt_id_t id)
+{
+    bool imported = strncmp(rule, "@mtc:", 5) == 0;
+    if (imported) { rule += 5; }
+    if (*rule != '*' || scans > UINT32_MAX || (*index && (*index)->next == UINT32_MAX)) {
+        return MT_ERR_AGAIN;
+    }
+    const char *lit = rule + 1;
+    size_t len = strlen(lit);
+    bool keyword = len && lit[len - 1] == '*';
+    if (keyword) { len--; }
+    if (!len || len > LITERAL_LIMIT) { return MT_ERR_AGAIN; }
+    char key[LITERAL_LIMIT + 1];
+    for (size_t j = 0; j < len; j++) {
+        unsigned char c = (unsigned char)lit[len - j - 1];
+        if (c == '*' || c == '?' || (imported && c == '\\')) { return MT_ERR_AGAIN; }
+        key[j] = (char)(imported ? fold_ascii(c) : c);
+    }
+    key[len] = '\0';
+    if (!*index) {
+        *index = calloc(1, sizeof(**index));
+        if (!*index) { return MT_ERR_NOMEM; }
+    }
+    literal_table_t *t = imported ? &(*index)->imported : &(*index)->plain;
+    literal_rank_t rank = {.before = (uint32_t)scans, .order = (*index)->next};
+    mt_err_t err = exact_set_insert(keyword ? &t->keyword : &t->suffix, key, id, &rank);
+    if (err == MT_OK) {
+        t->lengths |= UINT64_C(1) << (len - 1);
+        (*index)->next++;
+    }
+    return err;
+}
+
+typedef struct literal_result {
+    literal_rank_t rank;
+    const mt_id_t *id;
+} literal_result_t;
+
+static void consider_literal(const exact_set_t *set, const char *key, size_t n,
+                             size_t hash, literal_result_t *best)
+{
+    const exact_rule_t *entry = set->slots[exact_slot(set, key, hash)];
+    if (!entry) { return; }
+    literal_rank_t rank;
+    memcpy(&rank, entry->domain + n + 1, sizeof(rank));
+    if (!best->id || rank.order < best->rank.order) {
+        *best = (literal_result_t){rank, &entry->id};
+    }
+}
+
+static void find_literals(const literal_table_t *t, bool imported, const char *domain,
+                          size_t len, literal_result_t *best)
+{
+    if (!t->lengths) { return; }
+    char key[LITERAL_LIMIT + 1];
+    for (size_t end = len; end; end--) {
+        size_t hash = mt_domain_hash("");
+        uint64_t mask = t->lengths;
+        for (size_t n = 1; mask && n <= end; n++, mask >>= 1) {
+            unsigned char c = (unsigned char)domain[end - n];
+            if (imported) { c = fold_ascii(c); }
+            key[n - 1] = (char)c;
+            hash = mt_domain_hash_byte(hash, c);
+            if (!(mask & 1)) { continue; }
+            key[n] = '\0';
+            if (end == len && t->suffix.len) { consider_literal(&t->suffix, key, n, hash, best); }
+            if (t->keyword.len) { consider_literal(&t->keyword, key, n, hash, best); }
+        }
+        if (!t->keyword.len) { break; }
+    }
 }
 
 /* Reversed-label namespace trie. Node 0 is the implicit root. Edges are
@@ -620,6 +727,7 @@ struct mt_matcher {
     namespace_list_t *lists;
     size_t n_lists, cap_lists;
     exact_set_t exact;
+    literal_index_t *literals;
     ns_trie_t ns;
     compiled_rule_t *scan; /* imported keyword/glob, ordinary wildcard, regex */
     size_t n_scan, cap_scan;
@@ -639,6 +747,11 @@ void mt_matcher_free(mt_matcher_t *m)
     for (size_t i = 0; i < m->n_lists; i++) { mt_namespace_index_release(m->lists[i].index); }
     free(m->lists);
     exact_set_clear(&m->exact);
+    if (m->literals) {
+        literal_clear(&m->literals->plain);
+        literal_clear(&m->literals->imported);
+        free(m->literals);
+    }
     ns_trie_clear(&m->ns);
     regex_workspace_clear(&m->regex);
     for (size_t i = 0; i < m->n_scan; i++) {
@@ -673,9 +786,13 @@ mt_err_t mt_matcher_add(mt_matcher_t *m, const char *type, const char *rule)
 mt_err_t mt_matcher_add_rule(mt_matcher_t *m, const char *type, const char *rule, mt_id_t id)
 {
     rule_kind_t kind = kind_of(type);
-    if (kind == RK_DOMAIN) { return exact_set_insert(&m->exact, rule, id); }
+    if (kind == RK_DOMAIN) { return exact_set_insert(&m->exact, rule, id, NULL); }
     if (kind == RK_NAMESPACE) { return ns_trie_insert(&m->ns, rule, id); }
     if (kind == RK_NEVER) { return MT_OK; } /* subnet rules bypass DNS */
+    if (kind == RK_WILDCARD && m->n_scan >= LINEAR_LIMIT) {
+        mt_err_t err = add_literal(&m->literals, m->n_scan, rule, id);
+        if (err != MT_ERR_AGAIN) { return err; }
+    }
     if (m->n_scan == m->cap_scan) {
         size_t cap = checked_capacity(m->cap_scan, m->n_scan + 1,
                                       SIZE_MAX / sizeof(*m->scan), 4);
@@ -716,7 +833,15 @@ const mt_id_t *mt_matcher_find_query(mt_matcher_t *m, mt_match_query_t *query)
         if (multiple && !mt_namespace_index_in_range(m->lists[i].index, prefix)) { continue; }
         if (mt_namespace_index_match(m->lists[i].index, domain)) { return &m->lists[i].id; }
     }
-    return m->n_scan ? scan_rules(m->scan, m->n_scan, &m->regex, domain, query->length) : NULL;
+    if (!m->n_scan) { return NULL; }
+    literal_result_t best = {0};
+    if (m->literals) {
+        find_literals(&m->literals->plain, false, domain, query->length, &best);
+        find_literals(&m->literals->imported, true, domain, query->length, &best);
+    }
+    size_t count = best.id ? best.rank.before : m->n_scan;
+    const mt_id_t *earlier = scan_rules(m->scan, count, &m->regex, domain, query->length);
+    return earlier ? earlier : best.id;
 }
 
 const mt_id_t *mt_matcher_find_rule(mt_matcher_t *m, const char *domain)

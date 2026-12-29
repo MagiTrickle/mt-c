@@ -5884,3 +5884,24 @@ deadline. Repeated pending responses never extend it. Only HTTP 204
 indicates readiness. Legacy HTTP 200, process exit and both timeouts
 remain failures that propagate through postinst. The script still launches
 once and leaves a running daemon to finish recovery on its own.
+
+## Matching common wildcard forms in large groups
+
+After the first 16 patterns on the linear path, index simple `*literal`
+and `*literal*` rules with 1–64 literal bytes. Reversed byte strings use
+the same hash table as exact domains, with separate tables for suffixes,
+keywords and the two case conventions. Hash matches require byte equality.
+A query tries only lengths present in the index. The longest possible
+walk from any end position is 64 bytes. Other patterns retain their
+existing matcher, including imported escapes and question marks.
+
+The first matching wildcard or regex in the original sequence must win.
+Each indexed entry records its insertion order and how many unindexed
+patterns preceded it. Test only that prefix of the linear sequence when
+there is an indexed hit. Exact domains, ordinary namespaces and local
+lists keep their existing priority. Use PCRE2's own minimum subject
+length to skip impossible matches. A UTF-8 byte length below the minimum
+in characters cannot match. A missing bound leaves matching unchanged.
+Individual PCRE2 expressions still require compilation and a linear scan.
+
+See [fixtures and measurements](../../tools/bench/results/rule-types/README.md).
