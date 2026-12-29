@@ -414,7 +414,7 @@ TEST wildcard_index_length_boundaries(void)
         ASSERT_EQ(MT_OK, mt_matcher_add(m, MT_RULE_WILDCARD, "filler*.test"));
     }
     for (size_t n = 1; n <= 65; n++) {
-        char word[68], suffix[72];
+        char word[65 + 1], suffix[sizeof("@mtc:*") - 1 + sizeof(word)];
         memset(word, 'a', n);
         word[0] = 'z';
         word[n] = '\0';
