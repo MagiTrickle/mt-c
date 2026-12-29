@@ -6058,3 +6058,34 @@ detaching its route. Both return 500 on a failed snapshot and leave the
 saved file intact. The low-level removal helpers retain their existing
 semantics. The settings harness verifies create, delete and retries with
 a running DNS listener, kernel set doubles and a real config file.
+
+## Mandatory literal endings in mixed pattern groups
+
+Full scans of common anchored expressions still dominated the cost of
+mixed groups after indexing wildcard rules. A compiled PCRE2 rule now
+keeps an optional bucket number in the space used for the single-star
+offset in a wildcard. Recognize a small grammar ending in `$`, including
+literal dots spelled `[.]` or `\.`, simple classes, common quantifiers,
+a leading redundant `(?i)` and the domain prefixes `(^|\.)` and
+`(?:^|\.)`. Other syntax, including general alternation, mode changes
+and control verbs, stays on the generic chain. No PCRE2 pattern, option
+or matching limit changes. For control bytes, a final newline or
+non-ASCII subjects, search the full candidate sequence to preserve
+PCRE2 end-anchor and Unicode case-folding semantics.
+
+The wildcard filter now shares four tail widths with this index, using
+4, 6, 12 and 18 bytes. Only widths present in the group are queried.
+Compare the original matcher on every candidate. A matching bucket
+alone is insufficient. Merge the generic chain and the distinct buckets
+in original scan order, subject to the same cutoff for an earlier
+indexed keyword or suffix. As soon as any index exists, link every
+subsequent scan entry, including globs below their own activation count.
+A regression test covers the interval between 512 and 1,024 entries.
+
+The first useful tail at or above the threshold activates 4,096 buckets.
+At 32,768 scanned rules a single optional growth attempt can reduce
+collisions. Its additional 96 KiB of retained storage costs at most three
+bytes per scanned rule at that point. A failed allocation keeps the
+smaller table. Tests force relocation, initialization and growth failures,
+and verify every ID before and after a bucket split. See
+[the rule type experiments](../../tools/bench/results/rule-types/README.md).

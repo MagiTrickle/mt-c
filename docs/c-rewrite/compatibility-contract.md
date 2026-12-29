@@ -292,6 +292,10 @@ port verbatim). C-verify: DIFF corpus (see regex plan in
   API/subscription validation may reject earlier); no match timeout is set
   (regexp2 default = no timeout → catastrophic backtracking possible;
   document, do not replicate unboundedness — see decisions D-07).
+  In the C backend, PCRE2 remains authoritative. Large groups may skip
+  expressions with a provably incompatible literal ending. Patterns outside
+  the recognized syntax stay eligible for the full check. Non-ASCII names
+  and control bytes bypass this filter when regexes are present.
 - `subnet`/`subnet6`: never match domain names. They are expanded by
   `RuleSet.sync()` directly into ipset entries: value parsed as CIDR or
   bare IP (/32, /128); IPv4 in `subnet` only, IPv6 in `subnet6` only;

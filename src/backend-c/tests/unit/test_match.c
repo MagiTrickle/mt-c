@@ -457,6 +457,60 @@ TEST wildcard_tails_preserve_scan_order(void)
     PASS();
 }
 
+TEST regex_tails_preserve_scan_order(void)
+{
+    /* The first indexed regex can appear before the wildcard threshold.
+     * Every later pattern must be linked, including the generic chain. */
+    const char *types[] = {
+        "regex", "wildcard", "regex", "regex", "regex", "regex",
+        "regex", "regex", "regex", "regex", "regex", "regex", "regex",
+        "wildcard", "regex", "wildcard", "regex",
+    };
+    const char *rules[] = {
+        "^svc[0-9]+[.]example[.]com$", "is?*.different.test", "abc|other\\.host$",
+        "(^|\\.)host\\.test$", "(?:^|\\.)sub\\.domain$", "^kettle$",
+        "^\\d+x[.]test$", "^allow(*ACCEPT)blocked$", "(?m)^line\\.test$",
+        "^quoted\\Q.foo+bar\\E$", "^opt(ional)?\\.test$", "^longvalue[.]test$",
+        "(?i)^safe\\.test$", "*.example.com", "^is1abc\\.different\\.test$",
+        "*literal*", "^abc.*literal$",
+    };
+    const char *names[] = {
+        "", "svc1.example.com", "SVC42.EXAMPLE.COM", "svc2.example.com\n",
+        "svc.example.com", "is1abc.different.test", "is1xyz.different.test",
+        "abc", "other.host", "A.host.test", "SUB.domain", "X.sub.domain",
+        "host.test", "kettle", "\xe2\x84\xaa" "ettle", "12x.test", "allow",
+        "line.test\nmore", "quoted.foo+bar", "opt.test", "optional.test",
+        "longvalue.test", "SAFE.test", "abcliteral", "xxliteral", "miss.net",
+    };
+    size_t count = sizeof(rules) / sizeof(*rules);
+    ASSERT_EQ(count, sizeof(types) / sizeof(*types));
+    mt_matcher_t *m = mt_matcher_new();
+    ASSERT(m);
+    for (unsigned i = 0; i < 512; i++) {
+        ASSERT_EQ(MT_OK, mt_matcher_add(m, MT_RULE_WILDCARD, "unused*.invalid"));
+    }
+    for (size_t i = 0; i < count; i++) {
+        ASSERT_EQ(MT_OK, mt_matcher_add_rule(m, types[i], rules[i], (mt_id_t){{(uint8_t)(i + 1)}}));
+    }
+    for (unsigned pass = 0; pass < 2; pass++) {
+        if (pass) {
+            for (unsigned i = 0; i < 1024; i++) {
+                ASSERT_EQ(MT_OK, mt_matcher_add(m, MT_RULE_WILDCARD, "unused?*.test"));
+            }
+        }
+        for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
+            unsigned expected = 0;
+            for (size_t j = 0; j < count; j++) {
+                if (m1(types[j], rules[j], names[i])) { expected = (unsigned)j + 1; break; }
+            }
+            const mt_id_t *id = mt_matcher_find_rule(m, names[i]);
+            ASSERT_EQ(expected, id ? id->b[0] : 0);
+        }
+    }
+    mt_matcher_free(m);
+    PASS();
+}
+
 TEST wildcard_index_length_boundaries(void)
 {
     mt_matcher_t *m = mt_matcher_new();
@@ -507,6 +561,7 @@ int main(int argc, char **argv)
     RUN_TEST(keyword_boundaries_and_case_are_local_to_one_lookup);
     RUN_TEST(wildcard_index_preserves_scan_order);
     RUN_TEST(wildcard_tails_preserve_scan_order);
+    RUN_TEST(regex_tails_preserve_scan_order);
     RUN_TEST(wildcard_index_length_boundaries);
     RUN_TEST(regex_pcre2);
     RUN_TEST(regex_workspace_preserves_captures_between_different_rules);

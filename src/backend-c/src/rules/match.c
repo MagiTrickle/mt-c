@@ -26,7 +26,10 @@ typedef enum rule_kind {
 typedef struct compiled_rule {
     mt_id_t id;
     uint32_t next; /* one-based scan link, zero terminates a chain */
-    uint16_t after_star; /* offset after a single '*' between literals, else 0 */
+    union {
+        uint16_t after_star; /* offset after a single '*' between literals, else 0 */
+        uint16_t regex_bucket; /* optional suffix filter, zero keeps the full scan */
+    };
     /* The link fits in the original rule footprint on 32- and 64-bit targets. */
     uint8_t kind;
     bool compile_ok : 1;
@@ -270,7 +273,7 @@ static bool keyword_match(const compiled_rule_t *m, const char *domain,
 static bool rule_matches(const compiled_rule_t *m, regex_workspace_t *w,
                          const char *domain, size_t domain_len, char *folded)
 {
-    switch (m->kind) {
+    switch ((rule_kind_t)m->kind) {
     case RK_DOMAIN:
         return domain_len == m->rule_len &&
                memcmp(domain, m->rule, domain_len) == 0;
@@ -732,15 +735,19 @@ typedef struct namespace_list {
     mt_id_t id;
 } namespace_list_t;
 
-/* A glob ending in literal bytes must share them with the domain.
- * Use six bytes for shorter names and twelve where available. A single
- * short suffix makes a popular TLD dominate the candidate set, while a
- * single long suffix leaves too many short names on the generic chain. Fold
- * only the bucket key. Every candidate still goes through its complete
- * matcher, preserving both case modes and rejecting hash collisions.
- * Unclassified patterns share chain 0. Links are one-based scan positions
+/* A literal tail can rule out a glob or an end-anchored regex.
+ * Short keys cover short host names, longer ones discriminate names
+ * within a shared suffix. Hash only the widths used in this matcher.
+ * The actual matcher checks collisions and case sensitivity.
+ * Unclassified patterns share chain 0. Links are one-based positions
  * so that growing the vector never invalidates the chains. */
-enum { SHORT_TAIL = 6, LONG_TAIL = 12, TAIL_BUCKETS = 4096, TAIL_THRESHOLD = 1024 };
+enum {
+    SHORT_TAIL = 4, LONG_TAIL = 18, TAIL_BUCKETS = 16384, SMALL_TAIL_BUCKETS = 4096,
+    TAIL_THRESHOLD = 1024, REGEX_THRESHOLD = 512, TAIL_GROW_AT = 32768
+};
+static const uint8_t tail_widths[] = {SHORT_TAIL, 6, 12, LONG_TAIL};
+enum { N_WIDTHS = sizeof(tail_widths) / sizeof(tail_widths[0]) };
+_Static_assert(TAIL_BUCKETS <= UINT16_MAX, "regex bucket must fit in uint16_t");
 typedef struct scan_chain { uint32_t first, last; } scan_chain_t;
 
 static size_t tail_bucket(const char *s, size_t n, size_t tail)
@@ -753,8 +760,75 @@ static size_t tail_bucket(const char *s, size_t n, size_t tail)
     return 1 + (hash & (TAIL_BUCKETS - 1));
 }
 
-static size_t scan_bucket(const compiled_rule_t *r)
+static size_t index_tail(const char *s, size_t len, size_t literal, unsigned *widths)
 {
+    size_t i = N_WIDTHS - 1;
+    while (i && literal < tail_widths[i]) { i--; }
+    *widths |= 1u << i;
+    return tail_bucket(s, len, tail_widths[i]);
+}
+
+static bool label_byte(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '-' || c == '_';
+}
+
+/* Only recognize a small grammar with a provably mandatory final
+ * literal. Anything else, including general alternation, other modes,
+ * quoting and control verbs, stays on the full PCRE2 scan. */
+static uint16_t regex_tail_bucket(const char *p, unsigned *widths)
+{
+    /* The compile context already enables PCRE2_CASELESS. */
+    if (!strncmp(p, "(?i)", 4)) { p += 4; }
+    if (!strncmp(p, "(^|\\.)", 6)) { p += 6; }
+    else if (!strncmp(p, "(?:^|\\.)", 8)) { p += 8; }
+    char tail[LONG_TAIL];
+    size_t n = 0;
+    while (*p && *p != '$') {
+        char c = *p++;
+        if (c == '\\' && *p == '.') { c = *p++; }
+        else if (c == '[' && *p == '.' && p[1] == ']') { c = '.'; p += 2; }
+        else if (c == '[') {
+            const char *start = p;
+            while (label_byte((unsigned char)*p)) { p++; }
+            if (start == p || *p++ != ']') { return 0; }
+            n = 0;
+            continue;
+        } else if (c == '\\' && *p && strchr("dDwWsS", *p)) {
+            p++;
+            n = 0;
+            continue;
+        } else if (strchr("^.*+?", c)) {
+            n = 0;
+            continue;
+        } else if (!label_byte((unsigned char)c)) {
+            return 0;
+        }
+        if (n == LONG_TAIL) {
+            n--;
+            memmove(tail, tail + 1, n);
+        }
+        tail[n++] = c;
+    }
+    if (*p != '$' || p[1] || n < SHORT_TAIL) { return 0; }
+    return (uint16_t)index_tail(tail, n, n, widths);
+}
+
+static bool simple_subject(const char *domain, size_t len)
+{
+    /* A caseless Unicode match can change bytes. The dollar anchor
+     * can also match before a final newline. Use PCRE2 directly there. */
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)domain[i];
+        if (c < 32 || c >= 127) { return false; }
+    }
+    return true;
+}
+
+static size_t scan_bucket(const compiled_rule_t *r, unsigned *widths)
+{
+    if (r->kind == RK_REGEX) { return r->regex_bucket; }
     if (r->kind != RK_WILDCARD || r->rule_len < SHORT_TAIL ||
         (r->imported && strchr(r->rule, '\\'))) { return 0; }
     size_t n = 0;
@@ -764,40 +838,7 @@ static size_t scan_bucket(const compiled_rule_t *r)
         n++;
     }
     if (n < SHORT_TAIL) { return 0; }
-    return tail_bucket(r->rule, r->rule_len, n == LONG_TAIL ? LONG_TAIL : SHORT_TAIL);
-}
-
-static void link_rule(compiled_rule_t *rules, scan_chain_t *chain, size_t pos)
-{
-    uint32_t link = (uint32_t)(pos + 1);
-    if (chain->last) { rules[chain->last - 1].next = link; }
-    else { chain->first = link; }
-    chain->last = link;
-}
-
-static const mt_id_t *find_scan(const compiled_rule_t *rules, size_t count,
-                                const scan_chain_t *chains, regex_workspace_t *w,
-                                const char *domain, size_t len)
-{
-    if (!chains) { return scan_rules(rules, count, w, domain, len); }
-    char folded[KEYWORD_BUFFER];
-    folded[0] = '\0';
-    /* Merge by original scan position. Both suffix widths can hash to
-     * the same bucket, in which case visit that chain just once. */
-    uint32_t generic = chains[0].first;
-    uint32_t small = len < SHORT_TAIL ? 0 : chains[tail_bucket(domain, len, SHORT_TAIL)].first;
-    uint32_t large = len < LONG_TAIL ? 0 : chains[tail_bucket(domain, len, LONG_TAIL)].first;
-    if (large == small) { large = 0; }
-    while (generic || small || large) {
-        uint32_t *link = &generic;
-        if (small && (!*link || small < *link)) { link = &small; }
-        if (large && (!*link || large < *link)) { link = &large; }
-        if (*link > count) { break; }
-        const compiled_rule_t *r = &rules[*link - 1];
-        if (rule_matches(r, w, domain, len, folded)) { return &r->id; }
-        *link = r->next;
-    }
-    return NULL;
+    return index_tail(r->rule, r->rule_len, n, widths);
 }
 
 struct mt_matcher {
@@ -809,8 +850,75 @@ struct mt_matcher {
     compiled_rule_t *scan; /* imported keyword/glob, ordinary wildcard, regex */
     size_t n_scan, cap_scan;
     scan_chain_t *chains;
+    unsigned widths, bucket_mask;
     regex_workspace_t regex;
 };
+
+static size_t scan_slot(const mt_matcher_t *m, size_t bucket)
+{
+    return bucket ? 1 + ((bucket - 1) & m->bucket_mask) : 0;
+}
+
+static void link_rule(mt_matcher_t *m, size_t pos, size_t bucket)
+{
+    scan_chain_t *chain = &m->chains[scan_slot(m, bucket)];
+    uint32_t link = (uint32_t)(pos + 1);
+    m->scan[pos].next = 0;
+    if (chain->last) { m->scan[chain->last - 1].next = link; }
+    else { chain->first = link; }
+    chain->last = link;
+}
+
+static bool build_chains(mt_matcher_t *m, unsigned buckets)
+{
+    scan_chain_t *chains = calloc(buckets + 1, sizeof(*chains));
+    if (!chains) { return false; }
+    free(m->chains);
+    m->chains = chains;
+    m->bucket_mask = buckets - 1;
+    for (size_t i = 0; i < m->n_scan; i++) {
+        link_rule(m, i, scan_bucket(&m->scan[i], &m->widths));
+    }
+    return true;
+}
+
+static const mt_id_t *find_scan(mt_matcher_t *m, size_t count, const char *domain, size_t len)
+{
+    const scan_chain_t *chains = m->chains;
+    const compiled_rule_t *rules = m->scan;
+    regex_workspace_t *w = &m->regex;
+    if (!chains || (w->data && !simple_subject(domain, len))) {
+        return scan_rules(rules, count, w, domain, len);
+    }
+    char folded[KEYWORD_BUFFER];
+    folded[0] = '\0';
+    /* Merge the active chains in input order. Two widths can hash to
+     * the same bucket, so add each nonempty chain only once. */
+    uint32_t next[N_WIDTHS + 1];
+    size_t n = 0;
+    if (chains[0].first) { next[n++] = chains[0].first; }
+    for (size_t i = 0; i < N_WIDTHS && tail_widths[i] <= len; i++) {
+        if (!(m->widths & (1u << i))) { continue; }
+        size_t bucket = tail_bucket(domain, len, tail_widths[i]);
+        uint32_t pos = chains[scan_slot(m, bucket)].first;
+        if (!pos) { continue; }
+        size_t j = 0;
+        while (j < n && next[j] != pos) { j++; }
+        if (j == n) { next[n++] = pos; }
+    }
+    while (n) {
+        size_t first = 0;
+        for (size_t i = 1; i < n; i++) {
+            if (next[i] < next[first]) { first = i; }
+        }
+        if (next[first] > count) { break; }
+        const compiled_rule_t *r = &rules[next[first] - 1];
+        if (rule_matches(r, w, domain, len, folded)) { return &r->id; }
+        if (r->next) { next[first] = r->next; }
+        else { n--; next[first] = next[n]; }
+    }
+    return NULL;
+}
 
 mt_matcher_t *mt_matcher_new(void)
 {
@@ -885,21 +993,25 @@ mt_err_t mt_matcher_add_rule(mt_matcher_t *m, const char *type, const char *rule
     mt_err_t err = compile_rule(r, kind, rule, &m->regex);
     if (err != MT_OK) { return err; }
     r->id = id;
+    if (kind == RK_REGEX && r->compile_ok) {
+        r->regex_bucket = regex_tail_bucket(rule, &m->widths);
+    }
     /* Build lazily only for a group with many scanned patterns and
      * at least one usable tail. A larger-than-32-bit scan stays linear. */
     if (m->n_scan >= UINT32_MAX) {
         free(m->chains);
         m->chains = NULL;
-    } else if (m->n_scan >= TAIL_THRESHOLD) {
-        size_t bucket = scan_bucket(r);
-        if (!m->chains && bucket) {
-            m->chains = calloc(TAIL_BUCKETS + 1, sizeof(*m->chains));
-            if (!m->chains) { compiled_rule_clear(r); return MT_ERR_NOMEM; }
-            for (size_t i = 0; i < m->n_scan; i++) {
-                link_rule(m->scan, &m->chains[scan_bucket(&m->scan[i])], i);
-            }
+    } else if (m->chains || m->n_scan >= (kind == RK_REGEX ? REGEX_THRESHOLD : TAIL_THRESHOLD)) {
+        size_t bucket = scan_bucket(r, &m->widths);
+        if (!m->chains && bucket && !build_chains(m, SMALL_TAIL_BUCKETS)) {
+            compiled_rule_clear(r);
+            return MT_ERR_NOMEM;
         }
-        if (m->chains) { link_rule(m->scan, &m->chains[bucket], m->n_scan); }
+        /* Limit small groups to 32 KiB. Try the larger table once when
+         * its incremental allocation is at most three bytes per rule.
+         * If memory is tight the smaller table remains fully usable. */
+        if (m->chains && m->n_scan == TAIL_GROW_AT) { (void)build_chains(m, TAIL_BUCKETS); }
+        if (m->chains) { link_rule(m, m->n_scan, bucket); }
     }
     m->n_scan++;
     return MT_OK;
@@ -942,7 +1054,7 @@ const mt_id_t *mt_matcher_find_query(mt_matcher_t *m, mt_match_query_t *query)
         find_literals(&m->literals->imported, true, domain, query->length, &best);
     }
     size_t count = best.id ? best.rank.before : m->n_scan;
-    const mt_id_t *earlier = find_scan(m->scan, count, m->chains, &m->regex, domain, query->length);
+    const mt_id_t *earlier = find_scan(m, count, domain, query->length);
     return earlier ? earlier : best.id;
 }
 

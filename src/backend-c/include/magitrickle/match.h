@@ -17,9 +17,10 @@
  * mt_matcher_t is the per-group index (decisions D-12 consumer arrives in
  * Phase 4): exact domains in a hash table, namespaces in a reversed-label
  * trie, then local lists and wildcard/regex rules. Large groups index
- * simple wildcard suffixes and keywords, and filter general globs by
- * mandatory tails while preserving the original wildcard/regex order. The journal includes the first matching
- * suffix encountered from the root of the trie.
+ * simple wildcard suffixes and keywords. Mandatory literal endings can
+ * filter general globs and simple end-anchored regexes. Candidates retain
+ * their original order and run through their full matchers. The journal
+ * includes the first matching suffix encountered from the root of the trie.
  */
 #ifndef MAGITRICKLE_MATCH_H
 #define MAGITRICKLE_MATCH_H
