@@ -1,6 +1,7 @@
 /* One settings header and ordered binary rule tables inside a single gzip
  * member. IDs are byte strings. Never write native struct layout or pointers. */
 #include "rule_store.h"
+#include "rows.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -17,13 +18,7 @@ enum {
     MAX_ROWS = 2000000, MAX_FIELD = 1024 * 1024
 };
 
-/* Append only. Code zero carries a literal type, including unknown types. */
-static const char *const types[] = {
-    NULL, MT_RULE_DOMAIN, MT_RULE_NAMESPACE, MT_RULE_WILDCARD, MT_RULE_REGEX,
-    MT_RULE_SUBNET, MT_RULE_SUBNET6, MT_RULE_DOMAIN_LIST, MT_RULE_NAMESPACE_LIST
-};
-#define N_TYPES (sizeof(types) / sizeof(types[0]))
-_Static_assert(N_TYPES <= TYPE_MASK + 1, "rule type code overflow");
+_Static_assert(MT_ROW_TYPES <= TYPE_MASK + 1, "rule type code overflow");
 _Static_assert(sizeof(((mt_id_t *)0)->b) == 4, "the storage format uses four-byte IDs");
 
 static void store32(unsigned char *p, uint32_t n)
@@ -120,16 +115,11 @@ static mt_err_t put_panel(writer_t *w, unsigned char tag, mt_id_t id, size_t cou
 static mt_err_t put_row(writer_t *w, mt_id_t id, bool enable, const char *name,
                         const char *type, const char *rule)
 {
-    size_t bytes = (name ? strlen(name) + 1 : 0) + (type ? strlen(type) : 0) +
-                   (rule ? strlen(rule) : 0) + 2;
+    unsigned char code = type ? mt_row_type_code(type) : 0;
+    size_t bytes = (name && *name ? strlen(name) + 1 : 0) +
+                   (code ? 0 : (type ? strlen(type) : 0) + 1) + (rule ? strlen(rule) : 0) + 1;
     mt_err_t err = charge(&w->model, bytes);
     if (err != MT_OK) { return err; }
-    unsigned char code = 0;
-    if (type) {
-        for (unsigned char i = 1; i < N_TYPES; i++) {
-            if (!strcmp(types[i], type)) { code = i; break; }
-        }
-    }
     unsigned char buf[5];
     memcpy(buf, id.b, 4);
     buf[4] = (unsigned char)(code | (enable ? ENABLED : 0) | (name && *name ? HAS_NAME : 0));
@@ -247,14 +237,14 @@ static mt_err_t get_row(store_reader_t *r, mt_group_t *g, mt_subscription_t *s)
     mt_err_t err = get_bytes(r, buf, sizeof(buf));
     if (err != MT_OK) { return err; }
     unsigned code = buf[4] & TYPE_MASK;
-    if (code >= N_TYPES || (s && (buf[4] & HAS_NAME))) { return MT_ERR_PROTO; }
-    const char *name = "", *type = types[code], *rule = NULL;
+    if (code >= MT_ROW_TYPES || (s && (buf[4] & HAS_NAME))) { return MT_ERR_PROTO; }
+    const char *name = "", *type = mt_row_types[code], *rule = NULL;
     if (buf[4] & HAS_NAME) { err = get_text(r, &r->name, &name); }
     if (err == MT_OK && !code) { err = get_text(r, &r->type, &type); }
     if (err == MT_OK) { err = get_text(r, &r->rule, &rule); }
     if (err == MT_OK) {
-        size_t bytes = (g ? ((buf[4] & HAS_NAME) ? r->name.len : 1) : 0) +
-                       (code ? strlen(type) + 1 : r->type.len) + r->rule.len;
+        size_t bytes = ((buf[4] & HAS_NAME) ? r->name.len : 0) +
+                       (code ? 0 : r->type.len) + r->rule.len;
         err = charge(&r->model, bytes);
     }
     if (err != MT_OK) { return err; }
@@ -266,13 +256,11 @@ static mt_err_t get_row(store_reader_t *r, mt_group_t *g, mt_subscription_t *s)
         err = mt_group_add_rule(g, row);
         if (err != MT_OK) { mt_rule_free(row); }
     } else {
-        mt_sub_rule_t *row = mt_sub_rule_new();
+        mt_sub_rule_t *row = mt_cached_rule_new(type, rule);
         if (!row) { return MT_ERR_NOMEM; }
         memcpy(row->id.b, buf, 4);
         row->enable = (buf[4] & ENABLED) != 0;
-        err = mt_strset(&row->type, type);
-        if (err == MT_OK) { err = mt_strset(&row->rule, rule); }
-        if (err == MT_OK) { err = mt_subscription_add_rule(s, row); }
+        err = mt_subscription_add_rule(s, row);
         if (err != MT_OK) { mt_sub_rule_free(row); }
     }
     return err;
@@ -284,7 +272,7 @@ static mt_err_t get_panel(store_reader_t *r, mt_group_t *g, mt_subscription_t *s
     mt_err_t err = get_bytes(r, buf, sizeof(buf));
     if (err != MT_OK) { return err; }
     mt_id_t owner = g ? g->id : s->id;
-    if (buf[0] != (g ? 'G' : 'S') || memcmp(buf + 1, owner.b, 4)) { return MT_ERR_PROTO; }
+    if (buf[0] != (g ? 'G' : 'S') || memcmp(buf + 1, owner.b, 4) != 0) { return MT_ERR_PROTO; }
     uint32_t count = load32(buf + 5);
     err = charge_panel(&r->model, g != NULL, count);
     if (err != MT_OK) { return err; }
@@ -330,7 +318,7 @@ mt_err_t mt_store_read(FILE *file, mt_store_header_fn parse, void *ctx)
 {
     unsigned char magic[sizeof(MT_STORE_MAGIC) - 1];
     if (fread(magic, 1, sizeof(magic), file) != sizeof(magic) ||
-        memcmp(magic, MT_STORE_MAGIC, sizeof(magic))) {
+        memcmp(magic, MT_STORE_MAGIC, sizeof(magic)) != 0) {
         return ferror(file) ? MT_ERR_IO : MT_ERR_PROTO;
     }
     store_reader_t *r = calloc(1, sizeof(*r));

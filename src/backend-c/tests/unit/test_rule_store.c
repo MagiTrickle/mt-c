@@ -166,6 +166,48 @@ TEST compact_roundtrip_preserves_order_ids_flags_and_override_semantics(void)
     PASS();
 }
 
+TEST compact_cache_detaches_only_changed_rows(void)
+{
+    static const char text[] =
+        "configVersion: 0.8\n"
+        "subscriptions:\n"
+        "- id: '98765432'\n  overrides: []\n  rules:\n"
+        "  - {id: '12345678', type: domain, rule: 'DOMAIN,one.test', enable: true}\n"
+        "  - {id: '11223344', type: domain, rule: 'DOMAIN,two.test', enable: true}\n";
+    char dir[] = "/tmp/mt-store-XXXXXX", path[128];
+    ASSERT(mkdtemp(dir));
+    snprintf(path, sizeof(path), "%s/config.yaml", dir);
+    mt_config_t cfg;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, mt_config_load_buffer(&cfg, text, strlen(text)));
+    ASSERT_EQ(MT_OK, mt_config_export_file(&cfg, MT_CONFIG_VERSION, path, MT_CONFIG_COMPACT));
+    mt_config_clear(&cfg);
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, mt_config_load_file(&cfg, path));
+    mt_subscription_t *src = cfg.subscriptions[0], *copy = mt_subscription_new();
+    ASSERT(copy);
+    ASSERT(src->rules[0]->inline_fields && src->rules[1]->inline_fields);
+    ASSERT(src->rules[0]->type == src->rules[1]->type);
+    ASSERT_EQ(MT_OK, mt_subscription_share_rules(copy, src));
+    ASSERT_EQ(MT_OK, mt_subscription_override_set(copy, "DOMAIN,one.test", "namespace", 0));
+    ASSERT_EQ(MT_OK, mt_subscription_restore_cached_rules(copy));
+    ASSERT(src->rules[0] != copy->rules[0]);
+    ASSERT(src->rules[1] == copy->rules[1]);
+    ASSERT_STR_EQ("domain", src->rules[0]->type);
+    ASSERT(src->rules[0]->enable);
+    ASSERT(!copy->rules[0]->inline_fields && !copy->rules[0]->enable);
+    ASSERT_STR_EQ("namespace", copy->rules[0]->type);
+    mt_config_clear(&cfg);
+    ASSERT_EQ(MT_OK, mt_sub_rule_detach(&copy->rules[1]));
+    ASSERT(!copy->rules[1]->inline_fields);
+    ASSERT_EQ(MT_OK, mt_strset(&copy->rules[1]->type, "wildcard"));
+    ASSERT_STR_EQ("DOMAIN,two.test", copy->rules[1]->rule);
+    mt_subscription_free(copy);
+    ASSERT_EQ(0, unlink(path));
+    ASSERT_EQ(0, rmdir(dir));
+    PASS();
+}
+
 TEST compact_large_fields_truncation_and_failed_save_preserve_original(void)
 {
     char dir[] = "/tmp/mt-store-XXXXXX", path[128];
@@ -228,6 +270,7 @@ int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(compact_retains_profiles_hosts_and_platform_settings);
+    RUN_TEST(compact_cache_detaches_only_changed_rows);
     RUN_TEST(compact_roundtrip_preserves_order_ids_flags_and_override_semantics);
     RUN_TEST(compact_large_fields_truncation_and_failed_save_preserve_original);
     GREATEST_MAIN_END();

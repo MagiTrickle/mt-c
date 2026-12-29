@@ -47,24 +47,53 @@ mt_rule_t *mt_rule_new(void)
     return calloc(1, sizeof(mt_rule_t));
 }
 
+char *const mt_row_types[MT_ROW_TYPES] = {
+    NULL, MT_RULE_DOMAIN, MT_RULE_NAMESPACE, MT_RULE_WILDCARD, MT_RULE_REGEX,
+    MT_RULE_SUBNET, MT_RULE_SUBNET6, MT_RULE_DOMAIN_LIST, MT_RULE_NAMESPACE_LIST
+};
+
+unsigned char mt_row_type_code(const char *type)
+{
+    for (size_t i = 1; i < MT_ROW_TYPES; i++) {
+        if (type == mt_row_types[i] || !strcmp(type, mt_row_types[i])) { return (unsigned char)i; }
+    }
+    return 0;
+}
+
+typedef struct {
+    char *name, *type, *text;
+} row_fields_t;
+
+/* Allocate the model and its private strings together. Most rows have
+ * no name and use one of the built-in types. Only their source text
+ * needs storage. An empty name can use the final NUL of the source. */
+static void *new_row(size_t base, const char *name, const char *type, const char *text,
+                     row_fields_t *fields)
+{
+    char *known = mt_row_types[mt_row_type_code(type)];
+    size_t texts = strlen(text) + 1;
+    size_t names = *name ? strlen(name) + 1 : 0;
+    size_t types = known ? 0 : strlen(type) + 1;
+    if (texts > SIZE_MAX - base || names > SIZE_MAX - base - texts ||
+        types > SIZE_MAX - base - texts - names) { return NULL; }
+    char *row = malloc(base + texts + names + types);
+    if (!row) { return NULL; }
+    fields->text = row + base;
+    memcpy(fields->text, text, texts);
+    fields->name = fields->text + texts - (names ? 0 : 1);
+    if (names) { memcpy(fields->name, name, names); }
+    fields->type = known ? known : fields->text + texts + names;
+    if (types) { memcpy(fields->type, type, types); }
+    return row;
+}
+
 mt_rule_t *mt_rule_new_fields(const char *name, const char *type, const char *text)
 {
-    size_t names = strlen(name) + 1, types = strlen(type) + 1, texts = strlen(text) + 1;
-    size_t total = sizeof(mt_rule_t);
-    if (names > SIZE_MAX - total) { return NULL; }
-    total += names;
-    if (types > SIZE_MAX - total) { return NULL; }
-    total += types;
-    if (texts > SIZE_MAX - total) { return NULL; }
-    mt_rule_t *r = malloc(total + texts);
-    if (!r) { return NULL; }
-    *r = (mt_rule_t){.inline_fields = true};
-    r->name = (char *)(r + 1);
-    r->type = r->name + names;
-    r->rule = r->type + types;
-    memcpy(r->name, name, names);
-    memcpy(r->type, type, types);
-    memcpy(r->rule, text, texts);
+    row_fields_t f;
+    mt_rule_t *r = new_row(sizeof(*r), name, type, text, &f);
+    if (r) {
+        *r = (mt_rule_t){.inline_fields = true, .name = f.name, .type = f.type, .rule = f.text};
+    }
     return r;
 }
 
@@ -236,21 +265,33 @@ mt_sub_rule_t *mt_sub_rule_new(void)
     return calloc(1, sizeof(mt_sub_rule_t));
 }
 
+mt_sub_rule_t *mt_cached_rule_new(const char *type, const char *text)
+{
+    row_fields_t f;
+    mt_sub_rule_t *r = new_row(sizeof(*r), "", type, text, &f);
+    if (r) {
+        *r = (mt_sub_rule_t){.inline_fields = true, .type = f.type, .rule = f.text};
+    }
+    return r;
+}
+
 void mt_sub_rule_free(mt_sub_rule_t *r)
 {
     if (r == NULL) {
         return;
     }
     if (r->extra_refs) { r->extra_refs--; return; }
-    free(r->rule);
-    free(r->type);
+    if (!r->inline_fields) {
+        free(r->rule);
+        free(r->type);
+    }
     free(r);
 }
 
 mt_err_t mt_sub_rule_detach(mt_sub_rule_t **slot)
 {
     mt_sub_rule_t *old = *slot;
-    if (!old->extra_refs) { return MT_OK; }
+    if (!old->extra_refs && !old->inline_fields) { return MT_OK; }
     mt_sub_rule_t *copy = malloc(sizeof(*copy));
     if (!copy) { return MT_ERR_NOMEM; }
     *copy = (mt_sub_rule_t){.id = old->id, .enable = old->enable};
@@ -476,10 +517,11 @@ mt_err_t mt_subscription_restore_cached_rules(mt_subscription_t *sub)
     for (size_t i = 0; i < sub->n_rules; i++) {
         mt_sub_rule_t *rule = sub->rules[i];
         if (!rule || !rule->rule || !*rule->rule) { continue; }
+        const char *type = mt_sub_detect_type(rule->rule);
+        if (rule->enable && rule->type && strcmp(rule->type, type) == 0) { continue; }
         mt_err_t detach = mt_sub_rule_detach(&sub->rules[i]);
         if (detach != MT_OK) { return detach; }
         rule = sub->rules[i];
-        const char *type = mt_sub_detect_type(rule->rule);
         if (!rule->type || strcmp(rule->type, type) != 0) {
             mt_err_t err = mt_strset(&rule->type, type);
             if (err != MT_OK) { return err; }

@@ -46,7 +46,7 @@
 typedef struct mt_rule {
     mt_id_t id;
     bool enable;
-    bool inline_fields; /* immutable strings follow this struct */
+    bool inline_fields; /* immutable fields stored inline or interned */
     uint16_t extra_refs; /* loop-owned, never serialized */
     char *name;
     char *type;
@@ -87,6 +87,7 @@ typedef struct mt_sub_rule {
     char *rule;
     char *type;
     bool enable;
+    bool inline_fields; /* persisted cache rows detach before mutation */
     uint16_t extra_refs; /* loop-owned once published */
 } mt_sub_rule_t;
 
@@ -206,8 +207,8 @@ typedef struct mt_config {
 } mt_config_t;
 
 mt_rule_t *mt_rule_new(void);
-/* Group rules are replaced as a unit. The returned row owns a copy of
- * each string in the same allocation. Do not assign fields via mt_strset. */
+/* Group rules are replaced as a unit. All fields are immutable, either
+ * inline or shared constants. Do not assign fields via mt_strset. */
 mt_rule_t *mt_rule_new_fields(const char *name, const char *type, const char *text);
 bool mt_rule_is_local_list(const char *type);
 /* Resolve a local list on a fresh user rule. A borrowed previous rule
