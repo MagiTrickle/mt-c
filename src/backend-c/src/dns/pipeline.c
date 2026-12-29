@@ -11,6 +11,7 @@ struct mt_dns_pipeline {
     mt_match_sink_cb sink;
     void *sink_ud;
     mt_ruleset_snapshot_t *snapshot; /* owned; loop-thread only (D-17) */
+    uint64_t snapshot_generation;
 #ifdef MT_ENTWARE_KN
     bool service_hints;
 #endif
@@ -118,7 +119,13 @@ void mt_dns_pipeline_set_snapshot(mt_dns_pipeline_t *p,
 {
     mt_ruleset_snapshot_t *old = p->snapshot;
     p->snapshot = snap;
+    if (++p->snapshot_generation == 0) { p->snapshot_generation++; }
     mt_ruleset_snapshot_free(old);
+}
+
+uint64_t mt_dns_pipeline_snapshot_generation(const mt_dns_pipeline_t *p)
+{
+    return p && p->snapshot ? p->snapshot_generation : 0;
 }
 
 bool mt_dns_pipeline_match_name(const mt_dns_pipeline_t *p, const char *domain,

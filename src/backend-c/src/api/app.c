@@ -48,6 +48,7 @@ struct mt_app {
     mt_ipt_t *ipt6;
     mt_rtnl_t *rtnl;
     mt_dns_pipeline_t *pipeline;
+    uint64_t published_generation;
     uint32_t start_idx;
     bool running;
     uint64_t next_sub_revision;
@@ -204,6 +205,37 @@ static bool same_group(const mt_group_t *a, const mt_group_t *b) {
     return true;
 }
 
+/* Compare the complete inputs used by mt_ruleset_snapshot_build. Group order
+ * resolves ties. A local list may have new content under its old file name.
+ * Matching fields alone are insufficient if an earlier publication failed
+ * or the pipeline was cleared independently. */
+static bool can_reuse_snapshot(const mt_app_t *app, const mt_config_t *next) {
+    const mt_config_t *old = app->cfg;
+    if (!app->published_generation ||
+        app->published_generation != mt_dns_pipeline_snapshot_generation(app->pipeline) ||
+        old->n_groups != next->n_groups || old->n_subscriptions != next->n_subscriptions) {
+        return false;
+    }
+    for (size_t i = 0; i < next->n_groups; i++) {
+        const mt_group_t *a = old->groups[i], *b = next->groups[i];
+        if (mt_group_routing_order(a) != mt_group_routing_order(b) || !same_group(a, b)) {
+            return false;
+        }
+    }
+    for (size_t i = 0; i < next->n_subscriptions; i++) {
+        const mt_subscription_t *a = old->subscriptions[i], *b = next->subscriptions[i];
+        if (!mt_id_equal(a->id, b->id) || !same_text(a->name, b->name) ||
+            a->priority != b->priority || mt_sub_runtime_enabled(a) != mt_sub_runtime_enabled(b) ||
+            !same_subscription_rows(a, b)) { return false; }
+    }
+    return true;
+}
+
+static void publish_snapshot(mt_app_t *app, mt_ruleset_snapshot_t *snapshot) {
+    mt_dns_pipeline_set_snapshot(app->pipeline, snapshot);
+    app->published_generation = mt_dns_pipeline_snapshot_generation(app->pipeline);
+}
+
 static void free_subscription_rulesets(mt_app_t *app) {
     for (size_t i = 0; i < app->n_sub_rulesets; i++) {
         mt_ruleset_disable(app->sub_rulesets[i]);
@@ -331,11 +363,14 @@ static mt_err_t rebuild_subscription_rulesets_inner(mt_app_t *app, const mt_subs
  * immutable matcher before any kernel work, then publish only after apply.
  * Allocation failure cannot leave new sets behind an old DNS snapshot. */
 static mt_err_t rebuild_subscription_rulesets(mt_app_t *app, const mt_subscription_t *only) {
+    /* The caller staged the model in place. A failed rollback must leave
+     * reuse disabled until the next successful publication. */
+    app->published_generation = 0;
     mt_ruleset_snapshot_t *snapshot = app->pipeline ? mt_ruleset_snapshot_build(app->cfg) : NULL;
     if (app->pipeline && !snapshot) { return MT_ERR_NOMEM; }
     mt_err_t err = rebuild_subscription_rulesets_inner(app, only);
     if (err == MT_OK && snapshot) {
-        mt_dns_pipeline_set_snapshot(app->pipeline, snapshot); snapshot = NULL;
+        publish_snapshot(app, snapshot); snapshot = NULL;
     }
     mt_ruleset_snapshot_free(snapshot);
     return err;
@@ -347,10 +382,12 @@ static void republish_or_log(mt_app_t *app) {
 }
 
 mt_err_t mt_app_republish_dns_snapshot(mt_app_t *app) {
+    /* This path can follow an in-place mutation that already took effect. */
+    app->published_generation = 0;
     if (!app->pipeline) { return MT_OK; }
     mt_ruleset_snapshot_t *snap = mt_ruleset_snapshot_build(app->cfg);
     if (!snap) { return MT_ERR_NOMEM; }
-    mt_dns_pipeline_set_snapshot(app->pipeline, snap);
+    publish_snapshot(app, snap);
     return MT_OK;
 }
 
@@ -378,6 +415,9 @@ mt_app_t *mt_app_create(const mt_app_deps_t *deps) {
     app->ipt6 = deps->ipt6;
     app->rtnl = deps->rtnl;
     app->pipeline = deps->pipeline;
+    if (deps->pipeline_prepared) {
+        app->published_generation = mt_dns_pipeline_snapshot_generation(app->pipeline);
+    }
     app->start_idx = deps->start_idx;
     app->port_remap = deps->port_remap;
 
@@ -588,7 +628,7 @@ mt_err_t mt_app_replace_groups(mt_app_t *app, mt_group_t **groups, size_t n) {
     app->rulesets = next; next = NULL; app->n_rulesets = n; app->cap_rulesets = n;
     app->cfg->groups = replacement.groups; app->cfg->n_groups = n;
     replacement.groups = NULL; replacement.n_groups = 0;
-    if (snapshot) { mt_dns_pipeline_set_snapshot(app->pipeline, snapshot); snapshot = NULL; }
+    if (snapshot) { publish_snapshot(app, snapshot); snapshot = NULL; }
 
 done:
     if (err != MT_OK && touched) {
@@ -675,7 +715,7 @@ static mt_err_t mt_app_add_group_unlocked(mt_app_t *app, mt_group_t *group) {
         mt_config_remove_group_by_index(app->cfg, group_idx);
         return err;
     }
-    if (snapshot) { mt_dns_pipeline_set_snapshot(app->pipeline, snapshot); }
+    if (snapshot) { publish_snapshot(app, snapshot); }
     return MT_OK;
 }
 
@@ -781,7 +821,7 @@ static mt_err_t apply_group_contents(mt_app_t *app, mt_ruleset_t *rs, mt_group_t
     }
     if (err == MT_OK) {
         live->rules_revision = 0;
-        if (snapshot) { mt_dns_pipeline_set_snapshot(app->pipeline, snapshot); snapshot = NULL; }
+        if (snapshot) { publish_snapshot(app, snapshot); snapshot = NULL; }
     }
     mt_ruleset_snapshot_free(snapshot);
     return err;
@@ -834,7 +874,7 @@ mt_err_t mt_app_delete_group(mt_app_t *app, mt_ruleset_t *rs) {
     }
     if (err == MT_OK) {
         unlink_group(app, index);
-        if (snapshot) { mt_dns_pipeline_set_snapshot(app->pipeline, snapshot); }
+        if (snapshot) { publish_snapshot(app, snapshot); }
     } else {
         mt_ruleset_snapshot_free(snapshot);
     }
@@ -1562,7 +1602,7 @@ mt_err_t mt_app_apply_config(mt_app_t *app, mt_config_t *candidate,
         }
         if (!subs[i]) { err = MT_ERR_NOMEM; goto done; }
     }
-    if (app->pipeline) {
+    if (app->pipeline && !can_reuse_snapshot(app, &next)) {
         snapshot = mt_ruleset_snapshot_build(&next);
         if (!snapshot) { err = MT_ERR_NOMEM; goto done; }
     }
@@ -1635,7 +1675,7 @@ mt_err_t mt_app_apply_config(mt_app_t *app, mt_config_t *candidate,
     if (app->pipeline) {
         uint32_t ttl = (uint32_t)(app->cfg->app.netfilter.ipset.additional_ttl / MT_DURATION_SEC);
         mt_dns_pipeline_set_additional_ttl(app->pipeline, ttl);
-        mt_dns_pipeline_set_snapshot(app->pipeline, snapshot); snapshot = NULL;
+        if (snapshot) { publish_snapshot(app, snapshot); snapshot = NULL; }
     }
     mt_config_clear(&old);
     swapped = false; touched = false;

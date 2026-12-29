@@ -404,9 +404,85 @@ TEST content_apply_holds_app_mutex_and_publishes_only_after_success(void) {
     fixture_clear(&f); PASS();
 }
 
+static const char reload_text[] =
+    "configVersion: 0.8\n"
+    "groups:\n"
+    "- {id: aabbccdd, name: Group, enable: true, interface: blackhole, rules: ["
+    "{id: '12345678', type: domain, rule: one.test, enable: true}]}\n"
+    "subscriptions:\n"
+    "- {id: '11223344', name: Sub, enable: true, interface: blackhole, overrides: [], rules: ["
+    "{id: '87654321', type: domain, rule: 'DOMAIN,two.test', enable: true}]}\n";
+
+static mt_err_t reload_candidate(mt_config_t *cfg) {
+    mt_err_t err = mt_config_init_defaults(cfg);
+    return err == MT_OK ? mt_config_load_buffer(cfg, reload_text, strlen(reload_text)) : err;
+}
+
+TEST reload_reuses_only_a_current_and_equivalent_snapshot(void) {
+    mt_config_t cfg, next;
+    ASSERT_EQ(MT_OK, reload_candidate(&cfg));
+    mt_cache_t *cache = mt_cache_create(0); ASSERT(cache);
+    mt_dns_pipeline_t *p = mt_dns_pipeline_create(cache, 0, NULL, NULL); ASSERT(p);
+    ASSERT_EQ(0u, mt_dns_pipeline_snapshot_generation(p));
+    mt_dns_pipeline_set_snapshot(p, mt_ruleset_snapshot_build(&cfg));
+    uint64_t original = mt_dns_pipeline_snapshot_generation(p);
+    ASSERT(original != 0);
+    mt_app_deps_t deps = {.cfg = &cfg, .cache = cache, .pipeline = p, .pipeline_prepared = true};
+    mt_app_t *app = mt_app_create(&deps); ASSERT(app);
+    ASSERT_EQ(MT_OK, reload_candidate(&next));
+    next.app.netfilter.ipset.additional_ttl = 17 * MT_DURATION_SEC;
+    fail_snapshot = true;
+    ASSERT_EQ(MT_OK, mt_app_apply_config(app, &next, NULL, NULL));
+    ASSERT_EQ(original, mt_dns_pipeline_snapshot_generation(p));
+    mt_id_t owner, rule;
+    ASSERT(mt_dns_pipeline_match_name(p, "one.test", &owner, &rule));
+    ASSERT(mt_id_equal(rule, cfg.groups[0]->rules[0]->id));
+    ASSERT(mt_dns_pipeline_match_name(p, "two.test", &owner, &rule));
+    ASSERT(mt_id_equal(rule, cfg.subscriptions[0]->rules[0]->id));
+    ASSERT_EQ(MT_OK, reload_candidate(&next));
+    ASSERT(mt_app_apply_config(app, &next, "/dev/null/config", "0.8") != MT_OK);
+    ASSERT_EQ(original, mt_dns_pipeline_snapshot_generation(p));
+    ASSERT_EQ(17 * MT_DURATION_SEC, cfg.app.netfilter.ipset.additional_ttl);
+    ASSERT(mt_dns_pipeline_match_name(p, "one.test", &owner, &rule));
+    ASSERT_EQ(MT_OK, reload_candidate(&next));
+    next.groups[0]->rules[0]->id.b[0]++;
+    ASSERT_EQ(MT_ERR_NOMEM, mt_app_apply_config(app, &next, NULL, NULL));
+    ASSERT_EQ(MT_OK, reload_candidate(&next));
+    next.subscriptions[0]->rules[0]->enable = false;
+    ASSERT_EQ(MT_ERR_NOMEM, mt_app_apply_config(app, &next, NULL, NULL));
+    ASSERT_EQ(original, mt_dns_pipeline_snapshot_generation(p));
+    ASSERT(mt_dns_pipeline_match_name(p, "two.test", &owner, &rule));
+    /* In-place updates can fail after the live model has changed. The next
+     * full apply must rebuild even if that model equals the incoming text. */
+    ASSERT_EQ(MT_ERR_NOMEM, mt_app_republish_dns_snapshot(app));
+    ASSERT_EQ(MT_OK, reload_candidate(&next));
+    ASSERT_EQ(MT_ERR_NOMEM, mt_app_apply_config(app, &next, NULL, NULL));
+    fail_snapshot = false;
+    ASSERT_EQ(MT_OK, reload_candidate(&next));
+    ASSERT_EQ(MT_OK, mt_app_apply_config(app, &next, NULL, NULL));
+    ASSERT(original != mt_dns_pipeline_snapshot_generation(p));
+    /* External publication and clear also invalidate the cached generation. */
+    mt_config_t empty;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&empty));
+    mt_dns_pipeline_set_snapshot(p, mt_ruleset_snapshot_build(&empty));
+    mt_config_clear(&empty);
+    ASSERT(!mt_dns_pipeline_match_name(p, "one.test", &owner, &rule));
+    ASSERT_EQ(MT_OK, reload_candidate(&next));
+    ASSERT_EQ(MT_OK, mt_app_apply_config(app, &next, NULL, NULL));
+    ASSERT(mt_dns_pipeline_match_name(p, "one.test", &owner, &rule));
+    mt_dns_pipeline_set_snapshot(p, NULL);
+    ASSERT_EQ(0u, mt_dns_pipeline_snapshot_generation(p));
+    ASSERT_EQ(MT_OK, reload_candidate(&next));
+    ASSERT_EQ(MT_OK, mt_app_apply_config(app, &next, NULL, NULL));
+    ASSERT(mt_dns_pipeline_match_name(p, "two.test", &owner, &rule));
+    mt_app_destroy(app); mt_dns_pipeline_destroy(p); mt_cache_destroy(cache);
+    mt_config_clear(&cfg); PASS();
+}
+
 GREATEST_MAIN_DEFS();
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
+    RUN_TEST(reload_reuses_only_a_current_and_equivalent_snapshot);
     RUN_TEST(subscription_snapshot_failure_happens_before_kernel_or_model_apply);
     RUN_TEST(failed_removal_restores_the_original_subscription_order);
     RUN_TEST(content_apply_holds_app_mutex_and_publishes_only_after_success);
