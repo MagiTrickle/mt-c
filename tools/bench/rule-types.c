@@ -7,6 +7,7 @@
 #include <time.h>
 #include <zlib.h>
 
+#include "magitrickle/app.h"
 #include "magitrickle/rulesnap.h"
 #include "magitrickle/rules_json.h"
 #include "magitrickle/yamlio.h"
@@ -102,6 +103,53 @@ static void expand_group(mt_config_t *cfg, const char *target)
     }
 }
 
+/* Transfer the same live snapshot to the production reload path. This
+ * exercises configuration and DNS without installing any kernel routes. */
+static void check_reload(mt_config_t *cfg, mt_ruleset_snapshot_t *snap, const char *config,
+                         const char *cases_path, size_t rows, unsigned hits, unsigned misses)
+{
+    mt_cache_t *cache = mt_cache_create(0);
+    CHECK(cache);
+    mt_dns_pipeline_t *pipeline = mt_dns_pipeline_create(cache, 0, NULL, NULL);
+    CHECK(pipeline);
+    mt_dns_pipeline_set_snapshot(pipeline, snap);
+    mt_app_deps_t deps = {.cfg = cfg, .cache = cache, .pipeline = pipeline, .pipeline_prepared = true};
+    mt_app_t *app = mt_app_create(&deps);
+    CHECK(app);
+    long before = peak_kib();
+    uint64_t start = cpu_ns();
+    mt_err_t err = mt_app_reload_config(app, config);
+    uint64_t elapsed = cpu_ns() - start;
+    if (err != MT_OK) { fprintf(stderr, "reload: %s\n", mt_err_str(err)); }
+    CHECK(err == MT_OK);
+    CHECK(cfg->n_groups + cfg->n_subscriptions == 1);
+    CHECK((cfg->n_groups ? cfg->groups[0]->n_rules : cfg->subscriptions[0]->n_rules) == rows);
+    FILE *f = fopen(cases_path, "r");
+    CHECK(f);
+    unsigned seen = 0, absent = 0;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, "4 ", 2) || !strncmp(line, "6 ", 2)) { continue; }
+        char expected[MT_ID_STR_LEN], name[254], extra;
+        CHECK(sscanf(line, "%8s %253s %c", expected, name, &extra) == 2);
+        char actual[MT_ID_STR_LEN] = "-";
+        mt_id_t owner, id;
+        if (mt_dns_pipeline_match_name(pipeline, name, &owner, &id)) {
+            CHECK(mt_id_equal(owner, cfg->n_groups ? cfg->groups[0]->id : cfg->subscriptions[0]->id));
+            mt_id_format(id, actual);
+            seen++;
+        } else { absent++; }
+        CHECK(!strcmp(actual, expected));
+    }
+    CHECK(feof(f) && fclose(f) == 0 && seen == hits && absent == misses);
+    printf("{\"rows\":%zu,\"hits\":%u,\"misses\":%u,\"before_peak_kib\":%ld,"
+           "\"reload_peak_kib\":%ld,\"reload_ns\":%" PRIu64 "}\n",
+           rows, hits, misses, before, peak_kib(), elapsed);
+    mt_app_destroy(app);
+    mt_dns_pipeline_destroy(pipeline);
+    mt_cache_destroy(cache);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 3 && argc != 4) {
@@ -177,6 +225,12 @@ int main(int argc, char **argv)
     }
     if (repeat) { fprintf(stderr, "end queries\n"); }
     CHECK(feof(cases) && fclose(cases) == 0 && misses);
+    if (getenv("BENCH_RELOAD")) {
+        CHECK(argc == 3 && !generate);
+        check_reload(&cfg, snap, argv[1], argv[2], rows, hits, misses);
+        mt_config_clear(&cfg);
+        return 0;
+    }
     long peak = peak_kib();
     size_t bytes = 0;
     unsigned long checksum = 0;
