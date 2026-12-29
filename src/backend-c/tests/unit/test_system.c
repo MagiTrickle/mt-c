@@ -456,6 +456,10 @@ TEST config_snapshot_is_read_only_and_includes_live_settings(void) {
 TEST config_apply_rejects_stale_preview_and_commits_valid_settings(void) {
     harness_t *h = harness_start(true);
     ASSERT(h != NULL);
+    /* The NFQUEUE mode string and the nfqueue options map are distinct
+     * fields. Both have to survive the snapshot and the apply round trip. */
+    h->cfg.app.dns_proxy.mode = MT_DNS_MODE_NFQUEUE;
+    h->cfg.app.dns_proxy.nfqueue.queue_num = 42;
     cJSON *snapshot = NULL;
     ASSERT_EQ(200, do_request("GET", "/api/v1/system/config/snapshot", NULL, &snapshot));
     const cJSON *revision = cJSON_GetObjectItemCaseSensitive(snapshot, "revision");
@@ -481,6 +485,8 @@ TEST config_apply_rejects_stale_preview_and_commits_valid_settings(void) {
     ASSERT_EQ(MT_OK, mt_config_init_defaults(&reloaded));
     ASSERT_EQ(MT_OK, mt_config_load_file(&reloaded, h->config_path));
     ASSERT_STR_EQ("debug", reloaded.app.log_level);
+    ASSERT_EQ(MT_DNS_MODE_NFQUEUE, reloaded.app.dns_proxy.mode);
+    ASSERT_EQ(42, reloaded.app.dns_proxy.nfqueue.queue_num);
     mt_config_clear(&reloaded);
     cJSON_Delete(request);
     cJSON_Delete(snapshot);

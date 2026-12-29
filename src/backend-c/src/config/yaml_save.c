@@ -530,7 +530,7 @@ static void emit_config(emitter_ctx_t *ctx, const mt_config_t *cfg, const char *
     /* Preserve legacy canonical YAML for the default proxy configuration. */
     if (a->dns_proxy.mode != MT_DNS_MODE_PROXY) {
         emit_key(ctx, "mode");
-        emit_key(ctx, "nfqueue");
+        emit_string(ctx, "nfqueue");
     }
     if (a->dns_proxy.mode == MT_DNS_MODE_NFQUEUE ||
         a->dns_proxy.nfqueue.queue_num != MT_DNS_NFQUEUE_DEFAULT_QUEUE) {
