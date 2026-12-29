@@ -757,10 +757,8 @@ done:
     PASS();
 }
 
-TEST compact_file_survives_http_replacement_and_save(void)
+static enum greatest_test_res check_compact_replacement(harness_t *h)
 {
-    harness_t *h = harness_start_ports(53, true, true, MT_DNS_MODE_PROXY);
-    ASSERT(h);
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "%s.new", h->path);
     ASSERT_EQ(MT_OK, mt_config_convert_file(h->path, MT_CONFIG_VERSION, tmp, MT_CONFIG_COMPACT));
@@ -786,7 +784,6 @@ TEST compact_file_survives_http_replacement_and_save(void)
     mt_config_t restored = {0};
     ASSERT_EQ(MT_OK, mt_config_init_defaults(&restored));
     mt_err_t loaded = mt_config_load_file(&restored, h->path);
-    harness_stop(h);
     ASSERT_EQ(200, applied);
     ASSERT_EQ(200, saved);
     ASSERT_EQ(sizeof(magic), bytes);
@@ -798,6 +795,15 @@ TEST compact_file_survives_http_replacement_and_save(void)
     ASSERT_STR_EQ("example.test", restored.groups[0]->rules[0]->rule);
     mt_config_clear(&restored);
     PASS();
+}
+
+TEST compact_file_survives_http_replacement_and_save(void)
+{
+    harness_t *h = harness_start_ports(53, true, true, MT_DNS_MODE_PROXY);
+    ASSERT(h);
+    enum greatest_test_res result = check_compact_replacement(h);
+    harness_stop(h);
+    return result;
 }
 
 TEST major_release_keeps_http_saved_configuration_reloadable(void)
