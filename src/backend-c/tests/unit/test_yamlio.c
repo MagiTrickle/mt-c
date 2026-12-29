@@ -920,6 +920,42 @@ TEST streamed_rows_preserve_error_order_and_legacy_keys(void)
     PASS();
 }
 
+TEST offline_validation_preserves_runtime_overlay_compatibility(void)
+{
+    static const char *const cases[] = {
+        "groups: []\n---\ngroups: [{id: abcd0001}]\n",
+        "groups: []\n...\n---\ngroups: [\n",
+        "groups: [{id: abcd0001, rules: [], rules: [{rule: lost.test}]}]\n",
+        "subscriptions: [{id: abcd0001, overrides: [], overrides: [{rule: lost.test, enable: false}]}]\n",
+        "app: {logLevel: info, logLevel: debug}\n",
+        "app: {unknownSetting: true}\n"
+    };
+    char path[] = "/tmp/mt-yaml-offline-XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT(fd >= 0);
+    ASSERT_EQ(0, close(fd));
+    /* An anchor forces the legacy document loader. Both loaders must
+     * reject the same ambiguous inputs only during offline operations. */
+    for (unsigned alias = 0; alias < 2; alias++) {
+        const char *prefix = alias ? "configVersion: &v 0.8\n" : "configVersion: 0.8\n";
+        for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+            FILE *file = fopen(path, "wb");
+            ASSERT(file);
+            ASSERT(fprintf(file, "%s%s", prefix, cases[i]) > 0);
+            ASSERT_EQ(0, fclose(file));
+            mt_config_t cfg;
+            ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+            ASSERT_EQ(MT_OK, mt_config_load_file(&cfg, path));
+            mt_config_clear(&cfg);
+            ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+            ASSERT(mt_config_load_offline(&cfg, path) != MT_OK);
+            mt_config_clear(&cfg);
+        }
+    }
+    ASSERT_EQ(0, unlink(path));
+    PASS();
+}
+
 TEST compressed_file_preserves_rows_and_atomic_writes(void)
 {
     char path[] = "/tmp/mt-yaml-gzip-XXXXXX";
@@ -1067,6 +1103,7 @@ int main(int argc, char **argv)
     RUN_TEST(version_gate);
     RUN_TEST(streamed_collections_match_the_document_loader);
     RUN_TEST(streamed_rows_preserve_error_order_and_legacy_keys);
+    RUN_TEST(offline_validation_preserves_runtime_overlay_compatibility);
     RUN_TEST(overlay_and_defaults);
     RUN_TEST(dns_transport_roundtrip_and_legacy_overlay);
     RUN_TEST(dns_interception_roundtrip_canonicalization_and_legacy_overlay);

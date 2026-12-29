@@ -97,6 +97,28 @@ class RuleStoreTest(unittest.TestCase):
             self.convert(self.input, self.output, "compact", False)
             self.assertFalse(self.output.exists())
 
+    def test_offline_commands_consume_one_complete_yaml_document(self):
+        valid = (b"configVersion: 0.8.8\ngroups:\n"
+                 b"- {id: abcdef01, rules: &rows [{id: '12345678', rule: kept.test}]}\n"
+                 b"- {id: abcdef02, rules: *rows}\n...\n# trailing comment\n")
+        for text in (valid, valid + b"---\n{}\n", HEADER + b"---\ngroups: [\n",
+                     valid.replace(b"rules: *rows", b"rules: [], rules: *rows"),
+                     HEADER.replace(b"overrides: []", b"overrides: []\n  overrides: []"),
+                     HEADER + b"app: {unknownSetting: true}\n"):
+            for data in (text, gzip.compress(text)):
+                with self.subTest(text=text, gzip=data != text):
+                    self.input.write_bytes(data)
+                    check = subprocess.run([BINARY, "--check-config", self.input],
+                                           capture_output=True, timeout=10)
+                    self.assertEqual(check.returncode, 0 if text == valid else 1, check.stderr)
+                    self.convert(self.input, self.output, "yaml", text == valid)
+                    if text == valid:
+                        self.assertIn(b"groups=2 rules=2", check.stdout)
+                        self.assertEqual(self.output.read_bytes().count(b"kept.test"), 2)
+                        self.output.unlink()
+                    self.assertFalse(self.output.exists())
+                    self.assertEqual(self.input.read_bytes(), data)
+
     def test_differential_fixtures_match_the_existing_normalized_exports(self):
         differential = BINARY.parents[2] / "tests/differential"
         configtool = BINARY.with_name("mt-configtool")

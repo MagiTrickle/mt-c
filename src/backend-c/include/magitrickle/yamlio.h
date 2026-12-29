@@ -31,6 +31,9 @@ mt_err_t mt_config_load_buffer(mt_config_t *cfg, const char *buf, size_t len);
 
 /* Missing file == MT_ERR_NOENT. The caller decides whether to keep defaults. */
 mt_err_t mt_config_load_file(mt_config_t *cfg, const char *path);
+/* Offline checks and conversion must consume exactly one document and
+ * reject ambiguous collections and unsupported platform settings. */
+mt_err_t mt_config_load_offline(mt_config_t *cfg, const char *path);
 /* Load into a distinct candidate. Verified, unchanged local lists and
  * immutable compact rows can be retained from the active configuration. */
 mt_err_t mt_config_load_replacement(mt_config_t *cfg, const char *path, const mt_config_t *active);

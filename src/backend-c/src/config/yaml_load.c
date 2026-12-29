@@ -941,7 +941,7 @@ static mt_err_t read_panel_ids(yaml_document_t *doc, mt_config_t *cfg, bool grou
 static mt_err_t parse_store_header(void *opaque, const char *yaml, size_t len, mt_config_t **panels)
 {
     store_header_t *header = opaque;
-    mt_err_t err = parse_yaml(header->doc, header->rows, NULL, yaml, len, true);
+    mt_err_t err = parse_yaml(header->doc, header->rows, NULL, yaml, len, PARSE_STORE_HEADER);
     if (err != MT_OK) { return err; }
     header->parsed = true;
     node_t *root = doc_root(header->doc);
@@ -975,7 +975,7 @@ static mt_err_t read_config(yaml_document_t *doc, rows_t *rows, FILE *file,
             return err;
         }
     }
-    return parse_yaml(doc, rows, file, buf, len, false);
+    return parse_yaml(doc, rows, file, buf, len, *native_only ? PARSE_OFFLINE : PARSE_RUNTIME);
 }
 
 /* Legacy YAML runtime loads ignore unknown fields. An offline conversion
@@ -1213,7 +1213,7 @@ mt_err_t mt_config_load_file(mt_config_t *cfg, const char *path)
 }
 
 static mt_err_t load_file(mt_config_t *cfg, const char *path, const mt_config_t *active,
-                           bool converting, bool *require_snapshot_reuse)
+                           bool offline, bool *require_snapshot_reuse)
 {
     if (require_snapshot_reuse) { *require_snapshot_reuse = false; }
     if (cfg == active) { return MT_ERR_INVAL; }
@@ -1225,9 +1225,14 @@ static mt_err_t load_file(mt_config_t *cfg, const char *path, const mt_config_t 
         if (errno == ENOENT && lstat(path, &st) != 0 && errno == ENOENT) { return MT_ERR_NOENT; }
         return MT_ERR_IO;
     }
-    mt_err_t err = load_yaml(cfg, file, NULL, 0, active, converting, require_snapshot_reuse);
+    mt_err_t err = load_yaml(cfg, file, NULL, 0, active, offline, require_snapshot_reuse);
     fclose(file);
     return err;
+}
+
+mt_err_t mt_config_load_offline(mt_config_t *cfg, const char *path)
+{
+    return load_file(cfg, path, NULL, true, NULL);
 }
 
 mt_err_t mt_config_load_replacement(mt_config_t *cfg, const char *path, const mt_config_t *active)
@@ -1247,7 +1252,7 @@ mt_err_t mt_config_convert_file(const char *input, const char *version,
     mt_config_t cfg;
     mt_err_t err = mt_config_init_defaults(&cfg);
     if (err != MT_OK) { return err; }
-    err = load_file(&cfg, input, NULL, true, NULL);
+    err = mt_config_load_offline(&cfg, input);
     if (err == MT_OK) { err = mt_config_export_file(&cfg, version, output, format); }
     mt_config_clear(&cfg);
     return err;

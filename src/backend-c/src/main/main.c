@@ -1567,7 +1567,7 @@ static int check_config(int argc, char **argv)
     mt_config_t cfg;
     mt_err_t err = mt_config_init_defaults(&cfg);
     if (err == MT_OK) {
-        err = mt_config_load_file(&cfg, argv[2]);
+        err = mt_config_load_offline(&cfg, argv[2]);
         if (err == MT_OK) {
             size_t rows = 0, cached = 0;
             for (size_t i = 0; i < cfg.n_groups; i++) { rows += cfg.groups[i]->n_rules; }
