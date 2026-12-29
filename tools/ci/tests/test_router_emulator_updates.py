@@ -136,9 +136,11 @@ class HTTPSFixtureTests(unittest.TestCase):
             hook_package.write_bytes(b"valid test package with deliberate failing lifecycle hooks")
             before_hook = Mock()
             checkpoint = Mock()
+            snapshots = []
             fixture = updates.GitHubFixture(package, SUFFIX, root / "fixture", hook_package, before_hook,
                                             before_scenario_change=checkpoint,
-                                            bootstrap_package=bootstrap)
+                                            bootstrap_package=bootstrap,
+                                            before_upgrade_download=lambda: snapshots.append(fixture.scenario))
             with fixture.serve():
                 def get(path, host, context):
                     with socket.create_connection(("127.0.0.1", fixture.tls_port), timeout=5) as raw:
@@ -241,6 +243,7 @@ class HTTPSFixtureTests(unittest.TestCase):
                 with old_endpoint.exception as response:
                     self.assertEqual(response.code, 404)
                 before_hook.assert_called_once_with()
+                self.assertEqual(snapshots, ["success", "signed-success"])
                 self.assertEqual(checkpoint.call_args_list,
                                  [call(scenarios[i - 1], scenarios[i]) for i in range(1, len(scenarios))])
                 fixture.require_backend_downloads()

@@ -74,6 +74,10 @@ define Package/mt-c/install
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/files/openwrt/etc/init.d/magitrickle \
 		$(1)/etc/init.d/magitrickle
+
+	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/files/openwrt/lib/upgrade/keep.d/magitrickle \
+		$(1)/lib/upgrade/keep.d/magitrickle
 endef
 
 $(eval $(call BuildPackage,mt-c))

@@ -6,30 +6,33 @@ expected_architecture=${2:-}
 tmp_dir=$(mktemp -d)
 trap 'rm -rf "$tmp_dir"' EXIT HUP INT TERM
 
-control_archive="$tmp_dir/control.tar"
-if ar t "$package" >/dev/null 2>&1; then
-    control_member=$(
-        ar t "$package" |
-            tr -d '\r' |
-            awk '$0 ~ /^control\.tar(\.[a-z0-9]+)?$/ { print; exit }'
-    )
-    if [ -z "$control_member" ]; then
-        echo "No control.tar archive in $package" >&2
-        exit 1
-    fi
-    ar p "$package" "$control_member" > "$control_archive"
+if ar t "$package" > "$tmp_dir/members" 2>/dev/null; then
+    container=ar
 else
-    control_member=$(
-        tar -tf "$package" |
-            awk '$0 ~ /^(\.\/)?control\.tar(\.[a-z0-9]+)?$/ { print; exit }'
-    )
-    if [ -z "$control_member" ]; then
-        echo "No control.tar archive in $package" >&2
-        exit 1
-    fi
-    tar -xOf "$package" "$control_member" > "$control_archive"
+    container=tar
+    tar -tf "$package" > "$tmp_dir/members"
 fi
 
+extract_archive() {
+    if ! member=$(
+        awk -v kind="$1" '
+            { sub(/\r$/, "") }
+            $0 ~ "^([.]/)?" kind "[.]tar([.][a-z0-9]+)?$" { member=$0; count++ }
+            END { if (count != 1) exit 1; print member }
+        ' "$tmp_dir/members"
+    ); then
+        echo "$package must contain exactly one $1.tar archive" >&2
+        exit 1
+    fi
+    if [ "$container" = ar ]; then
+        ar p "$package" "$member"
+    else
+        tar -xOf "$package" "$member"
+    fi
+}
+
+control_archive="$tmp_dir/control.tar"
+extract_archive control > "$control_archive"
 tar -tf "$control_archive" > "$tmp_dir/control-files"
 
 if [ -n "$expected_architecture" ]; then
@@ -86,5 +89,23 @@ default_postinst_calls=$(
 )
 if [ "$default_postinst_calls" -ne 1 ]; then
     echo "$package postinst must invoke default_postinst exactly once; found $default_postinst_calls" >&2
+    exit 1
+fi
+
+extract_archive data > "$tmp_dir/data.tar"
+keep=lib/upgrade/keep.d/magitrickle
+tar -tf "$tmp_dir/data.tar" > "$tmp_dir/data-files"
+if ! keep_member=$(
+    awk -v keep="$keep" '
+        $0 == keep || $0 == "./" keep { member=$0; count++ }
+        END { if (count != 1) exit 1; print member }
+    ' "$tmp_dir/data-files"
+); then
+    echo "$package must contain exactly one /$keep" >&2
+    exit 1
+fi
+tar -xOf "$tmp_dir/data.tar" "$keep_member" > "$tmp_dir/keep"
+if ! cmp -s "$tmp_dir/keep" "$(dirname "$0")/../../files/openwrt/$keep"; then
+    echo "$package has an incorrect sysupgrade rule in /$keep" >&2
     exit 1
 fi

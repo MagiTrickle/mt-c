@@ -276,6 +276,18 @@ class RouterEmulatorTest(unittest.TestCase):
         self.assertTrue(self.api_called)
         self.assertNotIn("/etc/init.d/magitrickle restart", self.commands)
 
+    def test_upgrade_list_is_a_real_index_and_never_replaces_an_existing_file(self):
+        serial = MagicMock()
+        smoke.record_upgrade_baseline(serial)
+        command = serial.run.call_args_list[0].args[0].replace(
+            "/etc/magitrickle/state", shlex.quote(str(self.directory)))
+        index = self.directory / "lists/mtci-upgrade.mtn"
+        subprocess.run(["sh", "-c", command], check=True)
+        self.assertTrue(index.read_bytes().startswith(b"MTNSIDX1"))
+        index.write_bytes(b"previously installed list")
+        subprocess.run(["sh", "-c", command], check=True)
+        self.assertEqual(index.read_bytes(), b"previously installed list")
+
     def test_both_managers_upgrade_without_removing_or_restarting_service(self):
         for version, suffix, install in (
             ("24.10.4", ".ipk", "opkg install"),
@@ -294,12 +306,16 @@ class RouterEmulatorTest(unittest.TestCase):
                             if "wget -T 30 -O /tmp/mtci-dhcp.sh" in command)
                 self.assertLess(first, record)
                 self.assertLess(record, upgrade)
+                self.assertIn("/etc/magitrickle/state/lists/mtci-upgrade.mtn", self.commands[record])
+                self.assertIn("sha256sum /etc/magitrickle/state/config.yaml > /tmp/mtci-upgrade.yaml",
+                              self.commands[record:upgrade])
                 self.assertLess(upgrade, verify)
                 self.assertLess(verify, dhcp)
                 self.assertEqual(2, self.api_calls)
                 self.assertIn("sha256sum /proc/$1/exe", self.commands[verify])
                 self.assertIn("sha256sum /usr/bin/magitrickled", self.commands[verify])
                 self.assertIn("sha256sum -c /tmp/mtci-upgrade.config", self.commands[verify])
+                self.assertIn("sha256sum -c /tmp/mtci-upgrade.yaml", self.commands[verify])
                 self.assertFalse(any("/etc/init.d/magitrickle restart" in cmd or
                                      "opkg remove" in cmd or "apk del" in cmd
                                      for cmd in self.commands))

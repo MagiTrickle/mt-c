@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Verify the architecture recorded in an SDK-built OpenWrt APK."""
+"""Verify the architecture and sysupgrade rule in an SDK-built OpenWrt APK."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -26,6 +27,19 @@ def check_package(package, apk_tool, expected_architecture):
         raise PackageError("expected an mt-c APK with package info metadata")
     if not expected_architecture or info.get("arch") != expected_architecture:
         raise PackageError(f"APK architecture is {info.get('arch')!r}, expected {expected_architecture!r}")
+
+    # adbdump already lists SHA-256 file hashes. No second extraction needed.
+    keep = Path("lib/upgrade/keep.d/magitrickle")
+    source = Path(__file__).resolve().parents[2] / "files/openwrt" / keep
+    hashes = [
+        entry.get("hash")
+        for directory in metadata.get("paths", [])
+        if directory.get("name") == str(keep.parent)
+        for entry in directory.get("files", [])
+        if entry.get("name") == keep.name
+    ]
+    if hashes != [hashlib.sha256(source.read_bytes()).hexdigest()]:
+        raise PackageError(f"APK must contain exactly one matching sysupgrade rule /{keep}")
 
 
 def main():
