@@ -268,3 +268,31 @@ files require 2,934,087 bytes of staging space and an extra 5,606,492
 bytes of index memory during reload. Keep the previous configuration
 and files until the new version is active. See the [installation and
 rollback procedure](../../../../docs/namespace-lists.md).
+
+### Updating a subscription alongside exact files
+
+A second fixture puts the same 1,950,000 exact names in group
+`87654321` and the other 50,000 rows in subscription `12345678`.
+Keep the original eight files fixed during a feed update. The two
+collections have separate kernel sets. The feed uses the existing
+loopback HTTP fixture and needs no external DNS or subscription server.
+
+```sh
+python3 -B "$fixture" subscription --directory "$work/v0" > "$work/subscription"
+python3 -B "$fixture" list-cases --directory "$work/v0" > "$work/list-cases"
+for i in 0 1; do
+  python3 -B "$fixture" feed --first "$i" > "$work/feed$i"
+  python3 -B "$fixture" feed-cases --first "$i" > "$work/feed-cases$i"
+done
+```
+
+On a disposable guest, start with the empty subscription, serve `feed0`
+at `http://127.0.0.1:39588/list` and POST `{}` to
+`/api/v1/subscriptions/12345678/sync`. Use a fresh phase address range
+for each probe. Run `namespaceprobe 249 --cases feed-cases0` and
+`MT_GROUP_ID=87654321 namespaceprobe 250 --cases list-cases`. Serve
+`feed1` and sync again. Use `feed-cases1` and `list-cases` for phases
+251 and 252, then repeat after restart with phases 253 and 254.
+Check both sets for addresses leaked from the other collection and
+compare all returned rule IDs to the saved YAML. Six source records
+change between feeds. The other 49,994 must retain their IDs.

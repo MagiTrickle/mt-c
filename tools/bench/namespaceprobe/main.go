@@ -15,7 +15,7 @@ import (
 	"github.com/miekg/dns"
 )
 
-const setName = "mt_12345678_4"
+var setPrefix = "mt_12345678_"
 
 type sample struct {
 	name, ip string
@@ -35,6 +35,7 @@ func check(ok bool, f string, args ...any) {
 }
 func parse(s string) int { x, e := strconv.Atoi(s); must(e); return x }
 func snapshot() map[string]bool {
+	setName := setPrefix + "4"
 	out, e := exec.Command("ipset", "save", setName).CombinedOutput()
 	check(e == nil, "ipset save %s: %v %s", setName, e, out)
 	found := false
@@ -139,7 +140,7 @@ func loadCases(path string, add func(string, bool), self bool) {
 		}
 		check(len(fields) == 3 && (fields[0] == "4" || fields[0] == "6") && (fields[1] == "0" || fields[1] == "1") && net.ParseIP(fields[2]) != nil, "invalid static test %q", scanner.Text())
 		if !self {
-			checkMember("mt_12345678_"+fields[0], fields[2], fields[1] == "1")
+			checkMember(setPrefix+fields[0], fields[2], fields[1] == "1")
 			static++
 		}
 	}
@@ -225,6 +226,11 @@ func listSamples(lo, hi, maxID int, enqueue func(string, bool)) {
 }
 
 func main() {
+	if id := os.Getenv("MT_GROUP_ID"); id != "" {
+		n, err := strconv.ParseUint(id, 16, 32)
+		check(len(id) == 8 && err == nil, "invalid MT_GROUP_ID %q", id)
+		setPrefix = fmt.Sprintf("mt_%08x_", n)
+	}
 	check(len(os.Args) == 4 || (len(os.Args) == 5 && os.Args[4] == "--selftest"), "usage: probe PHASE(1..254) (FIRST EXCLUSIVE_END | --cases FILE) [--selftest]")
 	self := len(os.Args) == 5 && os.Args[4] == "--selftest"
 	phase := parse(os.Args[1])
@@ -344,7 +350,7 @@ func main() {
 		}
 		check(bad == 0, "%d ipset discrepancies", bad)
 		for _, s := range samples[:5] {
-			checkMember(setName, s.ip, s.want)
+			checkMember(setPrefix+"4", s.ip, s.want)
 		}
 	} else {
 		for _, s := range samples[:5] {

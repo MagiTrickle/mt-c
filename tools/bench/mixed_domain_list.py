@@ -32,9 +32,16 @@ def boundaries(directory):
     return cuts
 
 
-def config(directory, previous, first):
+def config(directory, previous, first, subscription=False):
     boundaries(directory)
-    fixture.config("group", EDITABLE, first)
+    if subscription:
+        # A separate group keeps its files while the subscription syncs.
+        fixture.config("subscription", {}, first)
+        print("groups:")
+        print("  - id: '87654321'\n    name: Exact\n    interface: blackhole\n    enable: true")
+        print("    rules:")
+    else:
+        fixture.config("group", EDITABLE, first)
     for part in range(1, 9):
         name = f"part{part:02d}"
         path = directory / (name + ".mtn")
@@ -45,9 +52,10 @@ def config(directory, previous, first):
         print(f"      - {{id: '{list_id(part)}', type: domain-list, rule: {name}, enable: true}}")
 
 
-def cases(directory, first):
+def cases(directory, first, include_editable=True):
     cuts = boundaries(directory)
-    fixture.cases(EDITABLE, first)
+    if include_editable:
+        fixture.cases(EDITABLE, first)
     # Include the keys just outside both windows plus samples from all files.
     for i in sorted({0, 1, EXACT - 1, EXACT, EXACT + 1, *range(0, EXACT, 32_749)}):
         host = pattern(i)
@@ -58,7 +66,8 @@ def cases(directory, first):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["names", "group", "cases"])
+    parser.add_argument("mode", choices=["names", "group", "cases", "subscription",
+                                         "feed", "feed-cases", "list-cases"])
     parser.add_argument("--first", type=int, choices=[0, 1], default=0)
     parser.add_argument("--directory", type=Path, help="compiler output directory")
     parser.add_argument("--previous", type=Path, help="initial directory when switching a running group")
@@ -67,14 +76,20 @@ def main():
         for i in range(args.first, args.first + EXACT):
             print(pattern(i))
         return
+    if args.mode == "feed":
+        fixture.config("feed", EDITABLE, args.first)
+        return
+    if args.mode == "feed-cases":
+        fixture.cases(EDITABLE, args.first)
+        return
     if not args.directory:
-        parser.error("--directory is required for group and cases")
-    if args.previous and (args.mode != "group" or args.first != 1):
-        parser.error("--previous is for the second group")
-    if args.mode == "group":
-        config(args.directory, args.previous, args.first)
+        parser.error("--directory is required for config and list cases")
+    if args.previous and (args.mode not in ("group", "subscription") or args.first != 1):
+        parser.error("--previous is for the second config")
+    if args.mode in ("group", "subscription"):
+        config(args.directory, args.previous, args.first, args.mode == "subscription")
     else:
-        cases(args.directory, args.first)
+        cases(args.directory, args.first, args.mode == "cases")
 
 
 if __name__ == "__main__":

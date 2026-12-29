@@ -47,6 +47,26 @@ class RuleTypes(unittest.TestCase):
                 self.assertEqual(len(ids), 50_008)
                 self.assertFalse(set(dns.values()) - ids - {"-"})
 
+    def test_exact_with_separate_subscription(self):
+        with tempfile.TemporaryDirectory() as work:
+            parts = Path(work)
+            cuts = [mixed.pattern(i) for i in range(1, 8)]
+            (parts / "exact-bounds.txt").write_text("\n".join(sorted(cuts, key=lambda x: x[::-1])) + "\n")
+            for i in range(1, 9):
+                (parts / f"part{i:02}.mtn").write_bytes(b"test")
+            config = capture(mixed.config, parts, None, 0, True)
+            self.assertIn("subscriptions:\n  - id: '12345678'", config)
+            self.assertIn("groups:\n  - id: '87654321'", config)
+            self.assertEqual(config.count("type: domain-list"), 8)
+            self.assertEqual(config.count("rules: []"), 1)
+            for first in (0, 1):
+                feed = capture(fixture.config, "feed", mixed.EDITABLE, first)
+                self.assertEqual(len(set(feed.splitlines())), 50_000)
+                self.assertLess(len(feed.encode()), 8 * 1024 * 1024)
+                dynamic = capture(fixture.cases, mixed.EDITABLE, first)
+                exact = capture(mixed.cases, parts, first, False)
+                self.assertEqual(dynamic + exact, capture(mixed.cases, parts, first))
+
     def test_windows(self):
         for shape in (*fixture.TYPES, *fixture.MIXTURES):
             with self.subTest(shape=shape):
