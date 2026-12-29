@@ -6154,8 +6154,38 @@ preallocation. Never serialize pointers or native structure padding.
 
 The decoded 64 MiB cap includes all settings and tables. At most 2,000,000
 rows fit across all panels. Bound the minimum bytes for structs, vector
-slots and strings to three eighths of physical RAM and, on load, half of
-MemAvailable when known. This early rejection cannot predict allocator,
-matcher, simultaneous generations, transient HTTP buffers or kernel memory.
+slots and strings to three eighths of physical RAM and, on load, bound
+new allocations to half of MemAvailable when known. This early rejection
+cannot predict allocator, matcher, simultaneous generations, transient
+HTTP buffers or kernel memory.
 Do not change the network subscription, HTTP or ipset limits. See
 [manual conversion and rollback](../config-storage.md).
+
+### Compact records during live reload
+
+Use one allocation for the immutable fields of each group row or compact
+subscription cache row. Built-in type names have process lifetime. Resolve
+the effective settings of a cached subscription rule before detaching it
+for an edit. Keep the existing reference counts and the private writable
+representation for edits. Checking uniqueness in groups larger than 65,536
+uses a temporary partition of four-byte IDs by one half, then checks the
+other half for duplicates within each bucket. The comparison covers all
+32 bits, including the all-zero ID.
+
+A reload can retain a row only at the same owner ID, panel and row position,
+after comparing its ID, flags, name, type and rule text. A local list gets a
+new row even if its logical name matches. Verify the file independently.
+Account for the entire candidate against the physical memory limit. Always
+charge staging for the new pointer vectors, every new group row and all
+subscription rows, since overrides can still detach them. Only the application
+reload path can use a staging discount above the ordinary limit. If that
+discount is needed, reject a second DNS snapshot before touching live routes.
+
+Keep the current snapshot only when the pipeline still holds the matching
+publication generation and all ordered matcher inputs agree. Compare the
+resolved local list indexes as well as rule fields, group metadata and
+effective subscription state. Clear the generation before republishing
+after an in-place change so a failed publication cannot certify a stale
+snapshot. Continue to apply kernel routes and refresh sets. Publish the
+new TTL after the transaction succeeds even when the snapshot is retained.
+These are runtime ownership changes. The MTCFG1 bytes and API stay the same.

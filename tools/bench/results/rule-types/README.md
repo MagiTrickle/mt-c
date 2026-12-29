@@ -226,7 +226,7 @@ building the snapshot. The independent verifier compares every record,
 including ordered IDs and raw strings. The matcher tests 21 positive
 and 48 negative queries per file. These runs do not install routes.
 
-| Group | Stored MiB | Decoded MiB | Reload peak MiB | With matcher MiB | IPv4 | IPv6 |
+| Group | Stored MiB | Decoded MiB | Cold load peak MiB | With matcher MiB | IPv4 | IPv6 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | no-namespace | 28.1 | 54.6 | 212.2 | 278.0 | 200,000 | 100,000 |
 | router | 28.7 | 56.3 | 216.4 | 283.4 | 40,000 | 20,000 |
@@ -236,6 +236,31 @@ and set. The second retains all seven rule shapes with fewer networks.
 Both fit the decoded file limit. Neither fits a 128 MiB router as
 individual objects. Atomic replacement also needs room for the complete
 next file. See [manual selection and rollback](../../../../docs/config-storage.md).
+
+### Memory during load and reload
+
+[host-store-packed.csv](host-store-packed.csv) isolates the allocation
+changes in `77c5772` against `d000028`. Both binaries read the same files
+generated above. The small cases use 100,000 rows and the large cases
+use 2,000,000. Run each in a fresh process, alternating binary order in
+three pairs. Use `BENCH_EXPORT=compact` or `BENCH_EXPORT=gzip` and a new
+output path, then compare the saved file with the input byte for byte.
+Each process checks 21 hits by ID and 48 misses. Median process high-water
+marks through matcher queries on x86-64 were as follows.
+
+| Workload | Rows | Before (MiB) | Packed (MiB) |
+| --- | ---: | ---: | ---: |
+| Group, no-namespace, compact | 100,000 | 19.2 | 17.9 |
+| Subscription, no-namespace, compact | 100,000 | 22.8 | 18.2 |
+| Group, no-namespace, compact | 2,000,000 | 278.0 | 251.4 |
+| Group, router, compact | 2,000,000 | 283.4 | 253.7 |
+
+To measure live reload separately, run
+`BENCH_RELOAD=1 build/host/bench-rule-types CONFIG CASES` in the backend
+directory. The benchmark hands the initial snapshot to the DNS pipeline,
+calls `mt_app_reload_config` on the same file and repeats the name and ID
+checks through the pipeline. The reported peaks include the whole process.
+The host benchmark keeps kernel routes disabled.
 
 ### Sizes of alternative rule encodings
 
