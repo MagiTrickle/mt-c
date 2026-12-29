@@ -861,6 +861,31 @@ measurements are process samples. VmHWM includes earlier operations.
   [paired host runs](#dns-during-preparation-of-large-http-responses)
   to separate event loop batch length from whole-request latency.
 
+### DNS during an HTTP save on KN-3812
+
+[router-save-dns.csv](router-save-dns.csv) covers the same 2 million
+editable rows compressed to 28,641,854 bytes. Test both an unchanged
+save and a forced rewrite. For the latter, keep the previous file under
+a second hard link until after the request. This forces atomic replacement
+even with identical data. Check the inode, SHA-256 and daemon PID before
+and after each save. All eight POSTs returned HTTP 200.
+
+Run `namespaceprobe` in the guest with `MT_PROBE_GATE=1`. Wait for
+`READY DNS` after the initial kernel set inspection. POST `{}` to
+`/api/v1/system/config/save`, wait at least 350 ms with no response
+and release the probe with `run` on stdin. Verify 52 UDP and 17 TCP
+answers and all 21 expected additions and 48 exclusions in ipset.
+The host timestamps each answer received over SSH. Guest times start
+at the gate, and the largest interval includes probe overhead and
+scheduling as well as DNS. Use a fresh address range on every run.
+
+On `82697a9` the first UDP request hit the six-second timeout in both
+cases. On `b9d82f7` all 69 answers arrived before the HTTP response in
+each of three runs per case. The last answer arrived 5.0–11.3 seconds
+after the POST. This checks the start of the operation. A blocked write
+or fsync later in the save can still delay DNS. These trials used
+different host loads and do not establish a change in save throughput.
+
 ### Signed WebUI updates and manual storage selection
 
 [router-web-storage.csv](router-web-storage.csv) records two disposable
