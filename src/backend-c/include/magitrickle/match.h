@@ -66,6 +66,10 @@ mt_err_t mt_matcher_add(mt_matcher_t *m, const char *type, const char *rule);
 mt_err_t mt_matcher_add_rule(mt_matcher_t *m, const char *type, const char *rule, mt_id_t id);
 const mt_id_t *mt_matcher_find_rule(mt_matcher_t *m, const char *domain);
 
+/* Index enabled rows in group order. The matcher can retain immutable
+ * domain rows independently of the group. Build and destroy on the loop. */
+mt_err_t mt_matcher_add_group(mt_matcher_t *m, const mt_group_t *group);
+
 /* Share derived values across groups for one unmodified name. Zero means
  * compute lazily. A caller may supply mt_domain_hash(domain) from the cache. */
 typedef struct mt_match_query {

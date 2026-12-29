@@ -846,6 +846,8 @@ struct mt_matcher {
     namespace_list_t *lists;
     size_t n_lists, cap_lists;
     exact_set_t exact;
+    mt_rule_t **domains;
+    size_t domain_cap;
     literal_index_t *literals;
     ns_trie_t ns;
     compiled_rule_t *scan; /* imported keyword/glob, ordinary wildcard, regex */
@@ -933,6 +935,10 @@ void mt_matcher_free(mt_matcher_t *m)
     }
     for (size_t i = 0; i < m->n_lists; i++) { mt_namespace_index_release(m->lists[i].index); }
     free(m->lists);
+    for (size_t i = 0; i < m->domain_cap; i++) {
+        if (m->domains[i]) { mt_rule_free(m->domains[i]); }
+    }
+    free(m->domains);
     exact_set_clear(&m->exact);
     if (m->literals) {
         literal_clear(&m->literals->plain);
@@ -1018,9 +1024,96 @@ mt_err_t mt_matcher_add_rule(mt_matcher_t *m, const char *type, const char *rule
     return MT_OK;
 }
 
+static size_t domain_slot(const mt_matcher_t *m, const char *domain, size_t hash)
+{
+    size_t mask = m->domain_cap - 1;
+    size_t slot = hash & mask;
+    while (m->domains[slot] && strcmp(m->domains[slot]->rule, domain)) {
+        slot = (slot + 1) & mask;
+    }
+    return slot;
+}
+
+/* Keep small groups on the ordinary pooled matcher. One name may occur
+ * under many IDs. Grow only for distinct names, in steps of four to limit
+ * rehashing. Choose a starting size that reaches the same power of two
+ * as doubling would for an all-unique group at 75% load. */
+static size_t first_domain_capacity(const mt_matcher_t *m, const mt_group_t *g)
+{
+    enum { MIN_DOMAINS = 1024 };
+    if (g->n_rules < MIN_DOMAINS || m->domain_cap || m->exact.len) { return 0; }
+    size_t count = 0;
+    for (size_t i = 0; i < g->n_rules; i++) {
+        const mt_rule_t *r = g->rules[i];
+        if (!r->enable || strcmp(r->type, MT_RULE_DOMAIN)) { continue; }
+        if (!r->inline_fields || r->extra_refs == UINT16_MAX) { return 0; }
+        count++;
+    }
+    if (count < MIN_DOMAINS) { return 0; }
+    size_t cap = MIN_DOMAINS;
+    while (count > cap - cap / 4) {
+        if (cap > SIZE_MAX / 2 / sizeof(*m->domains)) { return 0; }
+        cap *= 2;
+    }
+    while (cap > MIN_DOMAINS) { cap /= 4; }
+    return cap;
+}
+
+static mt_err_t grow_domains(mt_matcher_t *m, size_t capacity)
+{
+    mt_rule_t **slots = calloc(capacity, sizeof(*slots));
+    if (!slots) { return MT_ERR_NOMEM; }
+    size_t mask = capacity - 1;
+    for (size_t i = 0; i < m->domain_cap; i++) {
+        mt_rule_t *row = m->domains[i];
+        if (!row) { continue; }
+        size_t slot = mt_domain_hash(row->rule) & mask;
+        while (slots[slot]) { slot = (slot + 1) & mask; }
+        slots[slot] = row;
+    }
+    free(m->domains);
+    m->domains = slots;
+    m->domain_cap = capacity;
+    return MT_OK;
+}
+
+mt_err_t mt_matcher_add_group(mt_matcher_t *m, const mt_group_t *group)
+{
+    size_t first = first_domain_capacity(m, group), used = 0;
+    if (first && grow_domains(m, first) != MT_OK) { return MT_ERR_NOMEM; }
+    for (size_t i = 0; i < group->n_rules; i++) {
+        mt_rule_t *r = group->rules[i];
+        if (!r->enable) { continue; }
+        if (first && !strcmp(r->type, MT_RULE_DOMAIN)) {
+            size_t hash = mt_domain_hash(r->rule);
+            size_t slot = domain_slot(m, r->rule, hash);
+            if (m->domains[slot]) { continue; }
+            if (used == m->domain_cap - m->domain_cap / 4) {
+                if (m->domain_cap > SIZE_MAX / 4 / sizeof(*m->domains)) { return MT_ERR_NOMEM; }
+                if (grow_domains(m, m->domain_cap * 4) != MT_OK) { return MT_ERR_NOMEM; }
+                slot = domain_slot(m, r->rule, hash);
+            }
+            r->extra_refs++;
+            m->domains[slot] = r;
+            used++;
+            continue;
+        }
+        mt_err_t err = mt_rule_is_local_list(r->type)
+            ? mt_matcher_add_namespace_list(m, r->namespace_index, r->id)
+            : mt_matcher_add_rule(m, r->type, r->rule, r->id);
+        if (err != MT_OK) { return err; }
+    }
+    return MT_OK;
+}
+
 const mt_id_t *mt_matcher_find_query(mt_matcher_t *m, mt_match_query_t *query)
 {
     const char *domain = query->domain;
+    if (m->domain_cap) {
+        if (!query->hash) { query->hash = mt_domain_hash(domain); }
+        const mt_rule_t *r = m->domains[domain_slot(m, domain, query->hash)];
+        if (r) { return &r->id; }
+    }
     if (m->exact.cap) {
         if (!query->hash) { query->hash = mt_domain_hash(domain); }
         size_t i = exact_slot(&m->exact, domain, query->hash);

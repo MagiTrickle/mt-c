@@ -22,12 +22,10 @@
  * An enabled subscription with an interface contributes one independent
  * matcher with the same runtime name and pattern projection as netfilter.
  *
- * Concurrency: single-threaded today (everything runs on the loop thread,
- * decisions.md D-17), so "atomic swap" here is just a pointer store from
- * that same thread — no refcounting/epoch reclamation needed yet. The
- * moment a writer thread exists (e.g. Phase 7 subscription fetch on a
- * worker thread), the *build* can happen off-thread but the *swap* must be
- * marshalled onto the loop thread via mt_loop_post before publishing.
+ * Build, publish and destroy on the loop thread (decisions.md D-17).
+ * An index may retain immutable rule rows and validated local lists.
+ * Their reference counts are loop-owned. Workers must hand results back
+ * to the loop before building a snapshot of the live configuration.
  */
 #ifndef MAGITRICKLE_RULESNAP_H
 #define MAGITRICKLE_RULESNAP_H

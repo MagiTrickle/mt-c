@@ -207,8 +207,9 @@ typedef struct mt_config {
 } mt_config_t;
 
 mt_rule_t *mt_rule_new(void);
-/* Group rules are replaced as a unit. All fields are immutable, either
- * inline or shared constants. Do not assign fields via mt_strset. */
+/* Set the ID, enabled flag and any resolved list before publishing a row.
+ * After publication both snapshots and groups can retain it. Replace the
+ * whole row to edit it. Strings are inline or shared, never use mt_strset. */
 mt_rule_t *mt_rule_new_fields(const char *name, const char *type, const char *text);
 bool mt_rule_is_local_list(const char *type);
 /* Resolve a local list on a fresh user rule. A borrowed previous rule

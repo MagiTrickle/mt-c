@@ -259,6 +259,92 @@ TEST groups_and_subscriptions_both_participate(void)
     PASS();
 }
 
+TEST retained_domains_own_the_first_enabled_exact_row(void)
+{
+    mt_config_t cfg = make_cfg();
+    mt_group_t *g = make_group((mt_id_t){{7}}, "domains", true);
+    ASSERT_EQ(MT_OK, mt_config_add_group(&cfg, g));
+    for (unsigned i = 0; i < 2048; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "d%u.test", i);
+        mt_rule_t *r = mt_rule_new_fields("", MT_RULE_DOMAIN, i < 3 ? "First.test" : name);
+        ASSERT(r);
+        r->id = (mt_id_t){{(uint8_t)i, (uint8_t)(i >> 8), 0, 1}};
+        r->enable = i != 0;
+        ASSERT_EQ(MT_OK, mt_group_add_rule(g, r));
+    }
+    mt_rule_t *first = g->rules[1];
+    mt_id_t first_id = first->id, last_id = g->rules[2047]->id;
+    mt_rule_t *bad = make_rule((mt_id_t){{8}}, MT_RULE_DOMAIN_LIST, "missing.mtn", true);
+    ASSERT_EQ(MT_OK, mt_group_add_rule(g, bad));
+    ASSERT(!mt_ruleset_snapshot_build(&cfg));
+    ASSERT_EQ(0u, first->extra_refs);
+    bad->enable = false;
+
+    /* A saturated reference count must fall back to a private copy. */
+    first->extra_refs = UINT16_MAX;
+    mt_ruleset_snapshot_t *copy = mt_ruleset_snapshot_build(&cfg);
+    ASSERT(copy);
+    ASSERT_EQ(UINT16_MAX, first->extra_refs);
+    first->extra_refs = 0;
+    mt_ruleset_snapshot_t *snap = mt_ruleset_snapshot_build(&cfg);
+    ASSERT(snap);
+    ASSERT_EQ(1u, first->extra_refs);
+    ASSERT_EQ(0u, g->rules[0]->extra_refs);
+    ASSERT_EQ(0u, g->rules[2]->extra_refs);
+    mt_config_clear(&cfg);
+
+    /* Both snapshots must still return the same independently owned ID. */
+    mt_matcher_t *matcher = snap->groups[0]->matcher;
+    const mt_id_t *found = mt_matcher_find_rule(matcher, "First.test");
+    ASSERT(found && mt_id_equal(*found, first_id));
+    found = mt_matcher_find_rule(matcher, "d2047.test");
+    ASSERT(found && mt_id_equal(*found, last_id));
+    ASSERT(!mt_matcher_find_rule(matcher, "first.test"));
+    ASSERT(!mt_matcher_find_rule(matcher, "www.First.test"));
+    mt_ruleset_snapshot_free(snap);
+    found = mt_matcher_find_rule(copy->groups[0]->matcher, "First.test");
+    ASSERT(found && mt_id_equal(*found, first_id));
+    mt_ruleset_snapshot_free(copy);
+    PASS();
+}
+
+TEST repeated_domains_retain_one_row_and_copy_mutable_input(void)
+{
+    mt_config_t cfg = make_cfg();
+    mt_group_t *g = make_group((mt_id_t){{11}}, "repeated", true);
+    ASSERT_EQ(MT_OK, mt_config_add_group(&cfg, g));
+    for (unsigned i = 0; i < 4096; i++) {
+        mt_rule_t *row = mt_rule_new_fields("", MT_RULE_DOMAIN, "shared.test");
+        ASSERT(row);
+        row->enable = true;
+        row->id = (mt_id_t){{(uint8_t)i, (uint8_t)(i >> 8), 0, 3}};
+        ASSERT_EQ(MT_OK, mt_group_add_rule(g, row));
+    }
+    mt_ruleset_snapshot_t *first = mt_ruleset_snapshot_build(&cfg);
+    ASSERT(first);
+    ASSERT_EQ(1u, g->rules[0]->extra_refs);
+    for (size_t i = 1; i < g->n_rules; i++) { ASSERT_EQ(0u, g->rules[i]->extra_refs); }
+    mt_id_t winner = g->rules[0]->id, other = {{1, 2, 3, 4}};
+    mt_rule_t *mutable = make_rule(other, MT_RULE_DOMAIN, "old.test", true);
+    ASSERT_EQ(MT_OK, mt_group_add_rule(g, mutable));
+    mt_ruleset_snapshot_t *copy = mt_ruleset_snapshot_build(&cfg);
+    ASSERT(copy);
+    ASSERT_EQ(0u, mutable->extra_refs);
+    mt_strset(&mutable->rule, "new.test");
+    mutable->id = winner;
+    mt_config_clear(&cfg);
+    const mt_id_t *found = mt_matcher_find_rule(first->groups[0]->matcher, "shared.test");
+    ASSERT(found && mt_id_equal(*found, winner));
+    ASSERT(!mt_matcher_find_rule(first->groups[0]->matcher, "old.test"));
+    mt_ruleset_snapshot_free(first);
+    found = mt_matcher_find_rule(copy->groups[0]->matcher, "old.test");
+    ASSERT(found && mt_id_equal(*found, other));
+    ASSERT(!mt_matcher_find_rule(copy->groups[0]->matcher, "new.test"));
+    mt_ruleset_snapshot_free(copy);
+    PASS();
+}
+
 TEST empty_config_yields_empty_snapshot(void)
 {
     mt_config_t cfg = make_cfg();
@@ -277,6 +363,8 @@ int main(int argc, char **argv)
     GREATEST_MAIN_BEGIN();
     RUN_TEST(disabled_group_excluded);
     RUN_TEST(disabled_rule_excluded_from_matcher);
+    RUN_TEST(retained_domains_own_the_first_enabled_exact_row);
+    RUN_TEST(repeated_domains_retain_one_row_and_copy_mutable_input);
     RUN_TEST(multiple_groups_independently_match);
     RUN_TEST(subscription_included_when_enabled_with_interface);
     RUN_TEST(subscription_snapshot_owns_the_same_patterns_as_runtime);

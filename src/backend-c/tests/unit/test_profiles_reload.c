@@ -293,6 +293,64 @@ TEST guarded_reload_preserves_bindings_and_rolls_back_both_registries(void) {
 }
 #endif
 
+TEST reused_snapshot_does_not_pin_a_second_set_of_domain_rows(void) {
+    const char *text = "configVersion: 0.8\ngroups:\n"
+        "- {id: aabbccdd, name: G, enable: true, interface: blackhole, priority: 300, rules: []}\n";
+    char dir[] = "/tmp/mt-domain-reuse-XXXXXX", path[128];
+    ASSERT(mkdtemp(dir));
+    snprintf(path, sizeof(path), "%s/config.yaml", dir);
+    mt_config_t cfg;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, mt_config_load_buffer(&cfg, text, strlen(text)));
+    for (unsigned i = 0; i < 2048; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "d%u.test", i);
+        mt_rule_t *row = mt_rule_new_fields("", MT_RULE_DOMAIN, name);
+        ASSERT(row);
+        row->enable = true;
+        row->id = (mt_id_t){{(uint8_t)i, (uint8_t)(i >> 8), 1, 2}};
+        ASSERT_EQ(MT_OK, mt_group_add_rule(cfg.groups[0], row));
+    }
+    mt_cache_t *cache = mt_cache_create(0); ASSERT(cache);
+    mt_dns_pipeline_t *p = mt_dns_pipeline_create(cache, 0, NULL, NULL); ASSERT(p);
+    mt_app_deps_t deps = {.cfg = &cfg, .cache = cache, .pipeline = p};
+    mt_app_t *app = mt_app_create(&deps); ASSERT(app);
+    uint64_t generation = mt_dns_pipeline_snapshot_generation(p);
+    mt_rule_t *first = cfg.groups[0]->rules[0];
+    ASSERT_EQ(1u, first->extra_refs);
+    mt_id_t expected = first->id;
+    mt_config_format_t formats[] = {MT_CONFIG_YAML, MT_CONFIG_GZIP, MT_CONFIG_COMPACT};
+    for (size_t i = 0; i < sizeof(formats) / sizeof(*formats); i++) {
+        ASSERT_EQ(MT_OK, mt_config_export_file(&cfg, "0.8", path, formats[i]));
+        ASSERT_EQ(MT_OK, mt_app_reload_config(app, path));
+        ASSERT_EQ(generation, mt_dns_pipeline_snapshot_generation(p));
+        ASSERT(first == cfg.groups[0]->rules[0]);
+        ASSERT_EQ(1u, first->extra_refs);
+        /* Reject both an identical proposal and one needing a new matcher
+         * at persistence time. Neither may retire live rows on rollback. */
+        mt_config_t candidate;
+        ASSERT_EQ(MT_OK, mt_config_init_defaults(&candidate));
+        ASSERT_EQ(MT_OK, mt_config_load_file(&candidate, path));
+        if (i != 0) { candidate.groups[0]->priority++; }
+        ASSERT(mt_app_apply_config(app, &candidate, "/dev/null/config", "0.8") != MT_OK);
+        ASSERT_EQ(generation, mt_dns_pipeline_snapshot_generation(p));
+        ASSERT(first == cfg.groups[0]->rules[0]);
+        ASSERT_EQ(1u, first->extra_refs);
+        mt_id_t group, rule;
+        ASSERT(mt_dns_pipeline_match_name(p, "d0.test", &group, &rule));
+        ASSERT(mt_id_equal(expected, rule));
+        mt_config_clear(&candidate);
+        ASSERT_EQ(0, unlink(path));
+    }
+    mt_app_destroy(app); mt_config_clear(&cfg);
+    mt_id_t group, rule;
+    ASSERT(mt_dns_pipeline_match_name(p, "d0.test", &group, &rule));
+    ASSERT(mt_id_equal(expected, rule));
+    mt_dns_pipeline_destroy(p); mt_cache_destroy(cache);
+    ASSERT_EQ(0, rmdir(dir));
+    PASS();
+}
+
 TEST compact_reload_under_pressure_requires_the_same_published_snapshot(void) {
     const char *text = "configVersion: 0.8\ngroups:\n"
         "- {id: aabbccdd, name: G, enable: true, interface: blackhole, priority: 300, rules: ["
@@ -355,6 +413,7 @@ GREATEST_MAIN_DEFS();
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(compact_reload_under_pressure_requires_the_same_published_snapshot);
+    RUN_TEST(reused_snapshot_does_not_pin_a_second_set_of_domain_rows);
     RUN_TEST(invalid_direct_routes_cannot_be_saved_or_applied);
     RUN_TEST(prepared_apply_keeps_original_objects_until_persistence_succeeds);
 #ifdef MT_ENTWARE_KN

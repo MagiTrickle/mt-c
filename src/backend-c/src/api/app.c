@@ -1691,6 +1691,19 @@ static mt_err_t apply_config(mt_app_t *app, mt_config_t *candidate, const char *
         uint32_t ttl = (uint32_t)(app->cfg->app.netfilter.ipset.additional_ttl / MT_DURATION_SEC);
         mt_dns_pipeline_set_additional_ttl(app->pipeline, ttl);
         if (snapshot) { publish_snapshot(app, snapshot); snapshot = NULL; }
+        else {
+            /* can_reuse_snapshot verified the complete ordered rows and
+             * resolved list indexes. A text load may have made fresh copies.
+             * Keep the vectors backing the retained domain tables and retire
+             * the new copies with the old config, only after commit. */
+            for (size_t i = 0; i < ng; i++) {
+                mt_group_t *live = app->cfg->groups[i], *prior = old.groups[i];
+                if (live->subscription || prior->subscription) { continue; }
+                mt_rule_t **rows = live->rules;
+                live->rules = prior->rules;
+                prior->rules = rows;
+            }
+        }
     }
     mt_config_clear(&old);
     swapped = false; touched = false;
