@@ -457,6 +457,7 @@ static void start_write(mt_http_conn_t *c, bool first) {
      * and offset until all of those bytes have reached the socket. */
     body_generator_t *g = &c->generator;
     if (g->remaining && !c->wbody_len) {
+        if (!g->next || !c->wbody) { conn_close(c); return; }
         size_t cap = generator_capacity(g);
         size_t len = g->next(g->ud, c->wbody, cap);
         if (!len || len > cap) { conn_close(c); return; }

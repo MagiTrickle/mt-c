@@ -321,6 +321,36 @@ TEST generated_setup_error_and_replacement_release_once(void)
     PASS();
 }
 
+TEST incomplete_generator_state_closes_without_sending_headers(void)
+{
+    mt_loop_t *loop;
+    mt_httpd_t *server;
+    ASSERT_EQ(MT_OK, mt_loop_create(&loop));
+    ASSERT_EQ(MT_OK, mt_httpd_create(loop, &server));
+    for (int i = 0; i < 2; i++) {
+        int pair[2];
+        mt_http_conn_t *c = open_connection(server, pair);
+        ASSERT(c);
+        generator_probe_t p = {0};
+        mt_http_res_t res = {0};
+        mt_http_res_on_sent(&res, note_completion, &p);
+        ASSERT(mt_http_res_write_generated(&res, 200, NULL, 10, fill_body, release_body, &p));
+        /* Inject a broken internal handoff after successful setup. */
+        if (i) { res.generator.next = NULL; }
+        else { free(res.body); res.body = NULL; }
+        send_response(c, &res);
+        ASSERT(!server->conns && !p.fills && !p.sent);
+        ASSERT_EQ(1, p.releases);
+        ASSERT_EQ(1, p.completions);
+        char byte;
+        ASSERT_EQ(0, recv(pair[1], &byte, 1, 0));
+        close(pair[1]);
+    }
+    mt_httpd_destroy(server);
+    mt_loop_destroy(loop);
+    PASS();
+}
+
 TEST empty_generated_bodies_release_without_filling(void)
 {
     mt_loop_t *loop;
@@ -416,6 +446,7 @@ int main(int argc, char **argv)
     RUN_TEST(generated_response_yields_and_rejects_length_mismatches);
     RUN_TEST(generated_short_write_timeout_disconnect_and_teardown);
     RUN_TEST(generated_setup_error_and_replacement_release_once);
+    RUN_TEST(incomplete_generator_state_closes_without_sending_headers);
     RUN_TEST(empty_generated_bodies_release_without_filling);
     RUN_TEST(deferred_generator_after_fetch);
     GREATEST_MAIN_END();
