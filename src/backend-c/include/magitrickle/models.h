@@ -55,6 +55,8 @@ typedef struct mt_rule {
     struct mt_namespace_index *namespace_index; /* optional immutable local list */
 } mt_rule_t;
 
+typedef struct mt_group_vector mt_group_vector_t;
+
 typedef struct mt_group {
     mt_id_t id;
     char *name;
@@ -67,6 +69,7 @@ typedef struct mt_group {
     struct mt_subscription *subscription; /* retained rows for synthesized groups only */
     mt_rule_t **rules;
     size_t n_rules;
+    mt_group_vector_t *vector; /* loop-owned, follows rules across swaps */
     uint64_t rules_revision; /* runtime only, zero until a compact client reads this list */
 } mt_group_t;
 
@@ -221,6 +224,12 @@ void mt_rule_free(mt_rule_t *r);
 mt_group_t *mt_group_new(void);
 void mt_group_free(mt_group_t *g);
 void mt_group_clear_rules(mt_group_t *g);
+/* Published ordinary groups can lend the immutable vector to a reader.
+ * If retain returns NULL, take individual row references instead. Staged
+ * edits always have their own vector. All calls run on the model thread. */
+void mt_group_publish_rules(mt_group_t *g);
+mt_group_vector_t *mt_group_retain_vector(const mt_group_t *g);
+void mt_group_release_vector(mt_group_vector_t *vector);
 /* A staged group has its own pointer array. Shared rows are read-only:
  * replace a changed row before releasing the previous reference. */
 mt_err_t mt_group_share_rules(mt_group_t *dst, const mt_group_t *source);

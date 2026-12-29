@@ -6034,6 +6034,16 @@ on completion, timeout or disconnect. Across clients, cap the vector
 reservations at one quarter of the large allocation budget. The per-request
 staging check can impose a lower limit.
 
+Published groups with at least 256 immutable rows and no loaded local
+indexes can share their whole pointer vector with HTTP readers. Account
+for the full logical vector in the same staging and client budgets.
+An edit stages an independent vector. On an equivalent reload the owner
+follows the original pointers backing the DNS snapshot. Dropping a reader
+of an active vector takes constant time. The last owner of a retired
+vector still releases its rows. Subscriptions and groups containing local
+indexes keep individual references or copies to avoid retaining a large
+external index after reload.
+
 Measuring the entire body and computing the revision can each take many
 turns on embedded CPUs. Copy metadata and retain the rows before yielding.
 Measure up to 512 records or about 64 KiB per turn (a single row is

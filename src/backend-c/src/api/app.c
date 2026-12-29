@@ -821,6 +821,7 @@ static mt_err_t apply_group_contents(mt_app_t *app, mt_ruleset_t *rs, mt_group_t
     }
     if (err == MT_OK) {
         live->rules_revision = 0;
+        mt_group_publish_rules(live);
         if (snapshot) { publish_snapshot(app, snapshot); snapshot = NULL; }
     }
     mt_ruleset_snapshot_free(snapshot);
@@ -839,7 +840,7 @@ mt_err_t mt_app_replace_group_rules(mt_app_t *app, mt_ruleset_t *rs, mt_rule_t *
     app_nf_enter(app);
     /* The metadata remains borrowed and unchanged; only rules transfer. */
     mt_group_t candidate = *mt_ruleset_group(rs);
-    candidate.rules = rules; candidate.n_rules = n;
+    candidate.rules = rules; candidate.n_rules = n; candidate.vector = NULL;
     mt_err_t err = apply_group_contents(app, rs, &candidate);
     mt_group_clear_rules(&candidate);
     app_nf_leave(app);
@@ -1710,6 +1711,9 @@ static mt_err_t apply_config(mt_app_t *app, mt_config_t *candidate, const char *
                 mt_rule_t **rows = live->rules;
                 live->rules = prior->rules;
                 prior->rules = rows;
+                mt_group_vector_t *vector = live->vector;
+                live->vector = prior->vector;
+                prior->vector = vector;
             }
         }
     }

@@ -126,7 +126,7 @@ static void config_revision(void *ud, const char *data, size_t size) {
 static bool snapshot_rows(void *ud, cJSON *parent, const mt_group_t *g,
                           const mt_subscription_t *s, bool overrides) {
     if (overrides) { return mt_rows_add_overrides(ud, parent, s); }
-    if (g) { return mt_rows_add(ud, parent, g->rules, NULL, g->n_rules); }
+    if (g) { return mt_rows_add(ud, parent, g, NULL, g->n_rules); }
     return mt_rows_add(ud, parent, NULL, s->rules, s->n_rules);
 }
 

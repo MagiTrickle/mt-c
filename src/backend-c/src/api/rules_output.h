@@ -17,8 +17,8 @@ cJSON *mt_sub_preview_output(mt_sub_rule_t *const *rules, size_t n, bool summary
 void mt_rows_send(mt_http_res_t *res, mt_http_deferred_t *pending, int status,
                   cJSON *body, mt_rows_output_t *out);
 
-/* The encoder owns retained rows. It never borrows the input vector. */
-bool mt_rows_add(mt_rows_output_t **out, cJSON *obj, mt_rule_t *const *group,
+/* The encoder retains an immutable vector or takes individual references. */
+bool mt_rows_add(mt_rows_output_t **out, cJSON *obj, const mt_group_t *group,
                  mt_sub_rule_t *const *sub, size_t n);
 bool mt_rows_add_overrides(mt_rows_output_t **out, cJSON *obj, const mt_subscription_t *s);
 /* Read the canonical payload without consuming this snapshot. On

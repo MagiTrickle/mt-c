@@ -311,6 +311,9 @@ TEST reused_snapshot_does_not_pin_a_second_set_of_domain_rows(void) {
         row->id = (mt_id_t){{(uint8_t)i, (uint8_t)(i >> 8), 1, 2}};
         ASSERT_EQ(MT_OK, mt_group_add_rule(cfg.groups[0], row));
     }
+    mt_group_publish_rules(cfg.groups[0]);
+    mt_group_vector_t *reader = mt_group_retain_vector(cfg.groups[0]);
+    ASSERT(reader);
     mt_cache_t *cache = mt_cache_create(0); ASSERT(cache);
     mt_dns_pipeline_t *p = mt_dns_pipeline_create(cache, 0, NULL, NULL); ASSERT(p);
     mt_app_deps_t deps = {.cfg = &cfg, .cache = cache, .pipeline = p};
@@ -325,6 +328,7 @@ TEST reused_snapshot_does_not_pin_a_second_set_of_domain_rows(void) {
         ASSERT_EQ(MT_OK, mt_app_reload_config(app, path));
         ASSERT_EQ(generation, mt_dns_pipeline_snapshot_generation(p));
         ASSERT(first == cfg.groups[0]->rules[0]);
+        ASSERT(reader == cfg.groups[0]->vector);
         ASSERT_EQ(1u, first->extra_refs);
         /* Reject both an identical proposal and one needing a new matcher
          * at persistence time. Neither may retire live rows on rollback. */
@@ -343,6 +347,8 @@ TEST reused_snapshot_does_not_pin_a_second_set_of_domain_rows(void) {
         ASSERT_EQ(0, unlink(path));
     }
     mt_app_destroy(app); mt_config_clear(&cfg);
+    ASSERT_EQ(1u, first->extra_refs);
+    mt_group_release_vector(reader);
     mt_id_t group, rule;
     ASSERT(mt_dns_pipeline_match_name(p, "d0.test", &group, &rule));
     ASSERT(mt_id_equal(expected, rule));

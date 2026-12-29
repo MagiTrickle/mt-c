@@ -186,6 +186,68 @@ TEST abort_during_measurement_or_partial_override_visit(void)
     PASS();
 }
 
+TEST shared_group_survives_edits_and_out_of_order_disconnects(void)
+{
+    mt_group_t live = {0};
+    for (size_t i = 0; i < ROWS; i++) {
+        mt_rule_t *row = mt_rule_new_fields("old", "domain", "before.test");
+        ASSERT(row);
+        row->id = (mt_id_t){{(uint8_t)i, (uint8_t)(i >> 8), 0, 0}};
+        ASSERT_EQ(MT_OK, mt_group_add_rule(&live, row));
+    }
+    mt_group_publish_rules(&live);
+    ASSERT(live.vector);
+    cJSON *ref = mt_group_rules_json(&live);
+    ASSERT(ref);
+    char *expected = mt_json_dump(ref);
+    ASSERT(expected);
+    cJSON_Delete(ref);
+    mt_rows_output_t *a = NULL, *b = NULL;
+    cJSON *first = mt_group_rules_output(&live, &a);
+    cJSON *second = mt_group_rules_output(&live, &b);
+    ASSERT(first && second && a && b);
+    /* Both readers keep a single reference to this vector. */
+    for (size_t i = 0; i < ROWS; i++) { ASSERT_EQ(0, live.rules[i]->extra_refs); }
+    mt_rule_t *replacement = mt_rule_new_fields("new", "domain", "after.test");
+    ASSERT(replacement);
+    ASSERT_EQ(MT_ERR_STATE, mt_group_add_rule(&live, replacement));
+    mt_group_t changed = {0};
+    ASSERT_EQ(MT_OK, mt_group_share_rules(&changed, &live));
+    ASSERT(!changed.vector && changed.rules != live.rules);
+    mt_rule_free(changed.rules[0]);
+    changed.rules[0] = replacement;
+    mt_group_publish_rules(&changed);
+    ASSERT(changed.vector && changed.vector != live.vector);
+    mt_group_clear_rules(&live);
+    ASSERT(!live.vector && !live.rules && !live.n_rules);
+    ASSERT_EQ(1, changed.rules[1]->extra_refs);
+    cJSON_Delete(first);
+    mt_rows_release(a);
+    ASSERT_EQ(1, changed.rules[1]->extra_refs);
+    size_t bytes;
+    ASSERT(mt_rows_prepare(b, second, &bytes));
+    cJSON_Delete(second);
+    ASSERT_EQ(strlen(expected), bytes);
+    uint8_t buf[513];
+    size_t pos = 0;
+    while (pos < bytes) {
+        size_t n = mt_rows_next(b, buf, sizeof(buf));
+        ASSERT(n && n <= bytes - pos);
+        ASSERT_EQ(0, memcmp(expected + pos, buf, n));
+        pos += n;
+    }
+    mt_rows_release(b);
+    cJSON_free(expected);
+    ASSERT_EQ(0, changed.rules[1]->extra_refs);
+    ASSERT_STR_EQ("after.test", changed.rules[0]->rule);
+    mt_rule_t *append = mt_rule_new_fields("", "keyword", "append");
+    ASSERT(append);
+    ASSERT_EQ(MT_OK, mt_group_add_rule(&changed, append));
+    ASSERT(!changed.vector && changed.n_rules == ROWS + 1);
+    mt_group_clear_rules(&changed);
+    PASS();
+}
+
 TEST short_replies_and_aborted_sends(void)
 {
     mt_rule_t rule = {.type = "domain", .rule = "foo.test"};
@@ -251,6 +313,7 @@ int main(int argc, char **argv)
     GREATEST_MAIN_BEGIN();
     RUN_TEST(bytes_and_content_length_survive_concurrent_edits);
     RUN_TEST(abort_during_measurement_or_partial_override_visit);
+    RUN_TEST(shared_group_survives_edits_and_out_of_order_disconnects);
     RUN_TEST(short_replies_and_aborted_sends);
     RUN_TEST(partial_arrays_and_missing_or_extra_markers_fail_closed);
     GREATEST_MAIN_END();

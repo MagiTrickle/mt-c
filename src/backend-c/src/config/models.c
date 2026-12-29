@@ -159,6 +159,49 @@ void mt_rule_free(mt_rule_t *r)
 
 /* ---- group ---- */
 
+struct mt_group_vector {
+    mt_rule_t **rows;
+    size_t count, refs;
+};
+
+/* Pin a whole immutable vector in constant time on a read. A local list
+ * can retain a much larger index than its JSON representation, so leave
+ * those groups on the per-row path. Failure is only a missed optimization. */
+void mt_group_publish_rules(mt_group_t *g)
+{
+    if (g->vector || g->subscription || g->n_rules < 256) { return; }
+    for (size_t i = 0; i < g->n_rules; i++) {
+        const mt_rule_t *r = g->rules[i];
+        if (!r || !r->inline_fields || r->namespace_index) { return; }
+    }
+    mt_group_vector_t *v = malloc(sizeof(*v));
+    if (v) {
+        *v = (mt_group_vector_t){.rows = g->rules, .count = g->n_rules, .refs = 1};
+        g->vector = v;
+    }
+}
+
+mt_group_vector_t *mt_group_retain_vector(const mt_group_t *g)
+{
+    mt_group_vector_t *v = g->vector;
+    if (!v || v->refs == SIZE_MAX) { return NULL; }
+    v->refs++;
+    return v;
+}
+
+static void free_rows(mt_rule_t **rows, size_t count)
+{
+    for (size_t i = 0; i < count; i++) { mt_rule_free(rows[i]); }
+    free(rows);
+}
+
+void mt_group_release_vector(mt_group_vector_t *v)
+{
+    if (--v->refs) { return; }
+    free_rows(v->rows, v->count);
+    free(v);
+}
+
 mt_group_t *mt_group_new(void)
 {
     mt_group_t *g = calloc(1, sizeof(*g));
@@ -172,8 +215,9 @@ void mt_group_clear_rules(mt_group_t *g)
 {
     mt_subscription_free(g->subscription);
     g->subscription = NULL;
-    for (size_t i = 0; i < g->n_rules; i++) { mt_rule_free(g->rules[i]); }
-    free(g->rules);
+    if (g->vector) { mt_group_release_vector(g->vector); }
+    else { free_rows(g->rules, g->n_rules); }
+    g->vector = NULL;
     g->rules = NULL;
     g->n_rules = 0;
 }
@@ -208,6 +252,11 @@ mt_err_t mt_config_grow_array(void ***arr, size_t n)
 mt_err_t mt_group_add_rule(mt_group_t *g, mt_rule_t *r)
 {
     if (g->subscription) { return MT_ERR_STATE; }
+    if (g->vector) {
+        if (g->vector->refs > 1) { return MT_ERR_STATE; }
+        free(g->vector);
+        g->vector = NULL;
+    }
     mt_err_t err = mt_config_grow_array((void ***)&g->rules, g->n_rules);
     if (err != MT_OK) {
         return err;
@@ -898,6 +947,7 @@ mt_err_t mt_config_add_group(mt_config_t *c, mt_group_t *g)
     if (err != MT_OK) {
         return err;
     }
+    mt_group_publish_rules(g);
     c->groups[c->n_groups++] = g;
     return MT_OK;
 }

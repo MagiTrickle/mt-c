@@ -189,7 +189,10 @@ int main(int argc, char **argv)
         return 1;
     }
     const char *generate = getenv("BENCH_GROUP_ROWS");
-    if (generate) { expand_group(&cfg, generate); }
+    if (generate) {
+        expand_group(&cfg, generate);
+        mt_group_publish_rules(cfg.groups[0]);
+    }
     uint64_t load = cpu_ns() - t;
     if (markers) { fputs("end load\n", stderr); }
     CHECK(cfg.n_groups + cfg.n_subscriptions == 1);

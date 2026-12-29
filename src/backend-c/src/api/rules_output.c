@@ -21,6 +21,8 @@ typedef union {
 typedef struct row_array {
     struct row_array *next;
     row_ref_t *refs;
+    mt_group_vector_t *vector;
+    mt_rule_t *const *shared;
     char *overrides;
     size_t bytes, count, index;
     bool group;
@@ -46,7 +48,9 @@ struct mt_rows_output {
  * be lower. Never reserve space for the entire uncompressed JSON body. */
 static atomic_size_t pending_bytes;
 
-static row_array_t *new_array(mt_rows_output_t **slot, size_t bytes, bool overrides)
+enum storage { REFERENCES, VECTOR, OVERRIDES };
+
+static row_array_t *new_array(mt_rows_output_t **slot, size_t bytes, enum storage storage)
 {
     if (!*slot) {
         *slot = calloc(1, sizeof(**slot));
@@ -63,16 +67,18 @@ static row_array_t *new_array(mt_rows_output_t **slot, size_t bytes, bool overri
         if (used > limit || charge > limit - used) { return NULL; }
     } while (!atomic_compare_exchange_weak_explicit(&pending_bytes, &used, used + charge,
                                                     memory_order_relaxed, memory_order_relaxed));
+    /* Charge the same logical bytes even if a reader can share the live
+     * vector. Edits can retire that generation while it is still in use. */
     row_array_t *a = calloc(1, sizeof(*a));
-    void *data = a ? mt_large_alloc(bytes) : NULL;
-    if (!data) {
+    void *data = a && storage != VECTOR ? mt_large_alloc(bytes) : NULL;
+    if (!a || (!data && storage != VECTOR)) {
         free(a);
         atomic_fetch_sub_explicit(&pending_bytes, charge, memory_order_relaxed);
         return NULL;
     }
     out->budget -= charge;
     a->bytes = bytes;
-    if (overrides) { a->overrides = data; }
+    if (storage == OVERRIDES) { a->overrides = data; }
     else { a->refs = data; }
     if (out->last) { out->last->next = a; }
     else { out->first = a; }
@@ -127,7 +133,7 @@ static void string_contents(encoder_t *e, const char *p)
  * or separating comma so no additional row state survives a short write. */
 static size_t encode(const row_array_t *a, size_t i, char *dst, size_t capacity)
 {
-    const mt_rule_t *g = a->group ? a->refs[i].group : NULL;
+    const mt_rule_t *g = a->shared ? a->shared[i] : (a->group ? a->refs[i].group : NULL);
     const mt_sub_rule_t *s = a->group ? NULL : a->refs[i].sub;
     if (!g && !s) { return SIZE_MAX; }
     encoder_t row = {.dst = dst, .capacity = capacity};
@@ -165,9 +171,12 @@ static void drop_array(mt_rows_output_t *out)
 {
     row_array_t *a = out->first;
     out->first = a->next;
-    while (a->index < a->count) { release_one(a); }
-    if (a->overrides) { mt_large_free(a->overrides, a->bytes); }
-    else { mt_large_free(a->refs, a->bytes); }
+    if (a->vector) { mt_group_release_vector(a->vector); }
+    else if (a->overrides) { mt_large_free(a->overrides, a->bytes); }
+    else {
+        while (a->index < a->count) { release_one(a); }
+        mt_large_free(a->refs, a->bytes);
+    }
     atomic_fetch_sub_explicit(&pending_bytes, a->bytes + sizeof(*a), memory_order_relaxed);
     free(a);
 }
@@ -205,15 +214,26 @@ static bool retain(row_array_t *a, mt_rule_t *g, mt_sub_rule_t *s)
     return true;
 }
 
-bool mt_rows_add(mt_rows_output_t **slot, cJSON *obj, mt_rule_t *const *group,
+bool mt_rows_add(mt_rows_output_t **slot, cJSON *obj, const mt_group_t *group,
                  mt_sub_rule_t *const *sub, size_t n)
 {
     if (!n || (group == NULL) == (sub == NULL) || n > SIZE_MAX / sizeof(row_ref_t)) { return false; }
-    row_array_t *a = new_array(slot, n * sizeof(row_ref_t), false);
-    if (!a) { return false; }
+    if (group && (!group->rules || n != group->n_rules)) { return false; }
+    mt_group_vector_t *v = group ? mt_group_retain_vector(group) : NULL;
+    row_array_t *a = new_array(slot, n * sizeof(row_ref_t), v ? VECTOR : REFERENCES);
+    if (!a) {
+        if (v) { mt_group_release_vector(v); }
+        return false;
+    }
     a->group = group != NULL;
-    for (size_t i = 0; i < n; i++) {
-        if (!retain(a, group ? group[i] : NULL, sub ? sub[i] : NULL)) { return false; }
+    if (v) {
+        a->vector = v;
+        a->shared = group->rules;
+        a->count = n;
+    } else {
+        for (size_t i = 0; i < n; i++) {
+            if (!retain(a, group ? group->rules[i] : NULL, sub ? sub[i] : NULL)) { return false; }
+        }
     }
     return mt_json_add_static(obj, "rules", cJSON_CreateRaw(ARRAY_MARK));
 }
@@ -243,7 +263,7 @@ bool mt_rows_add_overrides(mt_rows_output_t **slot, cJSON *obj, const mt_subscri
 {
     size_t bytes = encode_overrides(s, NULL, SIZE_MAX);
     if (!bytes || bytes == SIZE_MAX) { return false; }
-    row_array_t *a = new_array(slot, bytes, true);
+    row_array_t *a = new_array(slot, bytes, OVERRIDES);
     if (!a || bytes >= SIZE_MAX - (*slot)->rows_length ||
         encode_overrides(s, a->overrides, bytes) != bytes) { return false; }
     (*slot)->rows_length += bytes;
@@ -329,7 +349,7 @@ static bool next_piece(mt_rows_output_t *out, bool consume)
     } else if (out->cursor < a->count) {
         size_t n = encode(a, out->cursor++, out->scratch, out->longest);
         if (n == SIZE_MAX) { return false; }
-        if (consume) { release_one(a); }
+        if (consume && !a->vector) { release_one(a); }
         out->piece = out->scratch;
         out->left = n;
     } else {

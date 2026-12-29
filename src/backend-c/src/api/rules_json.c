@@ -45,7 +45,7 @@ static cJSON *sub_rule_json(const mt_sub_rule_t *r)
 /* cJSON normally holds 5-6 nodes per row while building the final string.
  * Keep just one row for large responses. Only cJSON output and array
  * punctuation can reach the raw value, never unescaped rule text. */
-static bool add_rows(cJSON *obj, mt_rule_t *const *group, mt_sub_rule_t *const *sub, size_t n,
+static bool add_rows(cJSON *obj, const mt_group_t *group, mt_sub_rule_t *const *sub, size_t n,
                      mt_rows_output_t **out)
 {
     /* Even short arrays can add up across groups in one HTTP response. */
@@ -54,7 +54,7 @@ static bool add_rows(cJSON *obj, mt_rule_t *const *group, mt_sub_rule_t *const *
         cJSON *arr = cJSON_AddArrayToObject(obj, "rules");
         if (!arr) { return false; }
         for (size_t i = 0; i < n; i++) {
-            cJSON *row = group ? mt_rule_json(group[i]) : sub_rule_json(sub[i]);
+            cJSON *row = group ? mt_rule_json(group->rules[i]) : sub_rule_json(sub[i]);
             if (!mt_json_append(arr, row)) { return false; }
         }
         return true;
@@ -64,7 +64,7 @@ static bool add_rows(cJSON *obj, mt_rule_t *const *group, mt_sub_rule_t *const *
     bool ok = false;
     for (size_t i = 0; i < n; i++) {
         if (mt_bytebuf_append_byte(&b, i ? ',' : '[') != MT_OK) { goto done; }
-        cJSON *row = group ? mt_rule_json(group[i]) : sub_rule_json(sub[i]);
+        cJSON *row = group ? mt_rule_json(group->rules[i]) : sub_rule_json(sub[i]);
         if (!row) { goto done; }
         char local[384];
         char *data = cJSON_PrintPreallocated(row, local, (int)sizeof(local), false)
@@ -90,7 +90,7 @@ cJSON *mt_group_rules_json(const mt_group_t *g)
 cJSON *mt_group_rules_output(const mt_group_t *g, mt_rows_output_t **rows)
 {
     cJSON *out = cJSON_CreateObject();
-    if (!out || !add_rows(out, g->rules, NULL, g->n_rules, rows)) { cJSON_Delete(out); return NULL; }
+    if (!out || !add_rows(out, g, NULL, g->n_rules, rows)) { cJSON_Delete(out); return NULL; }
     return out;
 }
 
@@ -107,7 +107,7 @@ cJSON *mt_group_output(const mt_group_t *g, bool with_rules, mt_rows_output_t **
         (g->profile && *g->profile && !add_text(obj, "profile", g->profile)) ||
         !cJSON_AddBoolToObject(obj, "enable", g->enable) ||
         !cJSON_AddNumberToObject(obj, "priority", g->priority) ||
-        (with_rules && !add_rows(obj, g->rules, NULL, g->n_rules, rows))) {
+        (with_rules && !add_rows(obj, g, NULL, g->n_rules, rows))) {
         cJSON_Delete(obj);
         return NULL;
     }
