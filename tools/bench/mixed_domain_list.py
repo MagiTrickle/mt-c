@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a two-million-rule fixture without namespace rules, for a disposable router."""
+"""Build mixed exact-name fixtures without namespace rules for a disposable router."""
 
 import argparse
 from bisect import bisect_right
@@ -14,6 +14,7 @@ EXACT = 1_950_000
 # separate files and get the ID of the file that contains them.
 EDITABLE = dict(wildcard=15_000, keyword=10_000, regex=2_000,
                 subnet=12_000, subnet6=6_000, glob=5_000)
+UNIFORM = 100_000_000 - sum(EDITABLE.values())
 
 
 def list_id(part):
@@ -32,14 +33,18 @@ def boundaries(directory):
     return cuts
 
 
+def subscription_header():
+    # A separate group keeps its files while the subscription syncs.
+    fixture.config("subscription", {}, 0)
+    print("groups:")
+    print("  - id: '87654321'\n    name: Exact\n    interface: blackhole\n    enable: true")
+    print("    rules:")
+
+
 def config(directory, previous, first, subscription=False):
     boundaries(directory)
     if subscription:
-        # A separate group keeps its files while the subscription syncs.
-        fixture.config("subscription", {}, first)
-        print("groups:")
-        print("  - id: '87654321'\n    name: Exact\n    interface: blackhole\n    enable: true")
-        print("    rules:")
+        subscription_header()
     else:
         fixture.config("group", EDITABLE, first)
     for part in range(1, 9):
@@ -64,10 +69,19 @@ def cases(directory, first, include_editable=True):
         print("-", "www." + host)
 
 
+def uniform_cases():
+    # Same names as COUNT=99950000 EXACT=uniform bench-namespace-list sorted.
+    points = {0, 1, 511, 512, 513, UNIFORM - 2, UNIFORM - 1, UNIFORM, UNIFORM + 1}
+    for i in sorted(points | set(range(0, UNIFORM, 1_000_003))):
+        host = f"h{i:08d}.bench.test"
+        print(list_id(1) if i < UNIFORM else "-", host)
+        print("-", "www." + host)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["names", "group", "cases", "subscription",
-                                         "feed", "feed-cases", "list-cases"])
+                                         "feed", "feed-cases", "list-cases", "uniform", "uniform-cases"])
     parser.add_argument("--first", type=int, choices=[0, 1], default=0)
     parser.add_argument("--directory", type=Path, help="compiler output directory")
     parser.add_argument("--previous", type=Path, help="initial directory when switching a running group")
@@ -81,6 +95,15 @@ def main():
         return
     if args.mode == "feed-cases":
         fixture.cases(EDITABLE, args.first)
+        return
+    if args.mode in ("uniform", "uniform-cases"):
+        if args.first or args.previous or args.directory:
+            parser.error("the uniform file is fixed during subscription changes")
+        if args.mode == "uniform":
+            subscription_header()
+            print(f"      - {{id: '{list_id(1)}', type: domain-list, rule: uniform, enable: true}}")
+        else:
+            uniform_cases()
         return
     if not args.directory:
         parser.error("--directory is required for config and list cases")

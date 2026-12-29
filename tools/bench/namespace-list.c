@@ -7,6 +7,7 @@
  * SCATTER=1 uses the same suffixes with 16 hex digits per host.
  * EXACT=1 selects the mixed_domain_list.py exact names and checks
  * that changes of case and extra labels both miss.
+ * EXACT=uniform uses the single-zone names and tests exact matches too.
  * An explicit COUNT uses eight digits. "sorted" streams the single-zone
  * fixture in compiler order so large tests need no plaintext staging. */
 #include "magitrickle/rulesnap.h"
@@ -39,11 +40,11 @@ static double cpu_seconds(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-static bool diverse, scatter, exact;
+static bool diverse, scatter, exact, uniform;
 
 static int name_for(char *name, size_t capacity, unsigned i)
 {
-    if (exact) {
+    if (exact && !uniform) {
         return snprintf(name, capacity, "www.d%08" PRIx32 ".zone%05u.test",
                         (uint32_t)i * UINT32_C(2654435761), i % 65521u);
     }
@@ -123,7 +124,7 @@ static void check_files(char **paths, size_t files, unsigned first, unsigned len
         size_t which = (size_t)id->b[3] - 0x44;
         CHECK(which < files && mt_id_equal(*id, items[which].id));
         if ((i - first) % 100 == 0) { CHECK(mt_matcher_match(matcher, name) == !exact); }
-        name[4] = exact ? 'D' : 'x';
+        name[4] = uniform ? 'H' : exact ? 'D' : 'x';
         CHECK(!mt_matcher_match(matcher, name + 4));
         if (i - first + 1 == next_report && next_report < length) {
             fprintf(stderr, "checked %u of %u keys\n", next_report, length);
@@ -177,7 +178,8 @@ int main(int argc, char **argv)
     }
     const char *shape = getenv("DIVERSE"), *hex = getenv("SCATTER");
     const char *strict = getenv("EXACT");
-    exact = strict && !strcmp(strict, "1");
+    uniform = strict && !strcmp(strict, "uniform");
+    exact = uniform || (strict && !strcmp(strict, "1"));
     scatter = hex && !strcmp(hex, "1");
     diverse = scatter || (shape && !strcmp(shape, "1"));
     if (exact && diverse) { return 2; }
@@ -208,7 +210,7 @@ int main(int argc, char **argv)
         return 0;
     }
     bool sorted = !strcmp(argv[1], "sorted");
-    if (sorted && (exact || diverse || !limit)) { return 2; }
+    if (sorted && ((exact && !uniform) || diverse || !limit)) { return 2; }
     bool generate_mode = sorted || !strcmp(argv[1], "generate");
     if (!generate_mode && strcmp(argv[1], "check")) { return 2; }
     int base = generate_mode ? 2 : 3;

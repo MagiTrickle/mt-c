@@ -67,6 +67,17 @@ class RuleTypes(unittest.TestCase):
                 exact = capture(mixed.cases, parts, first, False)
                 self.assertEqual(dynamic + exact, capture(mixed.cases, parts, first))
 
+    def test_uniform_exact_boundaries(self):
+        self.assertEqual(mixed.UNIFORM + sum(mixed.EDITABLE.values()), 100_000_000)
+        checks = [line.split() for line in capture(mixed.uniform_cases).splitlines()]
+        by_name = {host: owner for owner, host in checks}
+        self.assertEqual(len(checks), len(by_name))
+        self.assertLessEqual(len(checks), 254)
+        for i in (0, 1, 511, 512, 513, mixed.UNIFORM - 1, mixed.UNIFORM):
+            name = f"h{i:08d}.bench.test"
+            self.assertEqual(by_name[name], mixed.list_id(1) if i < mixed.UNIFORM else "-")
+            self.assertEqual(by_name["www." + name], "-")
+
     def test_windows(self):
         for shape in (*fixture.TYPES, *fixture.MIXTURES):
             with self.subTest(shape=shape):

@@ -68,6 +68,10 @@ jobs:
           build/host/bench-namespace-list generate |
             python3 -B ../../tools/compile_namespace.py --compact --exact --parts 8 /dev/stdin "$RUNNER_TEMP/domains"
           build/host/bench-namespace-list check-parts 0 "$RUNNER_TEMP/domains"/*.mtn
+          export EXACT=uniform
+          build/host/bench-namespace-list sorted |
+            python3 -B ../../tools/compile_namespace.py --compact --exact --presorted /dev/stdin "$RUNNER_TEMP/uniform.mtn"
+          build/host/bench-namespace-list check "$RUNNER_TEMP/uniform.mtn"
       - name: Check editable group and subscription rules across YAML and gzip
         if: matrix.task == 'build-test' && matrix.variant == 'generic'
         working-directory: src/backend-c

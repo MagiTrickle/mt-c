@@ -296,3 +296,38 @@ for each probe. Run `namespaceprobe 249 --cases feed-cases0` and
 Check both sets for addresses leaked from the other collection and
 compare all returned rule IDs to the saved YAML. Six source records
 change between feeds. The other 49,994 must retain their IDs.
+
+### A deliberately repetitive upper bound
+
+Keep the same two 50,000-row feeds and replace the exact group with
+one file containing 99,950,000 names such as `h00000000.bench.test`.
+This tests a logical count of 100 million without any namespaces. The
+numbered labels share nearly all page data. The
+[storage measurements](../namespace-storage/README.md) show how adding
+variety to the input changes the space required.
+
+Use the workstation build and variables above with no `DIVERSE` or
+`SCATTER` environment setting. Pipe names in reverse-byte sort order
+to avoid staging a text file.
+
+```sh
+(
+  set -eu
+  export EXACT=uniform COUNT=99950000
+  probe=src/backend-c/build/host/bench-namespace-list
+  "$probe" sorted |
+    python3 -B "$compiler" --presorted --compact --exact /dev/stdin "$work/uniform.mtn"
+  "$probe" check "$work/uniform.mtn"
+)
+python3 -B "$fixture" uniform > "$work/uniform.yaml"
+python3 -B "$fixture" uniform-cases > "$work/uniform-cases"
+```
+
+The standalone check requires every exact name to match, every
+capitalized spelling to miss and every hundredth name with an extra
+label to miss. For the live test, install `uniform.mtn` under `lists/`
+beside the configuration. Use the same feed update and restart as above.
+Use phases 31, 33 and 35 for the feed, then 32, 34 and 36 for the exact
+group with `MT_GROUP_ID=87654321` and `--cases uniform-cases`. These
+216 DNS samples per phase include page boundaries and both ends of the
+range. They are separate from the exhaustive matcher check.
