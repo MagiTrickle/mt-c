@@ -45,6 +45,24 @@ class RuleStoreTest(unittest.TestCase):
             self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
         self.assertFalse(list(self.root.glob("*.tmp.*")))
 
+    def test_missing_profile_cannot_be_confused_with_a_missing_file(self):
+        marker = self.root / "config.yaml"
+        data = self.root / "config.mtc"
+        marker.write_bytes(b"@config.mtc\n")
+        for field in (b"groups:", b"subscriptions:"):
+            header = HEADER.replace(field + b"\n- id:", field + b"\n- profile: missing\n  id:")
+            encoded = store(body(header))
+            data.write_bytes(encoded)
+            for path in (marker, data):
+                check = subprocess.run([BINARY, "--check-config", path], capture_output=True, timeout=10)
+                self.assertEqual(check.returncode, 1)
+                self.assertIn(b"invalid argument", check.stderr)
+                self.assertEqual(check.stdout, b"")
+                self.convert(path, self.output, "yaml", success=False)
+                self.assertFalse(self.output.exists())
+            self.assertEqual(data.read_bytes(), encoded)
+            self.assertEqual(marker.read_bytes(), b"@config.mtc\n")
+
     def test_explicit_sibling_check_and_export(self):
         marker = self.root / "config.yaml"
         data = self.root / "config.mtc"

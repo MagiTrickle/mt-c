@@ -1242,6 +1242,13 @@ static mt_err_t load_file(mt_config_t *cfg, const char *path, const mt_config_t 
     }
     mt_err_t err = load_yaml(cfg, file, NULL, 0, active, offline, require_snapshot_reuse);
     fclose(file);
+    /* Startup uses NOENT to keep defaults on a fresh installation. Once
+     * the file was opened, NOENT describes an unresolved reference (for
+     * example a missing routing profile) in a partially loaded config. */
+    if (err == MT_ERR_NOENT) {
+        MT_ERROR("configuration references a missing object, check routing profiles and lists");
+        return MT_ERR_INVAL;
+    }
     return err;
 }
 

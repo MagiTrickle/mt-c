@@ -6368,3 +6368,9 @@ recursive reference or API input syntax. Apply the same selection on
 offline reads, daemon start, reload and persistence. Exclusive exports
 still refuse occupied paths. Save by atomic replacement of the data file
 alone. Retain the normal startup progress checks for either file.
+
+Only a missing top-level configuration permits startup with defaults.
+The in-memory validator also uses `MT_ERR_NOENT` for a reference to a
+missing profile. Once a file is open, translate that result to
+`MT_ERR_INVAL` at the file boundary. Otherwise the daemon could start
+with a partially populated model. Preserve the in-memory validation API.

@@ -558,6 +558,28 @@ static bool put_text(const char *path, const char *text)
     return fclose(out) == 0 && ok;
 }
 
+TEST missing_profile_is_not_a_missing_configuration_file(void)
+{
+    char dir[] = "/tmp/mt-store-XXXXXX", path[128];
+    ASSERT(mkdtemp(dir));
+    snprintf(path, sizeof(path), "%s/config.yaml", dir);
+    const char *inputs[] = {
+        "configVersion: 0.8\ngroups: [{id: abcd0001, profile: missing}]\n",
+        "configVersion: 0.8\nsubscriptions: [{id: abcd0002, profile: missing}]\n"
+    };
+    for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); i++) {
+        mt_config_t cfg;
+        ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+        ASSERT_EQ(MT_ERR_NOENT, mt_config_load_file(&cfg, path));
+        ASSERT(put_text(path, inputs[i]));
+        ASSERT_EQ(MT_ERR_INVAL, mt_config_load_file(&cfg, path));
+        mt_config_clear(&cfg);
+        ASSERT_EQ(0, unlink(path));
+    }
+    ASSERT_EQ(0, rmdir(dir));
+    PASS();
+}
+
 TEST separate_compact_file_preserves_the_package_conffile(void)
 {
     char dir[] = "/tmp/mt-store-XXXXXX", marker[128], data[128], copy[128];
@@ -662,6 +684,7 @@ int main(int argc, char **argv)
     RUN_TEST(compact_save_compares_the_entire_decoded_stream_before_writing);
     RUN_TEST(checkpoint_services_io_without_exposing_a_partial_file);
     RUN_TEST(compact_noop_and_existing_export_do_not_need_free_space);
+    RUN_TEST(missing_profile_is_not_a_missing_configuration_file);
     RUN_TEST(separate_compact_file_preserves_the_package_conffile);
     RUN_TEST(separate_compact_file_has_one_fixed_regular_target);
     GREATEST_MAIN_END();
