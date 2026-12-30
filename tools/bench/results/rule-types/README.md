@@ -874,7 +874,7 @@ and check the remaining fields. Read 32 KiB of one additional rules
 response and close the connection. Check that the daemon PID, group
 metadata and configuration digest survive.
 
-The three runs returned identical arrays of 183,800,559 bytes and the
+The four runs returned identical arrays of 183,800,559 bytes and the
 same snapshot revision `f20456768a6bad61`. A snapshot is slightly larger
 on the Keenetic than on the generic host. The CSV gives total wall time
 to the final client read, before waiting on concurrent probes. RSS
@@ -893,10 +893,18 @@ measurements are process samples. VmHWM includes earlier operations.
   memberships. All three probes passed. Only the snapshot probe returned
   over SSH before the HTTP headers arrived. The DNS query duration
   excludes process startup, SSH and the subsequent ipset checks.
-* The snapshot header itself took 86 seconds in the last run. Both
+* The snapshot header itself took 86 seconds on `82697a9`. Both
   scheduling and hashing can delay the first byte. Use the
   [paired host runs](#dns-during-preparation-of-large-http-responses)
   to separate event loop batch length from whole-request latency.
+* On `b9d82f7` the first rules request took 14.86 seconds to receive
+  headers. The subsequent full group request could reuse the computed
+  array length and returned headers in 18 ms, down from 13.28 seconds
+  on `82697a9`. No preparation probes started within that interval.
+  The group still took 136.54 seconds to receive in full. The snapshot
+  requires its own revision hash and took 19.13 seconds for headers.
+  Both preparation probes and all three body probes passed. These
+  wall times are observations under differing host load.
 
 ### DNS during an HTTP save on KN-3812
 
