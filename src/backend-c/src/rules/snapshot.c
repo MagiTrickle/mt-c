@@ -55,11 +55,7 @@ mt_ruleset_snapshot_t *mt_ruleset_snapshot_build(const mt_config_t *cfg)
         }
         mt_matcher_t *m = append_snapshot_entry(snap, g->id, mt_group_routing_order(g),
                                                  strdup(g->name ? g->name : ""));
-        if (!m) { goto fail; }
-        for (size_t j = 0; j < g->n_rules; j++) {
-            const mt_rule_t *r = g->rules[j];
-            if (r->enable && mt_matcher_add_rule(m, r->type, r->rule, r->id) != MT_OK) { goto fail; }
-        }
+        if (!m || mt_matcher_add_group(m, g) != MT_OK) { goto fail; }
     }
 
     /* The matcher owns its pattern data. Borrow typed payloads directly

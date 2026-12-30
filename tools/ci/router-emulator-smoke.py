@@ -12,6 +12,7 @@ import argparse
 import hashlib
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
@@ -26,7 +27,9 @@ import time
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from compile_namespace import read_keys, write_index
 from router_emulator_updates import GitHubFixture, SIGNED_VERSION, UpdateTestError
 from sign_apk import sign_apk
 
@@ -37,6 +40,7 @@ API_HOST_PORT = 18881
 ROUTING_SCRIPT = Path(__file__).with_name("router-emulator-routing.sh")
 DHCP_SCRIPT = Path(__file__).with_name("router-emulator-dhcp.sh")
 RECOVERY_SCRIPT = Path(__file__).with_name("router-emulator-update-recovery.sh")
+UPGRADE_LIST = "/etc/magitrickle/state/lists/mtci-upgrade.mtn"
 
 
 class SmokeFailure(RuntimeError):
@@ -294,7 +298,11 @@ def install_package(serial, manager, guest_package):
         serial.run("opkg list-installed mt-c | grep -q '^mt-c - '")
     else:
         serial.run(f"apk --keys-dir /tmp/mtci-apk-keys verify {guest_package}", show_output=True)
-        run_package_command(serial, f"apk --keys-dir /tmp/mtci-apk-keys add {guest_package}", timeout=240)
+        # apk can start mt-c even if a dependency download fails. A retry
+        # then installs only the missing module, leaving the original daemon
+        # without DNS interception. Stage downloads before running scripts.
+        run_package_command(serial, f"apk --keys-dir /tmp/mtci-apk-keys add --cache-predownload {guest_package}",
+                            timeout=240)
         serial.run("apk info -e mt-c")
 
 
@@ -311,13 +319,29 @@ def check_running_service(serial):
 
 
 def record_upgrade_baseline(serial):
+    # Older releases cannot load a namespace-list rule. Keep a real index
+    # unreferenced in the disposable guest and reuse it across both hops.
+    index = io.BytesIO()
+    write_index(read_keys(io.BytesIO(b"upgrade.mtci.test\n")), index)
+    escaped = "".join(f"\\{byte:03o}" for byte in index.getvalue())
+    serial.run(
+        f"mkdir -p /etc/magitrickle/state/lists && test ! -L {UPGRADE_LIST} && "
+        f"{{ test -f {UPGRADE_LIST} || (set -C; printf '{escaped}' > {UPGRADE_LIST}); }} && "
+        f"test -s {UPGRADE_LIST}"
+    )
     serial.run(
         'set -- $(pidof magitrickled); test "$#" -eq 1 && '
         'echo "$1" > /tmp/mtci-upgrade.pid && '
         'sha256sum /proc/$1/exe | cut -d\' \' -f1 > /tmp/mtci-upgrade.sha256 && '
         "printf '\\n# mt-c upgrade conffile check\\n' >> /etc/config/magitrickle && "
-        'sha256sum /etc/config/magitrickle > /tmp/mtci-upgrade.config'
+        f"sha256sum /etc/config/magitrickle {UPGRADE_LIST} > /tmp/mtci-upgrade.config"
     )
+
+
+def record_upgrade_yaml(serial):
+    # The WebUI updater saves pending edits before downloading the package.
+    # Capture the resulting YAML, including the old version's writer format.
+    serial.run("sha256sum /etc/magitrickle/state/config.yaml > /tmp/mtci-upgrade.yaml")
 
 
 def check_upgraded_service(serial):
@@ -335,12 +359,12 @@ def check_upgraded_service(serial):
         '"$(cat /tmp/mtci-upgrade.sha256)" && '
         'test "$(sha256sum /proc/$1/exe | cut -d\' \' -f1)" = '
         '"$(sha256sum /usr/bin/magitrickled | cut -d\' \' -f1)" && '
-        'sha256sum -c /tmp/mtci-upgrade.config',
+        'sha256sum -c /tmp/mtci-upgrade.config && sha256sum -c /tmp/mtci-upgrade.yaml',
         timeout=80,
         show_output=True,
     )
     check_running_service(serial)
-    print("PASS: in-place package upgrade replaced the running executable and preserved the conffile", flush=True)
+    print("PASS: in-place upgrade replaced the running executable and preserved UCI, YAML and list files", flush=True)
 
 
 def router_api(path, data=None):
@@ -498,7 +522,8 @@ def run_webui_upgrade(serial, package, baseline_release, log_dir, browser_script
     fixture = GitHubFixture(package, release["suffix"], log_dir.parent / "update-fixture",
                             hook_failure_package, before_hook_failure=record_before_hook,
                             before_scenario_change=before_scenario_change, signing_key=signing_key,
-                            bootstrap_package=bootstrap_package)
+                            bootstrap_package=bootstrap_package,
+                            before_upgrade_download=lambda: record_upgrade_yaml(serial))
 
     def run_browser(bootstrap):
         name = "webui-bootstrap" if bootstrap else "webui-update"
@@ -627,6 +652,7 @@ def run_test(emulator, package, preset, log_dir, openwrt_version, baseline_packa
                 check_running_service(serial)
                 if baseline_release is None:
                     record_upgrade_baseline(serial)
+                    record_upgrade_yaml(serial)
             install = "opkg install" if manager == "opkg" else "apk add"
             if baseline_release is not None:
                 # Prove the package manager supplied the declared firewall

@@ -37,6 +37,11 @@ while keeping the previous route group for rollback. The mixed list has
 same mixed list against an empty cache after group construction.
 Workloads requiring APIs absent from the baseline are skipped by default.
 
+For editable rules, see the [group and subscription matrix](results/rule-types/README.md).
+It covers exact domains, suffixes, masks, literal keywords, regular expressions,
+IPv4 and IPv6 networks. The separate [compiled lists](results/namespace-storage/README.md)
+have different matching semantics and resource costs.
+
 For configuration I/O, run `make -C src/backend-c bench_config_io`. Each
 invocation uses a fresh process and reports CPU nanoseconds and peak RSS in
 KiB for 100,000 rows. Use new output paths and compare files with `cmp`.

@@ -30,6 +30,17 @@ typedef void (*mt_post_cb)(mt_loop_t *loop, void *ud);
 mt_err_t mt_loop_create(mt_loop_t **out);
 void mt_loop_destroy(mt_loop_t *loop);
 
+/* Loop-thread only. The parent watches the child's epoll fd and runs one
+ * ready batch at a time. Call mt_loop_run only on the parent. Stopping
+ * either loop stops both. Destroy the child outside its callbacks and
+ * before the parent. Children cannot themselves have children. */
+mt_err_t mt_loop_create_child(mt_loop_t *parent, mt_loop_t **out);
+
+/* Progress callback for synchronous work on the loop thread. Poll one
+ * nonblocking child batch without dispatching parent events. NULL, a
+ * non-child, a stopped loop and recursive polling are ignored. */
+void mt_loop_poll_child(void *child);
+
 /* events: EPOLLIN/EPOLLOUT/... (edge-trigger is NOT used; level-triggered). */
 mt_err_t mt_loop_add_fd(mt_loop_t *loop, int fd, uint32_t events, mt_fd_cb cb,
                         void *ud);

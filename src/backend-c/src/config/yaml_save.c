@@ -9,14 +9,21 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <libgen.h>
+#include <limits.h>
+#include <pthread.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <yaml.h>
+#include <zlib.h>
 
 #include "magitrickle/yamlio.h"
 #include "yaml_scalar.h"
+#include "rule_store.h"
+#include "magitrickle/bytebuf.h"
+#include "magitrickle/queue.h"
 
 typedef struct emit_buf {
     char *data;
@@ -49,6 +56,9 @@ typedef struct emitter_ctx {
     yaml_emitter_t emitter;
     bool failed;
     bool json;
+    bool header;
+    mt_config_json_rows_fn rows;
+    void *rows_ud;
     cJSON *root;
     struct { cJSON *node; const char *key; } stack[8];
     size_t depth;
@@ -232,6 +242,17 @@ static void seq_end(emitter_ctx_t *ctx)
     emit_event(ctx, &ev);
 }
 
+static bool custom_rows(emitter_ctx_t *ctx, const mt_group_t *g, const mt_subscription_t *s,
+                        bool overrides)
+{
+    if (!ctx->rows) { return false; }
+    if (!ctx->failed && (!ctx->depth || !ctx->rows(ctx->rows_ud, ctx->stack[ctx->depth - 1].node,
+                                                  g, s, overrides))) {
+        ctx->failed = true;
+    }
+    return true;
+}
+
 static void emit_rule(emitter_ctx_t *ctx, const mt_rule_t *r)
 {
     map_start(ctx);
@@ -269,9 +290,11 @@ static void emit_group(emitter_ctx_t *ctx, const mt_config_t *cfg, const mt_grou
     emit_bool(ctx, g->enable);
     emit_key(ctx, "priority");
     emit_u64(ctx, g->priority);
+    size_t rows = ctx->header ? 0 : g->n_rules;
+    if (rows && custom_rows(ctx, g, NULL, false)) { map_end(ctx); return; }
     emit_key(ctx, "rules");
-    seq_start(ctx, g->n_rules == 0);
-    for (size_t i = 0; i < g->n_rules && !ctx->failed; i++) {
+    seq_start(ctx, !rows);
+    for (size_t i = 0; i < rows && !ctx->failed; i++) {
         emit_rule(ctx, g->rules[i]);
     }
     seq_end(ctx);
@@ -321,7 +344,8 @@ static void emit_subscription(emitter_ctx_t *ctx, const mt_config_t *cfg, const 
     emit_u64(ctx, s->interval);
     emit_key(ctx, "last_update");
     emit_u64(ctx, s->last_update);
-    if (s->overrides_present || s->n_overrides > 0) {
+    if ((s->overrides_present || s->n_overrides > 0) &&
+        !(s->n_overrides && custom_rows(ctx, NULL, s, true))) {
         emit_key(ctx, "overrides");
         seq_start(ctx, s->n_overrides == 0);
         for (size_t i = 0; i < s->n_overrides && !ctx->failed; i++) {
@@ -334,9 +358,11 @@ static void emit_subscription(emitter_ctx_t *ctx, const mt_config_t *cfg, const 
         }
         seq_end(ctx);
     }
+    size_t rows = ctx->header ? 0 : s->n_rules;
+    if (rows && custom_rows(ctx, NULL, s, false)) { map_end(ctx); return; }
     emit_key(ctx, "rules");
-    seq_start(ctx, s->n_rules == 0);
-    for (size_t i = 0; i < s->n_rules && !ctx->failed; i++) {
+    seq_start(ctx, !rows);
+    for (size_t i = 0; i < rows && !ctx->failed; i++) {
         emit_sub_rule(ctx, s->rules[i]);
     }
     seq_end(ctx);
@@ -506,7 +532,7 @@ static void emit_config(emitter_ctx_t *ctx, const mt_config_t *cfg, const char *
     /* Preserve legacy canonical YAML for the default proxy configuration. */
     if (a->dns_proxy.mode != MT_DNS_MODE_PROXY) {
         emit_key(ctx, "mode");
-        emit_key(ctx, "nfqueue");
+        emit_string(ctx, "nfqueue");
     }
     if (a->dns_proxy.mode == MT_DNS_MODE_NFQUEUE ||
         a->dns_proxy.nfqueue.queue_num != MT_DNS_NFQUEUE_DEFAULT_QUEUE) {
@@ -642,20 +668,26 @@ static void emit_config(emitter_ctx_t *ctx, const mt_config_t *cfg, const char *
 
 mt_err_t mt_config_save_json(const mt_config_t *cfg, const char *version, cJSON **out)
 {
+    return mt_config_save_json_rows(cfg, version, out, NULL, NULL);
+}
+
+mt_err_t mt_config_save_json_rows(const mt_config_t *cfg, const char *version, cJSON **out,
+                                  mt_config_json_rows_fn rows, void *ud)
+{
     if (!cfg || !version || !out) { return MT_ERR_INVAL; }
     *out = NULL;
     mt_err_t err = mt_profiles_validate(cfg, NULL, 0);
     if (err != MT_OK) { return err; }
-    emitter_ctx_t ctx = {.json = true};
+    emitter_ctx_t ctx = {.json = true, .rows = rows, .rows_ud = ud};
     emit_config(&ctx, cfg, version);
     *out = json_finish(&ctx);
     return *out ? MT_OK : MT_ERR_NOMEM;
 }
 
 static mt_err_t emit_yaml(const mt_config_t *cfg, const char *version,
-                          yaml_write_handler_t *write_fn, void *output)
+                          yaml_write_handler_t *write_fn, void *output, bool header)
 {
-    emitter_ctx_t ctx = {0};
+    emitter_ctx_t ctx = {.header = header};
     if (!yaml_emitter_initialize(&ctx.emitter)) {
         return MT_ERR_NOMEM;
     }
@@ -698,7 +730,7 @@ mt_err_t mt_config_save_buffer(const mt_config_t *cfg, const char *version,
     mt_err_t err = mt_profiles_validate(cfg, NULL, 0);
     if (err != MT_OK) { return err; }
     emit_buf_t buf = {0};
-    err = emit_yaml(cfg, version, emit_buf_write, &buf);
+    err = emit_yaml(cfg, version, emit_buf_write, &buf, false);
     if (err != MT_OK) {
         free(buf.data);
         return err;
@@ -711,11 +743,65 @@ mt_err_t mt_config_save_buffer(const mt_config_t *cfg, const char *version,
 typedef struct {
     int fd;
     mt_err_t err;
+    gzFile gzip;
+    size_t written;
+    mt_store_save_t *save;
 } file_output_t;
+
+/* Storage is an on-disk choice. A save through any API, including a
+ * complete settings replacement, must retain it. Never open a FIFO here. */
+static mt_err_t config_format(char *path, mt_config_format_t *format, int *body)
+{
+    *format = MT_CONFIG_YAML;
+    struct stat st;
+    if (lstat(path, &st) < 0) { return errno == ENOENT ? MT_OK : mt_err_from_errno(errno); }
+    if (!S_ISREG(st.st_mode)) { return MT_ERR_INVAL; }
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) { return mt_err_from_errno(errno); }
+    unsigned char magic[sizeof(MT_STORE_MAGIC) - 1];
+    ssize_t n;
+    do { n = read(fd, magic, sizeof(magic)); } while (n < 0 && errno == EINTR);
+    mt_err_t err = n < 0 ? mt_err_from_errno(errno) : MT_OK;
+    if (n > 0 && magic[0] == '@') {
+        int target = -1;
+        err = mt_store_open_sibling(fd, path, &target);
+        close(fd);
+        if (err != MT_OK) { return err; }
+        if (lseek(target, (off_t)sizeof(magic), SEEK_SET) < 0) { close(target); return MT_ERR_IO; }
+        *body = target;
+        *format = MT_CONFIG_COMPACT;
+        return MT_OK;
+    } else if (n > 0 && magic[0] == (unsigned char)MT_STORE_MAGIC[0]) {
+        if ((size_t)n != sizeof(magic) || memcmp(magic, MT_STORE_MAGIC, sizeof(magic)) != 0) {
+            err = MT_ERR_PROTO;
+        } else {
+            *format = MT_CONFIG_COMPACT;
+            *body = fd; /* positioned at the start of the gzip member */
+            return MT_OK;
+        }
+    } else if (n >= 2 && magic[0] == 0x1f && magic[1] == 0x8b) {
+        *format = MT_CONFIG_GZIP;
+    }
+    close(fd);
+    return err;
+}
 
 static int emit_file_write(void *output, unsigned char *data, size_t len)
 {
     file_output_t *file = output;
+    mt_store_advance(file->save, len);
+    if (file->gzip) {
+        if (len > MT_CONFIG_GZIP_LIMIT - file->written || len > INT_MAX) {
+            file->err = MT_ERR_LIMIT;
+            return 0;
+        }
+        if (gzwrite(file->gzip, data, (unsigned)len) != (int)len) {
+            file->err = MT_ERR_IO;
+            return 0;
+        }
+        file->written += len;
+        return 1;
+    }
     while (len) {
         ssize_t n = write(file->fd, data, len);
         if (n < 0 && errno == EINTR) { continue; }
@@ -729,13 +815,82 @@ static int emit_file_write(void *output, unsigned char *data, size_t len)
     return 1;
 }
 
-mt_err_t mt_config_save_file(const mt_config_t *cfg, const char *version,
-                             const char *path)
+static int write_metadata(void *output, unsigned char *data, size_t length)
 {
-    if (!path) { return MT_ERR_INVAL; }
-    mt_err_t err = mt_profiles_validate(cfg, NULL, 0);
-    if (err != MT_OK) { return err; }
+    mt_store_save_t *meta = output;
+    mt_store_advance(meta, length);
+    meta->err = mt_bytebuf_append(&meta->data, data, length);
+    return meta->err == MT_OK;
+}
 
+static mt_err_t sync_data(int fd)
+{
+    int rc;
+    do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
+    return rc == 0 ? MT_OK : mt_err_from_errno(errno);
+}
+
+typedef struct {
+    int fd;
+    mt_queue_t *done;
+    mt_err_t err;
+} file_sync_t;
+
+static void *sync_worker(void *ud)
+{
+    file_sync_t *job = ud;
+    job->err = sync_data(job->fd);
+    mt_queue_close(job->done);
+    return NULL;
+}
+
+/* Flash writeback may take seconds. Only the caller can service DNS,
+ * access the model, or commit the file. Join before closing the fd.
+ * The empty queue provides a monotonic timed wait until close. */
+static mt_err_t sync_contents(int fd, mt_store_save_t *save)
+{
+    if (!save->progress) { return sync_data(fd); }
+    file_sync_t job = {.fd = fd, .done = mt_queue_create(1, MT_QUEUE_REJECT)};
+    if (!job.done) { return sync_data(fd); }
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, sync_worker, &job) != 0) {
+        mt_queue_destroy(job.done);
+        return sync_data(fd);
+    }
+    void *unused = NULL;
+    while (mt_queue_pop(job.done, &unused, 5) == MT_ERR_TIMEOUT) {
+        save->progress(save->ud);
+    }
+    pthread_join(worker, NULL);
+    mt_queue_destroy(job.done);
+    return job.err;
+}
+
+/* Replacing an existing file also restores private permissions and
+ * breaks hard links. Only skip the replacement for a stable private file. */
+static bool unchanged_store(const char *path, int fd, const mt_config_t *cfg,
+                            mt_store_save_t *save)
+{
+    FILE *stream = fdopen(fd, "rb");
+    if (!stream) { close(fd); return false; }
+    struct stat before, after;
+    bool same = fstat(fd, &before) == 0 && S_ISREG(before.st_mode) &&
+                (before.st_mode & 07777) == 0600 && before.st_uid == geteuid() &&
+                before.st_nlink == 1 && mt_store_matches(stream, cfg, save) &&
+                lstat(path, &after) == 0 && before.st_dev == after.st_dev &&
+                before.st_ino == after.st_ino && before.st_size == after.st_size &&
+                before.st_ctim.tv_sec == after.st_ctim.tv_sec &&
+                before.st_ctim.tv_nsec == after.st_ctim.tv_nsec &&
+                before.st_mtim.tv_sec == after.st_mtim.tv_sec &&
+                before.st_mtim.tv_nsec == after.st_mtim.tv_nsec &&
+                sync_contents(fd, save) == MT_OK;
+    return fclose(stream) == 0 && same;
+}
+
+static mt_err_t write_atomic(const mt_config_t *cfg, const char *version, const char *path,
+                             mt_config_format_t format, bool create_only, mt_store_save_t *save)
+{
+    mt_err_t err = MT_OK;
     /* atomic write: tmp in same dir + fsync + rename + dir fsync */
     char tmp_path[4096];
     int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.XXXXXX", path);
@@ -751,25 +906,85 @@ mt_err_t mt_config_save_file(const mt_config_t *cfg, const char *version,
         err = mt_err_from_errno(errno);
         close(fd); unlink(tmp_path); return err;
     }
-    file_output_t file = {.fd = fd};
-    err = emit_yaml(cfg, version, emit_file_write, &file);
+    file_output_t file = {.fd = fd, .save = save};
+    if (format == MT_CONFIG_COMPACT) {
+        unsigned char magic[] = MT_STORE_MAGIC;
+        if (!emit_file_write(&file, magic, sizeof(magic) - 1)) { err = file.err; }
+    }
+    if (format != MT_CONFIG_YAML && err == MT_OK) {
+        /* gzclose owns the duplicate. Keep fd for fsync after the trailer. */
+        int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        if (copy < 0) { err = mt_err_from_errno(errno); }
+        else if (!(file.gzip = gzdopen(copy, "wb1"))) { close(copy); err = MT_ERR_NOMEM; }
+    }
+    if (err == MT_OK) {
+        err = format == MT_CONFIG_COMPACT ? mt_store_write(file.gzip, cfg, save)
+                                          : emit_yaml(cfg, version, emit_file_write, &file, false);
+    }
     if (file.err != MT_OK) { err = file.err; }
-    if (err == MT_OK && fsync(fd) != 0) { err = mt_err_from_errno(errno); }
+    if (file.gzip && gzclose(file.gzip) != Z_OK && err == MT_OK) { err = MT_ERR_IO; }
+    if (err == MT_OK) { err = sync_contents(fd, save); }
     if (close(fd) != 0 && err == MT_OK) { err = mt_err_from_errno(errno); }
     if (err != MT_OK) {
         unlink(tmp_path);
         return err;
     }
 
-    if (rename(tmp_path, path) != 0) {
+    if (create_only) {
+        if (link(tmp_path, path) != 0) { err = mt_err_from_errno(errno); }
+        unlink(tmp_path);
+        if (err != MT_OK) { return err; }
+    } else if (rename(tmp_path, path) != 0) {
         err = mt_err_from_errno(errno);
         unlink(tmp_path);
         return err;
     }
 
-    /* fsync the directory so the rename is durable */
+    return MT_OK;
+}
+
+static mt_err_t save_file(const mt_config_t *cfg, const char *version, const char *path,
+                          mt_config_format_t format, bool create_only,
+                          void (*progress)(void *), void *ud)
+{
+    if (!path) { return MT_ERR_INVAL; }
+    mt_err_t err = mt_profiles_validate(cfg, NULL, 0);
+    if (err != MT_OK) { return err; }
     char dir_buf[4096];
-    snprintf(dir_buf, sizeof(dir_buf), "%s", path);
+    size_t length = strlen(path);
+    if (length >= sizeof(dir_buf)) { return MT_ERR_INVAL; }
+    memcpy(dir_buf, path, length + 1);
+    int body = -1;
+    if (!create_only) {
+        err = config_format(dir_buf, &format, &body);
+        if (err != MT_OK) { return err; }
+        path = dir_buf;
+    } else {
+        if (format != MT_CONFIG_YAML && format != MT_CONFIG_GZIP && format != MT_CONFIG_COMPACT) {
+            return MT_ERR_INVAL;
+        }
+        /* Do not write a complete temporary file for an occupied name.
+         * link() still enforces exclusive creation after a concurrent change. */
+        struct stat st;
+        if (lstat(path, &st) == 0) { return MT_ERR_EXIST; }
+        if (errno != ENOENT) { return mt_err_from_errno(errno); }
+    }
+    mt_store_save_t meta = {.progress = progress, .ud = ud};
+    bool same = false;
+    if (format == MT_CONFIG_COMPACT) {
+        mt_bytebuf_init_bounded(&meta.data, MT_STORE_META_LIMIT);
+        err = emit_yaml(cfg, version, write_metadata, &meta, true);
+        if (meta.err != MT_OK) { err = meta.err; }
+        if (body >= 0) {
+            if (err == MT_OK) { same = unchanged_store(path, body, cfg, &meta); }
+            else { close(body); }
+        }
+    }
+    if (err == MT_OK && !same) { err = write_atomic(cfg, version, path, format, create_only, &meta); }
+    mt_bytebuf_free(&meta.data);
+    if (err != MT_OK) { return err; }
+
+    /* fsync the directory so the rename is durable */
     const char *dir = dirname(dir_buf);
     int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd >= 0) {
@@ -777,4 +992,21 @@ mt_err_t mt_config_save_file(const mt_config_t *cfg, const char *version,
         close(dfd);
     }
     return MT_OK;
+}
+
+mt_err_t mt_config_save_file(const mt_config_t *cfg, const char *version, const char *path)
+{
+    return save_file(cfg, version, path, MT_CONFIG_YAML, false, NULL, NULL);
+}
+
+mt_err_t mt_config_save_with_progress(const mt_config_t *cfg, const char *version,
+                                     const char *path, void (*progress)(void *), void *ud)
+{
+    return save_file(cfg, version, path, MT_CONFIG_YAML, false, progress, ud);
+}
+
+mt_err_t mt_config_export_file(const mt_config_t *cfg, const char *version,
+                               const char *path, mt_config_format_t format)
+{
+    return save_file(cfg, version, path, format, true, NULL, NULL);
 }

@@ -16,6 +16,7 @@ Source: `config/config.go`, `config/app.go`, `config.go`
 | Contract | Detail | Test | C-verify |
 |---|---|---|---|
 | File location | `<AppStateDir>/config.yaml` (platform table in `constant/path_*.go`) | Gap | IT |
+| Configuration storage | New files use plain YAML. Existing gzip YAML and MTCFG1 tables retain their format on save, including settings replacement and pre-update saves. Offline conversion never overwrites a destination. See [format and limits](decisions.md#mtcfg1-file-layout). | test_rule_store, test_yamlio, test_settings | CT |
 | configVersion gate | must have prefix `0.` else load fails (`ErrConfigUnsupportedVersion`); missing file = OK (defaults) | Gap | DIFF |
 | Saved configVersion (D-99, supersedes D-98) | every build writes the fixed YAML format version `MT_CONFIG_VERSION` (`0.8.8`), independent of application/package version. Existing `0.*` files remain supported; the load gate and fields are unchanged | YAML roundtrip/rejection, production HTTP/settings save tests, real emulator upgrade/restart | UT+CT |
 | Overlay semantics | every present `app.*` scalar overrides the default; absent = keep default (pointer fields) | Gap | DIFF |
@@ -66,6 +67,8 @@ Routes (all under `/api/v1`):
 | POST /groups?save=bool | create; 200 group with rules |
 | GET/PUT/DELETE /groups/{id} | invalid hex id → 400; unknown → 404 (middleware); PUT keeps rules if `rules` absent; ID mismatch in body → 400 |
 | GET /groups/{id}/rules … | same pattern per-rule; unknown rule → 404 |
+| Group rule identity | POST appends with a fresh ID. Whole group and bulk rules PUT can reuse each known rule ID once. Duplicate reuse → 400. |
+| Group edits | Embedded NUL in YAML scalars, group JSON and strict JSON documents is invalid. Failed snapshot preparation on POST, PUT or DELETE and failed route application → 500. Keep the prior group and DNS snapshot, skip saving and attempt to restore the prior route. |
 | GET /subscriptions?with_rules | 200 list |
 | PUT /subscriptions?save | replace; 400 on invalid/dup; 200 `{"status":"ok"}` |
 | POST /subscriptions?save&fetch=bool | create; `fetch=true` downloads using `fetchInterface` before adding, without accepting client rules (D-67); dup ID → 409; missing url → 400 |
@@ -267,18 +270,36 @@ port verbatim). C-verify: DIFF corpus (see regex plan in
 - `domain`: exact, case-sensitive byte compare.
 - `namespace`: exact or `.`-boundary suffix; also matches leading-dot form
   (`.example.com`).
+- User groups can reference administrator-installed compiled files.
+  `domain-list` matches only exact, case-sensitive names. `namespace-list`
+  accepts ASCII case-insensitive names and their dot-boundary subdomains.
+  A dot escaped within a DNS label cannot begin a matching suffix.
+  Reject a file of the wrong kind before publishing the group. The journal
+  selects an ordinary exact rule, then an ordinary namespace, then the
+  first matching domain-list or namespace-list in group order, then
+  wildcard, wildcard-list and regex in their original relative order.
+  A `wildcard-list` treats each stored exact key as a plain `*.key`
+  mask, including the mandatory literal dot. Each file uses the ID of
+  its referencing rule. See
+  [local lists](../namespace-lists.md) for deployment and reload semantics.
 - `wildcard`: `*` any run of bytes (including empty), `?` exactly one byte,
   all other bytes including `.` and `\` literal; case-sensitive. Names use
   DNS ASCII/A-labels. The former IGLOU-EU/go-wildcard dot/question quirks are
   intentionally removed (decisions.md, **Wildcard literal matching**), matching
   upstream fix `9a640be`. No new escape syntax or label-boundary restriction.
   Imported `@mtc:` runtime patterns retain their separate ASCII case folding
-  and backslash escaping.
+  and backslash escaping. Indexing simple suffixes and keywords must
+  preserve the ID of the first matching pattern across both dialects
+  and intervening regexes.
 - `regex`: dlclark/regexp2 (.NET semantics), compiled with IgnoreCase,
   **unanchored substring match**; invalid regex matches nothing (and
   API/subscription validation may reject earlier); no match timeout is set
   (regexp2 default = no timeout → catastrophic backtracking possible;
   document, do not replicate unboundedness — see decisions D-07).
+  In the C backend, PCRE2 remains authoritative. Large groups may skip
+  expressions with a provably incompatible literal ending. Patterns outside
+  the recognized syntax stay eligible for the full check. Non-ASCII names
+  and control bytes bypass this filter when regexes are present.
 - `subnet`/`subnet6`: never match domain names. They are expanded by
   `RuleSet.sync()` directly into ipset entries: value parsed as CIDR or
   bare IP (/32, /128); IPv4 in `subnet` only, IPv6 in `subnet6` only;
@@ -411,11 +432,29 @@ Source: root Makefile, `files/**`, CI workflow.
   sysupgrade keep `/etc/magitrickle/`.
 - Entware init: rc.func wrapper `S99magitrickle` (PROCS=magitrickled);
   postinst restarts service. `_kn` adds ndm netfilter.d hook (socat).
-  The self-contained `_kn` init now uses one start path at any uptime: launch
-  once, wait up to 60 s for the existing netfilter status hook, and report
-  failure if the process exits or readiness times out. The former early-boot
-  detached respawn loop is intentionally removed; see decisions.md,
-  "Keenetic startup without uptime retry loop".
+  The self-contained `_kn` init starts the daemon once at any uptime.
+  On restart it waits up to 90 s for the old process to exit after
+  SIGTERM. If the single original PID is still present and the status
+  socket seen before SIGTERM is gone, the limit becomes 180 s from
+  the original signal. A failed signal with a live process or a shutdown timeout
+  prevents a second instance from starting.
+  On a successful WebUI package installation, a single replacement PID
+  executing the installed binary can satisfy the updater's final restart
+  through the same init script's idempotent `start` and routing check.
+  An unchanged process, multiple PIDs or an unverifiable executable still
+  require `restart`.
+  A new process normally has 180 s to bind the status socket or respond
+  on an existing path. If two samples of the open configuration file
+  show an increasing read position, the deadline moves to 360 s from
+  launch. After that evidence of reading, two new samples taken from
+  240 s onward can move it to 720 s from launch if the configuration
+  offset still advances or a large index is growing in memory.
+  Missing or stationary descriptors leave the normal timeout unchanged.
+  A newly observed bind or
+  the first response starts one 60 s wait for HTTP 204. An existing
+  process gets just the 60 s wait. A process exit or a timeout
+  fails the operation. See "Keenetic startup without uptime retry loop"
+  and "Keenetic startup with large local lists" in decisions.md.
 - OpenWrt init: procd, respawn, uci `magitrickle.main.enabled` gate,
   runs as configured user (default root).
 - Upgrade path: package replace + service restart; config preserved via
@@ -438,8 +477,9 @@ Source: root Makefile, `files/**`, CI workflow.
   leave the same daemon serving administrative recovery. Keenetic init still
   reports routing-readiness failure and leaves that live process available.
   Test real devices.
-- Deps (must stay valid for the C build): Entware `libc, iptables`
-  (+socat `_kn`); OpenWrt `libc, iptables-nft, iptables-mod-conntrack-extra,
+- The C backend links zlib directly on both platforms. Additional routing
+  dependencies include Entware `libc, iptables` (+socat `_kn`)
+  and OpenWrt `libc, iptables-nft, iptables-mod-conntrack-extra,
   kmod-ipt-nat, kmod-ipt-ipset, ip6tables-nft`.
 
 ## 11. Logging

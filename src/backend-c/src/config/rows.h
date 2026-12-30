@@ -4,6 +4,13 @@
 #include "magitrickle/hosts_json.h"
 #include "magitrickle/id_pool.h"
 #include "magitrickle/lookup.h"
+#include "magitrickle/models.h"
+
+/* MTCFG1 type codes are append-only. Code zero carries the literal type.
+ * Known type strings can be shared for the lifetime of an immutable row. */
+enum { MT_ROW_TYPES = 9 };
+extern char *const mt_row_types[MT_ROW_TYPES];
+unsigned char mt_row_type_code(const char *type);
 
 /* Models grown one row at a time always start with an empty vector. */
 mt_err_t mt_config_grow_array(void ***array, size_t count);

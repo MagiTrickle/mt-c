@@ -14,6 +14,7 @@
 #include "magitrickle/subparse.h"
 
 #include "rule_request.h"
+#include "rules_output.h"
 
 /* ---- request body -> models (subscription_converters.go equivalents) ------- */
 
@@ -305,7 +306,7 @@ static cJSON *parse_body_json(mt_http_req_t *req) {
     return mt_json_parse_document((const char *)body, body_len);
 }
 
-static cJSON *subscriptions_json(mt_subs_ctx_t *ctx, bool save_failed) {
+static cJSON *subscriptions_json(mt_subs_ctx_t *ctx, bool save_failed, mt_rows_output_t **rows) {
     cJSON *out = cJSON_CreateObject();
     if (!out) { return NULL; }
     if (save_failed &&
@@ -317,7 +318,7 @@ static cJSON *subscriptions_json(mt_subs_ctx_t *ctx, bool save_failed) {
     size_t n = mt_app_subscription_count(ctx->app);
     for (size_t i = 0; i < n; i++) {
         const mt_subscription_t *s = mt_app_subscription_at(ctx->app, i);
-        if (!mt_json_append(arr, mt_subscription_json(s))) { goto fail; }
+        if (!mt_json_append(arr, mt_subscription_output(s, rows))) { goto fail; }
     }
     return out;
 fail:
@@ -325,9 +326,15 @@ fail:
     return NULL;
 }
 
+static void send_subscriptions(mt_http_res_t *res, mt_subs_ctx_t *ctx, bool save_failed) {
+    mt_rows_output_t *rows = NULL;
+    cJSON *out = subscriptions_json(ctx, save_failed, &rows);
+    mt_rows_send(res, NULL, save_failed ? 500 : 200, out, rows);
+}
+
 static void handle_get_subscriptions(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     (void)req;
-    mt_http_res_write_json(res, 200, subscriptions_json(ud, false));
+    send_subscriptions(res, ud, false);
 }
 
 static void handle_put_subscriptions(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
@@ -390,7 +397,7 @@ static void handle_put_subscriptions(mt_http_req_t *req, mt_http_res_t *res, voi
         return;
     }
     if (maybe_save(ctx, req) != MT_OK) {
-        mt_http_res_write_json(res, 500, subscriptions_json(ctx, true));
+        send_subscriptions(res, ctx, true);
         return;
     }
     mt_http_res_write_json(res, 200, status_ok_json());
@@ -421,8 +428,8 @@ static void create_fetched(void *ud, mt_err_t err, mt_sub_rule_t **rules, size_t
         free(p); return;
     }
     if (p->save && p->ctx->config_path) {
-        err = mt_app_save_config(p->ctx->app, p->ctx->config_path,
-                                p->ctx->config_version ? p->ctx->config_version : "");
+        err = mt_app_save_tentative_config(p->ctx->app, p->ctx->config_path,
+                                          p->ctx->config_version ? p->ctx->config_version : "");
         if (err != MT_OK) {
             bool found;
             mt_err_t rollback = mt_app_remove_subscription_by_id(p->ctx->app, id, &found);
@@ -435,11 +442,12 @@ static void create_fetched(void *ud, mt_err_t err, mt_sub_rule_t **rules, size_t
     }
     const mt_subscription_t *sub = mt_app_find_subscription_by_id(p->ctx->app, id);
     cJSON *out = cJSON_CreateObject();
-    if (!out || !mt_json_add_static(out, "subscription", mt_subscription_json(sub))) {
+    mt_rows_output_t *rows = NULL;
+    if (!out || !mt_json_add_static(out, "subscription", mt_subscription_output(sub, &rows))) {
         cJSON_Delete(out);
         out = NULL;
     }
-    mt_http_deferred_json(p->response, 200, out);
+    mt_rows_send(NULL, p->response, 200, out, rows);
     free(p);
 }
 
@@ -456,7 +464,7 @@ static void begin_create(mt_subs_ctx_t *ctx, mt_subscription_t *sub,
     p->ctx = ctx; p->sub = sub;
     const char *save = mt_http_req_query(req, "save");
     p->save = !(save && strcmp(save, "false") == 0);
-    p->response = mt_http_res_defer(req, res);
+    p->response = mt_http_res_defer_fetch(req, res);
     mt_err_t err = p->response ? mt_sub_fetcher_submit_rules(ctx->fetcher, sub->url, sub->fetch_iface, create_fetched, p)
                                : MT_ERR_NOMEM;
     if (err != MT_OK) {
@@ -578,8 +586,9 @@ static void sync_finished(void *ud, mt_id_t id, mt_err_t err, bool changed) {
         }
     }
     const mt_subscription_t *sub = mt_app_find_subscription_by_id(p->ctx->app, id);
-    cJSON *out = mt_subscription_sync_json(sub);
-    mt_http_deferred_json(p->response, 200, out);
+    mt_rows_output_t *rows = NULL;
+    cJSON *out = mt_subscription_sync_output(sub, &rows);
+    mt_rows_send(NULL, p->response, 200, out, rows);
     free(p);
 }
 
@@ -590,7 +599,11 @@ static void preview_fetched(void *ud, mt_err_t err, mt_sub_rule_t **rules, size_
     if (err != MT_OK) {
         mt_http_deferred_error(p->response, err == MT_ERR_UPSTREAM ? 502 : err == MT_ERR_LIMIT ? 413 : 500,
                               err == MT_ERR_UPSTREAM ? "subscription fetch failed" : mt_err_str(err));
-    } else { mt_http_deferred_json(p->response, 200, mt_sub_preview_json(rules, n, p->summary)); }
+    } else {
+        mt_rows_output_t *rows = NULL;
+        cJSON *out = mt_sub_preview_output(rules, n, p->summary, &rows);
+        mt_rows_send(NULL, p->response, 200, out, rows);
+    }
     mt_sub_rules_free(rules, n); free(p);
 }
 
@@ -642,7 +655,7 @@ static void handle_sync_subscription(mt_http_req_t *req, mt_http_res_t *res, voi
         pending->ctx = ctx;
         const char *save = mt_http_req_query(req, "save");
         pending->save = !(save && strcmp(save, "false") == 0);
-        pending->response = mt_http_res_defer(req, res);
+        pending->response = mt_http_res_defer_fetch(req, res);
         if (!pending->response) {
             free(pending); cJSON_Delete(json);
             mt_http_res_write_error(res, 500, "out of memory");
@@ -683,8 +696,9 @@ static void handle_sync_subscription(mt_http_req_t *req, mt_http_res_t *res, voi
         mt_http_res_write_error(res, 500, "failed to save config file; changes are active only in memory"); return;
     }
     const mt_subscription_t *sub = mt_app_find_subscription_by_id(ctx->app, id);
-    cJSON *out = mt_subscription_sync_json(sub);
-    mt_http_res_write_json(res, 200, out);
+    mt_rows_output_t *rows = NULL;
+    cJSON *out = mt_subscription_sync_output(sub, &rows);
+    mt_rows_send(res, NULL, 200, out, rows);
 
 
 }
@@ -710,7 +724,7 @@ static void handle_get_subscription_rules(mt_http_req_t *req, mt_http_res_t *res
     if (ctx->fetcher) {
         pending_preview_t *p = calloc(1, sizeof(*p));
         if (!p) { mt_http_res_write_error(res, 500, "out of memory"); return; }
-        p->summary = summary; p->response = mt_http_res_defer(req, res);
+        p->summary = summary; p->response = mt_http_res_defer_fetch(req, res);
         mt_err_t err = p->response ? mt_sub_fetcher_submit_rules(ctx->fetcher, url, iface, preview_fetched, p)
                                    : MT_ERR_NOMEM;
         if (err != MT_OK) {
@@ -737,8 +751,9 @@ static void handle_get_subscription_rules(mt_http_req_t *req, mt_http_res_t *res
         return;
     }
 
-    cJSON *out = mt_sub_preview_json(rules, n_rules, summary);
-    mt_http_res_write_json(res, 200, out);
+    mt_rows_output_t *rows = NULL;
+    cJSON *out = mt_sub_preview_output(rules, n_rules, summary, &rows);
+    mt_rows_send(res, NULL, 200, out, rows);
 
     mt_sub_rules_free(rules, n_rules);
 }

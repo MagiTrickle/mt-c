@@ -56,6 +56,13 @@ void mt_dns_pipeline_set_service_hints(mt_dns_pipeline_t *p, bool enabled);
 void mt_dns_pipeline_set_snapshot(mt_dns_pipeline_t *p,
                                   mt_ruleset_snapshot_t *snap);
 
+/* Loop-thread token. Zero means no published snapshot. */
+uint64_t mt_dns_pipeline_snapshot_generation(const mt_dns_pipeline_t *p);
+
+/* Borrow on the loop until the next publication, only for this generation. */
+const mt_ruleset_snapshot_t *mt_dns_pipeline_snapshot_view(const mt_dns_pipeline_t *p,
+                                                          uint64_t generation);
+
 /* Read-only journal lookup on the loop thread. Match the question name
  * against the current rules without looking up IPs or emitting actions. */
 bool mt_dns_pipeline_match_name(const mt_dns_pipeline_t *p, const char *domain,

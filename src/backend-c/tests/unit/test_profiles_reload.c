@@ -6,10 +6,15 @@
 #include "magitrickle/app.h"
 #include "magitrickle/ipset.h"
 #include "magitrickle/profiles.h"
+#include "../../src/api/rules_output.h"
 
 /* Deterministic allocation failure before any privileged side effects. */
 mt_ipset_nl_t *__wrap_mt_ipset_nl_real_new(void);
 mt_ipset_nl_t *__wrap_mt_ipset_nl_real_new(void) { return NULL; }
+
+static size_t staging_budget = SIZE_MAX;
+size_t __wrap_mt_staging_budget(void);
+size_t __wrap_mt_staging_budget(void) { return staging_budget; }
 
 static const char *original =
     "configVersion: 0.8\nprofiles: [{id: old, name: Old, interfaces: [tun0, tun1]}]\n"
@@ -289,9 +294,155 @@ TEST guarded_reload_preserves_bindings_and_rolls_back_both_registries(void) {
 }
 #endif
 
+TEST reused_snapshot_does_not_pin_a_second_set_of_domain_rows(void) {
+    const char *text = "configVersion: 0.8\ngroups:\n"
+        "- {id: aabbccdd, name: G, enable: true, interface: blackhole, priority: 300, rules: []}\n";
+    char dir[] = "/tmp/mt-domain-reuse-XXXXXX", path[128];
+    ASSERT(mkdtemp(dir));
+    snprintf(path, sizeof(path), "%s/config.yaml", dir);
+    mt_config_t cfg;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, mt_config_load_buffer(&cfg, text, strlen(text)));
+    char label[1025];
+    memset(label, 'x', sizeof(label) - 1);
+    label[sizeof(label) - 1] = 0;
+    for (unsigned i = 0; i < 2048; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "d%u.test", i);
+        mt_rule_t *row = mt_rule_new_fields(i ? "" : label, MT_RULE_DOMAIN, name);
+        ASSERT(row);
+        row->enable = true;
+        row->id = (mt_id_t){{(uint8_t)i, (uint8_t)(i >> 8), 1, 2}};
+        ASSERT_EQ(MT_OK, mt_group_add_rule(cfg.groups[0], row));
+    }
+    mt_group_publish_rules(cfg.groups[0]);
+    mt_group_vector_t *reader = mt_group_retain_vector(cfg.groups[0]);
+    ASSERT(reader);
+    mt_rows_output_t *rows = NULL;
+    cJSON *tree = mt_group_rules_output(cfg.groups[0], &rows);
+    size_t length;
+    ASSERT(tree && rows && mt_rows_prepare(rows, tree, &length));
+    mt_rows_release(rows);
+    cJSON_Delete(tree);
+    size_t bytes = mt_group_vector_json_size(reader)->bytes;
+    ASSERT(bytes > 0 && mt_group_vector_json_size(reader)->longest > sizeof(label));
+    mt_cache_t *cache = mt_cache_create(0); ASSERT(cache);
+    mt_dns_pipeline_t *p = mt_dns_pipeline_create(cache, 0, NULL, NULL); ASSERT(p);
+    mt_app_deps_t deps = {.cfg = &cfg, .cache = cache, .pipeline = p};
+    mt_app_t *app = mt_app_create(&deps); ASSERT(app);
+    uint64_t generation = mt_dns_pipeline_snapshot_generation(p);
+    mt_rule_t *first = cfg.groups[0]->rules[0];
+    ASSERT_EQ(1u, first->extra_refs);
+    mt_id_t expected = first->id;
+    mt_config_format_t formats[] = {MT_CONFIG_YAML, MT_CONFIG_GZIP, MT_CONFIG_COMPACT};
+    for (size_t i = 0; i < sizeof(formats) / sizeof(*formats); i++) {
+        ASSERT_EQ(MT_OK, mt_config_export_file(&cfg, "0.8", path, formats[i]));
+        ASSERT_EQ(MT_OK, mt_app_reload_config(app, path));
+        ASSERT_EQ(generation, mt_dns_pipeline_snapshot_generation(p));
+        ASSERT(first == cfg.groups[0]->rules[0]);
+        ASSERT(reader == cfg.groups[0]->vector);
+        ASSERT_EQ(bytes, mt_group_vector_json_size(reader)->bytes);
+        ASSERT_EQ(1u, first->extra_refs);
+        /* Reject both an identical proposal and one needing a new matcher
+         * at persistence time. Neither may retire live rows on rollback. */
+        mt_config_t candidate;
+        ASSERT_EQ(MT_OK, mt_config_init_defaults(&candidate));
+        ASSERT_EQ(MT_OK, mt_config_load_file(&candidate, path));
+        if (i != 0) { candidate.groups[0]->priority++; }
+        ASSERT(mt_app_apply_config(app, &candidate, "/dev/null/config", "0.8") != MT_OK);
+        ASSERT_EQ(generation, mt_dns_pipeline_snapshot_generation(p));
+        ASSERT(reader == cfg.groups[0]->vector && bytes == mt_group_vector_json_size(reader)->bytes);
+        ASSERT(first == cfg.groups[0]->rules[0]);
+        ASSERT_EQ(1u, first->extra_refs);
+        mt_id_t group, rule;
+        ASSERT(mt_dns_pipeline_match_name(p, "d0.test", &group, &rule));
+        ASSERT(mt_id_equal(expected, rule));
+        mt_config_clear(&candidate);
+        ASSERT_EQ(0, unlink(path));
+    }
+    /* A cached measurement still has to fit the current request's
+     * budget, including scratch space for the longest escaped row. */
+    staging_budget = cfg.groups[0]->n_rules * sizeof(mt_rule_t *) + 512;
+    rows = NULL;
+    tree = mt_group_rules_output(cfg.groups[0], &rows);
+    staging_budget = SIZE_MAX;
+    ASSERT(tree && rows && !mt_rows_prepare(rows, tree, &length));
+    mt_rows_release(rows);
+    cJSON_Delete(tree);
+    mt_app_destroy(app); mt_config_clear(&cfg);
+    ASSERT_EQ(1u, first->extra_refs);
+    mt_group_release_vector(reader);
+    mt_id_t group, rule;
+    ASSERT(mt_dns_pipeline_match_name(p, "d0.test", &group, &rule));
+    ASSERT(mt_id_equal(expected, rule));
+    mt_dns_pipeline_destroy(p); mt_cache_destroy(cache);
+    ASSERT_EQ(0, rmdir(dir));
+    PASS();
+}
+
+TEST compact_reload_under_pressure_requires_the_same_published_snapshot(void) {
+    const char *text = "configVersion: 0.8\ngroups:\n"
+        "- {id: aabbccdd, name: G, enable: true, interface: blackhole, priority: 300, rules: ["
+        "{id: '12345678', type: domain, rule: a.test, enable: true}]}\n";
+    char dir[] = "/tmp/mt-reuse-XXXXXX", path[128];
+    ASSERT(mkdtemp(dir));
+    snprintf(path, sizeof(path), "%s/config.yaml", dir);
+    mt_config_t cfg;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, mt_config_load_buffer(&cfg, text, strlen(text)));
+    ASSERT_EQ(MT_OK, mt_config_export_file(&cfg, "0.8", path, MT_CONFIG_COMPACT));
+    mt_cache_t *cache = mt_cache_create(0); ASSERT(cache);
+    mt_dns_pipeline_t *p = mt_dns_pipeline_create(cache, 0, NULL, NULL); ASSERT(p);
+    mt_app_deps_t deps = {.cfg = &cfg, .cache = cache, .pipeline = p};
+    mt_app_t *app = mt_app_create(&deps); ASSERT(app);
+    mt_rule_t *first = cfg.groups[0]->rules[0];
+    uint64_t original_generation = mt_dns_pipeline_snapshot_generation(p);
+    staging_budget = sizeof(first) - 1;
+    ASSERT_EQ(MT_ERR_LIMIT, mt_app_reload_config(app, path));
+    staging_budget = sizeof(first);
+    ASSERT_EQ(MT_OK, mt_app_reload_config(app, path));
+    ASSERT(first == cfg.groups[0]->rules[0]);
+    ASSERT_EQ(0u, first->extra_refs);
+    ASSERT_EQ(original_generation, mt_dns_pipeline_snapshot_generation(p));
+
+    /* Every row is identical, but changing priority changes the DNS result
+     * order. Preserve the entire active registry when a second matcher
+     * cannot be admitted. */
+    mt_config_t edit;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&edit));
+    ASSERT_EQ(MT_OK, mt_config_load_buffer(&edit, text, strlen(text)));
+    edit.groups[0]->priority = 500;
+    ASSERT_EQ(MT_OK, mt_config_save_file(&edit, "0.8", path));
+    ASSERT_EQ(MT_ERR_LIMIT, mt_app_reload_config(app, path));
+    ASSERT_EQ(300, cfg.groups[0]->priority);
+    ASSERT_EQ(0u, first->extra_refs);
+    ASSERT_EQ(original_generation, mt_dns_pipeline_snapshot_generation(p));
+    mt_id_t gid, rid;
+    ASSERT(mt_dns_pipeline_match_name(p, "a.test", &gid, &rid));
+    ASSERT(mt_id_equal(rid, first->id));
+    staging_budget = SIZE_MAX;
+    ASSERT_EQ(MT_OK, mt_app_reload_config(app, path));
+    ASSERT_EQ(500, cfg.groups[0]->priority);
+    ASSERT(first == cfg.groups[0]->rules[0]);
+    ASSERT(mt_dns_pipeline_snapshot_generation(p) != original_generation);
+    edit.groups[0]->rules[0]->enable = false;
+    ASSERT_EQ(MT_OK, mt_config_save_file(&edit, "0.8", path));
+    staging_budget = sizeof(first);
+    ASSERT_EQ(MT_ERR_LIMIT, mt_app_reload_config(app, path));
+    ASSERT(mt_dns_pipeline_match_name(p, "a.test", &gid, &rid));
+    staging_budget = SIZE_MAX;
+    ASSERT_EQ(MT_OK, mt_app_reload_config(app, path));
+    ASSERT(!mt_dns_pipeline_match_name(p, "a.test", &gid, &rid));
+    mt_config_clear(&edit); mt_app_destroy(app); mt_config_clear(&cfg);
+    mt_dns_pipeline_destroy(p); mt_cache_destroy(cache);
+    ASSERT_EQ(0, unlink(path)); ASSERT_EQ(0, rmdir(dir)); PASS();
+}
+
 GREATEST_MAIN_DEFS();
 int main(int argc, char **argv) {
     GREATEST_MAIN_BEGIN();
+    RUN_TEST(compact_reload_under_pressure_requires_the_same_published_snapshot);
+    RUN_TEST(reused_snapshot_does_not_pin_a_second_set_of_domain_rows);
     RUN_TEST(invalid_direct_routes_cannot_be_saved_or_applied);
     RUN_TEST(prepared_apply_keeps_original_objects_until_persistence_succeeds);
 #ifdef MT_ENTWARE_KN

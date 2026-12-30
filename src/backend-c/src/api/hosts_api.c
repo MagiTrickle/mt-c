@@ -132,7 +132,7 @@ static void preview_rules(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     if (!ctx->fetcher) { mt_http_res_write_error(res, 503, "Hosts subscription worker unavailable"); return; }
     hosts_pending_t *pending = calloc(1, sizeof(*pending));
     if (!pending) { mt_http_res_write_error(res, 500, "out of memory"); return; }
-    pending->ctx = ctx; pending->response = mt_http_res_defer(req, res);
+    pending->ctx = ctx; pending->response = mt_http_res_defer_fetch(req, res);
     mt_err_t err = pending->response ? mt_sub_fetcher_submit_hosts(ctx->fetcher, url, iface, preview_done, pending) : MT_ERR_NOMEM;
     if (err != MT_OK) {
         mt_http_res_cancel_defer(res); free(pending);
@@ -187,7 +187,7 @@ static void sync_subscription(mt_http_req_t *req, mt_http_res_t *res, void *ud) 
     if (!pending) { cJSON_Delete(json); mt_http_res_write_error(res, 500, "out of memory"); return; }
     pending->ctx = ctx;
     const char *save = mt_http_req_query(req, "save"); pending->save = !save || strcmp(save, "false");
-    pending->response = mt_http_res_defer(req, res);
+    pending->response = mt_http_res_defer_fetch(req, res);
     mt_err_t err = pending->response ? mt_app_hosts_sync(ctx->app, ctx->fetcher, id,
         (int64_t)time(NULL), override, sync_done, pending) : MT_ERR_NOMEM;
     cJSON_Delete(json); /* Accepted jobs own the interface before request data is released. */

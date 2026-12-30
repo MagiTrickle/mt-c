@@ -6,6 +6,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -32,6 +33,8 @@ static atomic_bool hold_resolver, resolver_entered, hold_send;
 static atomic_uint held_sends;
 static atomic_int held_fd;
 static mt_fake_ipset_nl_t *current_ipset;
+static atomic_bool fail_group_add;
+static atomic_uint fail_group_creates;
 static mt_fake_ipt_t *current_iptables4;
 
 /* Address discovery is a netlink-backed transport too. Keep the loopback
@@ -226,7 +229,15 @@ mt_ruleset_snapshot_t *__wrap_mt_ruleset_snapshot_build(const mt_config_t *cfg)
 mt_ipset_nl_t *__wrap_mt_ipset_nl_real_new(void);
 mt_ipset_nl_t *__wrap_mt_ipset_nl_real_new(void)
 {
+    if (atomic_load(&fail_group_creates)) {
+        atomic_fetch_sub(&fail_group_creates, 1);
+        current_ipset = NULL;
+        return NULL;
+    }
     current_ipset = mt_fake_ipset_nl_new();
+    if (current_ipset && atomic_exchange(&fail_group_add, false)) {
+        mt_fake_ipset_nl_fail_next(current_ipset, FAKE_IPSET_CALL_ADD, MT_ERR_SYS);
+    }
     return current_ipset ? mt_fake_ipset_nl_as_transport(current_ipset) : NULL;
 }
 
@@ -273,13 +284,6 @@ static int bound_socket(int type, uint16_t *port)
     if (bind(fd, (struct sockaddr *)&address, length) || getsockname(fd, (struct sockaddr *)&address, &length)) { close(fd); return -1; }
     *port = ntohs(address.sin_port); return fd;
 }
-static uint16_t unused_port(void)
-{
-    uint16_t port = 0;
-    int fd = bound_socket(SOCK_STREAM, &port);
-    if (fd >= 0) { close(fd); }
-    return port;
-}
 static bool port_is_available(int type, uint16_t port)
 {
     int fd = socket(AF_INET, type, 0);
@@ -295,6 +299,26 @@ static bool port_is_available(int type, uint16_t port)
     bool available = bind(fd, (struct sockaddr *)&address, sizeof(address)) == 0;
     if (available && type == SOCK_STREAM) { available = listen(fd, 1) == 0; }
     close(fd); return available;
+}
+
+/* A configured port must survive an admin-only startup, recovery and
+ * rollback. Ports returned by bind(0) can be taken by the mock admin
+ * listener or a client connection before the proxy is started. Keep
+ * the fixed ports below Linux's default ephemeral range, check both
+ * DNS transports and advance even when the previous port is idle. */
+static uint16_t unused_port(void)
+{
+    enum { first = 12000, count = 18000 };
+    static unsigned int cursor;
+    if (!cursor) { cursor = first + (unsigned int)getpid() % count; }
+    for (unsigned int i = 0; i < count; ++i) {
+        uint16_t port = (uint16_t)cursor;
+        if (++cursor == first + count) { cursor = first; }
+        if (port_is_available(SOCK_STREAM, port) && port_is_available(SOCK_DGRAM, port)) {
+            return port;
+        }
+    }
+    return 0;
 }
 
 typedef struct dns_stub {
@@ -512,11 +536,14 @@ static harness_t *harness_start_config(uint16_t upstream, bool enabled_group, bo
     app->http_web.auth.enabled = auth;
     mt_strset(&app->http_web.host.address, "127.0.0.1"); app->http_web.host.port = ephemeral ? 0 : unused_port();
     mt_strset(&app->dns_proxy.host.address, "127.0.0.1"); app->dns_proxy.host.port = ephemeral ? 0 : unused_port();
+    if (!ephemeral && (!app->http_web.host.port || !app->dns_proxy.host.port)) { goto fail; }
     /* A dormant proxy upstream must never prevent an NFQUEUE startup. */
     mt_strset(&app->dns_proxy.upstream.address, mode == MT_DNS_MODE_NFQUEUE ? "unresolvable.invalid" : "127.0.0.1");
     app->dns_proxy.upstream.port = upstream;
     app->dns_proxy.disable_remap53 = true; app->netfilter.disable_ipv4 = !routing_unavailable; app->netfilter.disable_ipv6 = true;
-    if (ephemeral) {
+    /* The group fixture tests persistence with both IP families disabled.
+     * Enabling IPv4 there would send real route rules through the mock rtnl. */
+    if (ephemeral && !enabled_group) {
         app->dns_proxy.disable_remap53 = false;
         app->netfilter.disable_ipv4 = false;
         mt_strset(&app->link[0], "lo");
@@ -731,24 +758,82 @@ done:
     PASS();
 }
 
+static enum greatest_test_res check_compact_replacement(harness_t *h)
+{
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s.new", h->path);
+    ASSERT_EQ(MT_OK, mt_config_convert_file(h->path, MT_CONFIG_VERSION, tmp, MT_CONFIG_COMPACT));
+    ASSERT_EQ(0, rename(tmp, h->path));
+    uint16_t web = h->daemon.ports.http;
+    cJSON *response = NULL;
+    ASSERT_EQ(200, request(web, "GET", "/api/v1/system/config/snapshot", NULL, &response));
+    ASSERT(cJSON_ReplaceItemInObjectCaseSensitive(item(item(response, "config"), "app"),
+                                                 "logLevel", cJSON_CreateString("warn")));
+    char *body = cJSON_PrintUnformatted(response);
+    cJSON_Delete(response);
+    ASSERT(body);
+    int applied = request(web, "POST", "/api/v1/system/config/apply", body, &response);
+    free(body);
+    cJSON_Delete(response);
+    int saved = request(web, "POST", "/api/v1/system/config/save", NULL, &response);
+    cJSON_Delete(response);
+    char magic[8];
+    FILE *file = fopen(h->path, "rb");
+    ASSERT(file);
+    size_t bytes = fread(magic, 1, sizeof(magic), file);
+    fclose(file);
+    mt_config_t restored = {0};
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&restored));
+    mt_err_t loaded = mt_config_load_file(&restored, h->path);
+    ASSERT_EQ(200, applied);
+    ASSERT_EQ(200, saved);
+    ASSERT_EQ(sizeof(magic), bytes);
+    ASSERT_EQ(0, memcmp(magic, "\211MTCFG1\n", sizeof(magic)));
+    ASSERT_EQ(MT_OK, loaded);
+    ASSERT_STR_EQ("warn", restored.app.log_level);
+    ASSERT_EQ(1u, restored.n_groups);
+    ASSERT_EQ(1u, restored.groups[0]->n_rules);
+    ASSERT_STR_EQ("example.test", restored.groups[0]->rules[0]->rule);
+    mt_config_clear(&restored);
+    PASS();
+}
+
+TEST compact_file_survives_http_replacement_and_save(void)
+{
+    harness_t *h = harness_start_ports(53, true, true, MT_DNS_MODE_PROXY);
+    ASSERT(h);
+    enum greatest_test_res result = check_compact_replacement(h);
+    harness_stop(h);
+    return result;
+}
+
 TEST major_release_keeps_http_saved_configuration_reloadable(void)
 {
-    dns_stub_t stub; ASSERT(stub_start(&stub, 12)); harness_t *h = harness_start(stub.port, true); ASSERT(h);
+    /* Both the DNS proxy and the mock admin listener bind before the web
+     * listener. Let the kernel select each port at bind time. This test
+     * never queries DNS, so it needs no upstream thread. */
+    harness_t *h = harness_start_ports(53, true, true, MT_DNS_MODE_PROXY);
+    ASSERT(h);
     cJSON *response = NULL;
-    ASSERT_EQ(200, request(h->daemon.ports.http, "POST", "/api/v1/system/config/save", NULL, &response));
+    int status = request(h->daemon.ports.http, "POST", "/api/v1/system/config/save", NULL, &response);
     cJSON_Delete(response);
-    char *saved = read_file(h->path); ASSERT(saved);
+    char *saved = read_file(h->path);
+    mt_config_t restored = {0};
+    mt_err_t loaded = mt_config_init_defaults(&restored);
+    if (loaded == MT_OK) { loaded = mt_config_load_file(&restored, h->path); }
+    harness_stop(h);
+    ASSERT_EQ(200, status);
+    ASSERT(saved);
     ASSERT_STR_EQ("1.0.0", MT_VERSION);
     ASSERT(strstr(saved, "configVersion: 0.8.8\n") == saved);
     ASSERT(strstr(saved, "configVersion: 1.0.0") == NULL);
     free(saved);
-    mt_config_t restored; ASSERT_EQ(MT_OK, mt_config_init_defaults(&restored));
-    ASSERT_EQ(MT_OK, mt_config_load_file(&restored, h->path));
+    ASSERT_EQ(MT_OK, loaded);
     ASSERT_EQ((size_t)1, restored.n_groups);
     ASSERT_STR_EQ("Keep", restored.groups[0]->name);
     ASSERT_EQ((size_t)1, restored.groups[0]->n_rules);
     mt_config_clear(&restored);
-    harness_stop(h); stub_stop(&stub); PASS();
+    PASS();
 }
 
 TEST projection_is_strict_and_preserves_hidden_settings(void)
@@ -1390,6 +1475,120 @@ TEST live_acknowledgement_cannot_escalate_to_dns_restart(void)
     free(before); free(after); cJSON_Delete(snapshot); cJSON_Delete(ack); cJSON_Delete(failed); harness_stop(h); stub_stop(&stub); PASS();
 }
 
+TEST failed_snapshot_cancels_group_create_and_delete(void)
+{
+    dns_stub_t stub;
+    ASSERT(stub_start(&stub, 21));
+    harness_t *h = harness_start(stub.port, true);
+    ASSERT(h);
+    uint16_t web = h->config.app.http_web.host.port;
+    uint16_t dns = h->config.app.dns_proxy.host.port;
+    char *before = read_file(h->path);
+    ASSERT(before);
+    const char *path = "/api/v1/groups/bbccddee";
+    const char *create = "{\"id\":\"bbccddee\",\"name\":\"Added\",\"interface\":\"blackhole\","
+                         "\"enable\":true,\"rules\":[{\"type\":\"domain\","
+                         "\"rule\":\"added.test\",\"enable\":true}]}";
+    cJSON *out = NULL;
+    atomic_store(&fail_snapshot, 1);
+    ASSERT_EQ(500, request(web, "POST", "/api/v1/groups?save=true", create, &out));
+    cJSON_Delete(out);
+    ASSERT_EQ(404, request(web, "GET", path, NULL, &out));
+    cJSON_Delete(out);
+    atomic_store(&fail_snapshot, 1);
+    ASSERT_EQ(500, request(web, "DELETE", "/api/v1/groups/aabbccdd?save=true", NULL, &out));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, request(web, "GET", "/api/v1/groups/aabbccdd", NULL, &out));
+    ASSERT_STR_EQ("Keep", text_value(out, "name"));
+    cJSON_Delete(out);
+    char *after = read_file(h->path);
+    ASSERT(after);
+    ASSERT_STR_EQ(before, after);
+    free(before);
+    free(after);
+    ASSERT_EQ(1, dns_query(dns, false, false, NULL));
+    ASSERT_EQ(200, request(web, "GET", "/test/state", NULL, &out));
+    ASSERT_EQ(1, item(out, "set_entries")->valueint);
+    cJSON_Delete(out);
+    ASSERT_EQ(200, request(web, "POST", "/api/v1/groups?save=true", create, &out));
+    ASSERT_STR_EQ("Added", text_value(out, "name"));
+    cJSON_Delete(out);
+    ASSERT_EQ(200, request(web, "DELETE", path, NULL, &out));
+    cJSON_Delete(out);
+    ASSERT_EQ(404, request(web, "GET", path, NULL, &out));
+    cJSON_Delete(out);
+    harness_stop(h);
+    stub_stop(&stub);
+    PASS();
+}
+
+TEST route_change_failure_restores_rules_before_saving(void)
+{
+    dns_stub_t stub;
+    ASSERT(stub_start(&stub, 21));
+    harness_t *h = harness_start(stub.port, true);
+    ASSERT(h);
+    uint16_t web = h->config.app.http_web.host.port;
+    uint16_t dns = h->config.app.dns_proxy.host.port;
+    char *before = read_file(h->path);
+    ASSERT(before);
+    const char *path = "/api/v1/groups/aabbccdd?with_rules=true";
+    const char *update = "{\"name\":\"Updated\",\"priority\":77,\"interface\":\"blackhole\","
+                         "\"enable\":true,\"rules\":[{\"type\":\"subnet\","
+                         "\"rule\":\"192.0.2.0/24\",\"enable\":true}]}";
+    cJSON *out = NULL;
+    for (unsigned attempt = 0; attempt < 2; attempt++) {
+        if (attempt == 0) { atomic_store(&fail_snapshot, 1); }
+        else { atomic_store(&fail_group_add, true); }
+        ASSERT_EQ(500, request(web, "PUT", "/api/v1/groups/aabbccdd?save=true", update, &out));
+        cJSON_Delete(out);
+        ASSERT(!atomic_load(&fail_group_add));
+        ASSERT_EQ(200, request(web, "GET", path, NULL, &out));
+        ASSERT_STR_EQ("Keep", text_value(out, "name"));
+        ASSERT_STR_EQ("example.test", text_value(cJSON_GetArrayItem(item(out, "rules"), 0), "rule"));
+        cJSON_Delete(out);
+        char *after = read_file(h->path);
+        ASSERT(after);
+        ASSERT_STR_EQ(before, after);
+        free(after);
+        ASSERT_EQ(1, dns_query(dns, attempt == 1, false, NULL));
+        ASSERT_EQ(200, request(web, "GET", "/test/state", NULL, &out));
+        ASSERT_EQ(1, item(out, "set_entries")->valueint);
+        cJSON_Delete(out);
+    }
+    /* Lose both the new route and the one we try to restore. Retry
+     * first with the original routing identity and then a new one. */
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        atomic_store(&fail_group_creates, 2);
+        ASSERT_EQ(500, request(web, "PUT", "/api/v1/groups/aabbccdd?save=true", update, &out));
+        cJSON_Delete(out);
+        ASSERT_EQ(0u, atomic_load(&fail_group_creates));
+        ASSERT_EQ(200, request(web, "GET", path, NULL, &out));
+        ASSERT_STR_EQ("Keep", text_value(out, "name"));
+        cJSON_Delete(out);
+        if (!attempt) {
+            ASSERT_EQ(200, request(web, "PUT", "/api/v1/groups/aabbccdd",
+                "{\"name\":\"Keep\",\"interface\":\"blackhole\",\"enable\":true}", &out));
+            cJSON_Delete(out);
+            ASSERT_EQ(1, dns_query(dns, false, false, NULL));
+            ASSERT_EQ(200, request(web, "GET", "/test/state", NULL, &out));
+            ASSERT_EQ(1, item(out, "set_entries")->valueint);
+            cJSON_Delete(out);
+        }
+    }
+    ASSERT_EQ(200, request(web, "PUT", "/api/v1/groups/aabbccdd?save=true", update, &out));
+    ASSERT_STR_EQ("Updated", text_value(out, "name"));
+    ASSERT_EQ(77, item(out, "priority")->valueint);
+    cJSON_Delete(out);
+    ASSERT_EQ(200, request(web, "GET", "/test/state", NULL, &out));
+    ASSERT_EQ(1, item(out, "set_entries")->valueint);
+    cJSON_Delete(out);
+    free(before);
+    harness_stop(h);
+    stub_stop(&stub);
+    PASS();
+}
+
 TEST real_dns_upstream_switch_preserves_cache_and_repopulates_sets(void)
 {
     dns_stub_t old, next; ASSERT(stub_start(&old, 10)); ASSERT(stub_start(&next, 20));
@@ -1531,6 +1730,7 @@ TEST http_dns_ports_auth_and_web_disable_take_effect(void)
 {
     dns_stub_t stub; ASSERT(stub_start(&stub, 12)); harness_t *h = harness_start(stub.port, false); ASSERT(h);
     uint16_t old_web = h->config.app.http_web.host.port, web = unused_port(), dns = unused_port();
+    ASSERT(web && dns && web != dns);
     cJSON *snapshot = NULL, *ack = NULL, *response = NULL;
     ASSERT_EQ(200, request(old_web, "GET", "/api/v1/system/settings", NULL, &snapshot));
     cJSON *settings = item(snapshot, "settings");
@@ -1698,7 +1898,7 @@ TEST initial_routing_failure_keeps_updates_reachable_and_allows_settings_retry(v
 
 TEST initial_routing_recovery_preserves_web_authentication(void)
 {
-    /* The mock admin listener binds first and can take a port chosen by unused_port(). */
+    /* This case only needs the dynamically assigned recovery web port. */
     harness_t *h = harness_start_config(53, false, true, MT_DNS_MODE_PROXY, true, true); ASSERT(h);
     uint16_t web = h->daemon.ports.http; ASSERT(web != 0);
     cJSON *response = NULL;
@@ -1792,6 +1992,38 @@ TEST legacy_ephemeral_ports_are_usable_and_rollback_restores_both_transports(voi
     harness_stop(h); stub_stop(&stub); PASS();
 }
 
+TEST auto_update_persists_only_committed_changes(void)
+{
+    mt_config_t cfg;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    mt_app_deps_t deps = {.cfg = &cfg};
+    char path[] = "/tmp/mt-auto-save-XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT(fd >= 0);
+    struct stat original, current;
+    ASSERT_EQ(0, fstat(fd, &original));
+    struct daemon d = {.app = mt_app_create(&deps), .config_path = path};
+    ASSERT(d.app);
+    mt_id_t id = {{1}};
+
+    /* A failed rebuild reports changed=true even after rollback. */
+    auto_update_done(&d, id, MT_ERR_IO, true);
+    ASSERT_EQ(0, stat(path, &current));
+    ASSERT(original.st_ino == current.st_ino);
+    auto_update_done(&d, id, MT_OK, false);
+    ASSERT_EQ(0, stat(path, &current));
+    ASSERT(original.st_ino == current.st_ino);
+    auto_update_done(&d, id, MT_OK, true);
+    ASSERT_EQ(0, stat(path, &current));
+    ASSERT(original.st_ino != current.st_ino && current.st_size > 0);
+
+    close(fd);
+    unlink(path);
+    mt_app_destroy(d.app);
+    mt_config_clear(&cfg);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 int main(int argc, char **argv)
 {
@@ -1800,6 +2032,8 @@ int main(int argc, char **argv)
     RUN_TEST(dns_stub_retries_cross_protocol_port_collision_without_leaking_sockets);
     RUN_TEST(tcp_port_probe_accepts_time_wait_but_rejects_live_listener);
     RUN_TEST(major_release_keeps_http_saved_configuration_reloadable);
+    RUN_TEST(compact_file_survives_http_replacement_and_save);
+    RUN_TEST(auto_update_persists_only_committed_changes);
     RUN_TEST(projection_is_strict_and_preserves_hidden_settings);
     RUN_TEST(dns_transport_projection_accepts_legacy_clients_without_resetting_mode);
     RUN_TEST(dns_transport_projection_rejects_invalid_fields);
@@ -1816,6 +2050,8 @@ int main(int argc, char **argv)
     RUN_TEST(live_settings_preserve_dns_runtime_and_revoke_unauthenticated_streams);
     RUN_TEST(live_persistence_failure_preserves_memory_file_and_dns);
     RUN_TEST(live_acknowledgement_cannot_escalate_to_dns_restart);
+    RUN_TEST(route_change_failure_restores_rules_before_saving);
+    RUN_TEST(failed_snapshot_cancels_group_create_and_delete);
     RUN_TEST(real_dns_upstream_switch_preserves_cache_and_repopulates_sets);
     RUN_TEST(pending_resolution_keeps_dns_live_and_preserves_later_profile_saves);
     RUN_TEST(stale_request_and_invalid_fields_do_not_change_file_or_runtime);

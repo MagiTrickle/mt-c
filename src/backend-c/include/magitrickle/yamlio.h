@@ -25,8 +25,26 @@
  * modified — mirroring Go's LoadConfig, callers treat it as poisoned. */
 mt_err_t mt_config_load_buffer(mt_config_t *cfg, const char *buf, size_t len);
 
-/* Missing file == MT_ERR_NOENT. The caller decides whether to keep defaults. */
+/* The limit applies symmetrically to the decoded gzip stream (text or compact).
+ * New files and plain YAML retain their original format. */
+#define MT_CONFIG_GZIP_LIMIT ((size_t)64 * 1024 * 1024)
+
+/* MT_ERR_NOENT is reserved for an absent top-level file. A config.yaml
+ * marker with a missing or invalid config.mtc must never trigger defaults. */
 mt_err_t mt_config_load_file(mt_config_t *cfg, const char *path);
+/* Offline checks and conversion must consume exactly one document and
+ * reject ambiguous collections and unsupported platform settings. */
+mt_err_t mt_config_load_offline(mt_config_t *cfg, const char *path);
+/* Load into a distinct candidate. Verified, unchanged local lists and
+ * immutable compact rows can be retained from the active configuration. */
+mt_err_t mt_config_load_replacement(mt_config_t *cfg, const char *path, const mt_config_t *active);
+/* The app can also stage a candidate above the ordinary staging budget
+ * when it can keep the current matcher. If the flag is set, the caller
+ * must reject any apply that would build a second snapshot. */
+mt_err_t mt_config_load_for_reload(mt_config_t *cfg, const char *path,
+                                   const mt_config_t *active, bool *require_snapshot_reuse);
+mt_err_t mt_config_load_buffer_replacement(mt_config_t *cfg, const char *buf, size_t len,
+                                         const mt_config_t *active);
 
 /* Serialize the full tree exactly like Go SaveConfig (configVersion is
  * passed in — Go writes constant.Version). Returns a malloc'd buffer. */
@@ -36,8 +54,31 @@ mt_err_t mt_config_save_buffer(const mt_config_t *cfg, const char *version,
 /* Same field traversal as YAML, directly into a caller-owned JSON tree. */
 mt_err_t mt_config_save_json(const mt_config_t *cfg, const char *version, cJSON **out);
 
-/* Atomic write to path (0600). */
+/* Keep the canonical key order when a client supplies its own encoding of
+ * nonempty rule or override arrays. Exactly one owner is non-NULL. */
+typedef bool (*mt_config_json_rows_fn)(void *ud, cJSON *parent, const mt_group_t *group,
+                                        const mt_subscription_t *sub, bool overrides);
+mt_err_t mt_config_save_json_rows(const mt_config_t *cfg, const char *version, cJSON **out,
+                                  mt_config_json_rows_fn rows, void *ud);
+
+typedef enum {
+    MT_CONFIG_YAML, MT_CONFIG_GZIP, MT_CONFIG_COMPACT
+} mt_config_format_t;
+
+/* Offline conversion writes a new 0600 file. Never replace an existing
+ * destination, even when it names the input or appears during conversion. */
+mt_err_t mt_config_export_file(const mt_config_t *cfg, const char *version,
+                               const char *path, mt_config_format_t format);
+mt_err_t mt_config_convert_file(const char *input, const char *version,
+                                const char *output, mt_config_format_t format);
+
+/* Atomic write to path (0600), preserving the existing on-disk format. */
 mt_err_t mt_config_save_file(const mt_config_t *cfg, const char *version,
                              const char *path);
+/* As above, with progress on the calling thread between chunks and
+ * during file sync, before replacement. The callback must leave the
+ * model, path, and save transaction untouched. */
+mt_err_t mt_config_save_with_progress(const mt_config_t *cfg, const char *version,
+                                     const char *path, void (*progress)(void *), void *ud);
 
 #endif /* MAGITRICKLE_YAMLIO_H */

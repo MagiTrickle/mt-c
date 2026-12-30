@@ -171,7 +171,7 @@ class GitHubFixture:
 
     def __init__(self, package, suffix, directory, hook_failure_package=None,
                  before_hook_failure=None, before_scenario_change=None,
-                 signing_key=None, bootstrap_package=None):
+                 signing_key=None, bootstrap_package=None, before_upgrade_download=None):
         self.package = Path(package)
         self.bootstrap_package = Path(bootstrap_package) if bootstrap_package else self.package
         self.suffix = suffix
@@ -180,6 +180,7 @@ class GitHubFixture:
         self.hook_failure_package = Path(hook_failure_package) if hook_failure_package else None
         self.before_hook_failure = before_hook_failure
         self.before_scenario_change = before_scenario_change
+        self.before_upgrade_download = before_upgrade_download
         self.scenario = "success"
         self.events = []
         self.lock = threading.Lock()
@@ -353,9 +354,11 @@ class GitHubFixture:
 
     def record(self, transport, method, path, status, size=None):
         with self.lock:
-            self.events.append(dict(transport=transport, method=method, path=path, status=status,
-                                    scenario=self.scenario, bytes=size))
+            event = dict(transport=transport, method=method, path=path, status=status,
+                         scenario=self.scenario, bytes=size)
+            self.events.append(event)
             (self.directory / "requests.json").write_text(json.dumps(self.events, indent=2) + "\n")
+            return event
 
     def require_backend_downloads(self, signed_baseline=False):
         requested = {event["path"] for event in self.events if event["transport"] == "https"}
@@ -450,6 +453,12 @@ class GitHubFixture:
                             for index, asset in enumerate(fixture.metadata(scenario, repo)[0]["assets"]):
                                 if self.path == urllib.parse.urlsplit(asset["browser_download_url"]).path:
                                     if index == 0:
+                                        if scenario in ("success", "signed-success") and fixture.before_upgrade_download:
+                                            try:
+                                                fixture.before_upgrade_download()
+                                            except Exception as error:
+                                                self.send_payload(json.dumps({"error": str(error)}).encode(), status=500)
+                                                return
                                         payload = fixture.payload(scenario)
                                     elif asset["name"].endswith(".manifest.sig"):
                                         payload = fixture.signature(scenario)

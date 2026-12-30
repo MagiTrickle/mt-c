@@ -1,0 +1,9 @@
+model,source,step,prior,requested,installed,format,rows,config_bytes,config_sha256,update_posts,manifest_gets,signature_gets,ipk_gets,shutdown_lines,result,udp,tcp,hits,misses,ipv4,ipv6
+KN-1910,d000028,WebUI signed,0.9.4,1.0.0,1.0.0,yaml,1000,100157,4111c9880a167a6c76b3341b1bd6648b5fd8a74b273676682d28bc252cbf562a,1,1,1,1,2,succeeded,52,17,21,48,20,10
+KN-1910,d000028,offline conversion,1.0.0,,1.0.0,compact,1000,14360,58991ee9e649c1229a4a24a5d4e4b9543fa950499a7c5a8a39c58122f9c954e1,0,0,0,0,,verified,52,17,21,48,20,10
+KN-1910,d000028,WebUI wrong key,1.0.0,1.0.1,1.0.0,compact,1000,14360,58991ee9e649c1229a4a24a5d4e4b9543fa950499a7c5a8a39c58122f9c954e1,1,1,1,0,0,manifest rejected,52,17,21,48,20,10
+KN-1910,d000028,WebUI signed,1.0.0,1.0.1,1.0.1,compact,1000,14360,58991ee9e649c1229a4a24a5d4e4b9543fa950499a7c5a8a39c58122f9c954e1,1,1,1,1,2,succeeded,52,17,21,48,20,10
+KN-3812,8e80a0e,WebUI signed,0.9.4,1.0.0,1.0.0,yaml,1000,100157,4111c9880a167a6c76b3341b1bd6648b5fd8a74b273676682d28bc252cbf562a,1,1,1,1,2,succeeded,52,17,21,48,20,10
+KN-3812,8e80a0e,offline conversion,1.0.0,,1.0.0,compact,1000,14360,58991ee9e649c1229a4a24a5d4e4b9543fa950499a7c5a8a39c58122f9c954e1,0,0,0,0,,verified,52,17,21,48,20,10
+KN-3812,8e80a0e,WebUI wrong key,1.0.0,1.0.1,1.0.0,compact,1000,14360,58991ee9e649c1229a4a24a5d4e4b9543fa950499a7c5a8a39c58122f9c954e1,1,1,1,0,0,manifest rejected,52,17,21,48,20,10
+KN-3812,8e80a0e,WebUI signed,1.0.0,1.0.1,1.0.1,compact,1000,14360,58991ee9e649c1229a4a24a5d4e4b9543fa950499a7c5a8a39c58122f9c954e1,1,1,1,1,1,succeeded,52,17,21,48,20,10

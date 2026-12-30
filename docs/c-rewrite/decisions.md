@@ -5796,3 +5796,589 @@ normal check. Keep channel results in tab memory and share continuations.
 The daemon independently applies the same page schedule before installation.
 Keep per-object bounds, complete-page validation and package authentication.
 The 0.9.3 bootstrap still has its original single-response limit.
+
+## Local compiled namespace lists
+
+A user-group rule of type `namespace-list` references one trusted, locally
+installed list by identifier. The rule ID, enable flag, group priority and
+routing policy cover every member. A list is one journal entry source. This
+keeps millions of rows out of YAML, HTTP responses and editable rule models.
+Existing rule types, imported subscription formats, fetch limits and API
+routes are unchanged. The new type needs a supporting daemon. Older versions
+ignore unknown types. Remove these references before downgrading.
+
+The offline compiler sorts byte-reversed names in bounded chunks and encodes
+shared prefixes, restarting every 16 keys. At load, validate the entire
+candidate before publication. Keep the payload and a sparse array of offsets
+in memory. Rule objects, DNS snapshots and cache reconciliation retain the
+same immutable bytes. DNS lookups perform no filesystem I/O. A new enabled
+reference is resolved while decoding a user-group rule, even when its group
+is disabled. Each separately decoded reference has its own memory cost.
+An absent or corrupt list fails the candidate load. Missing list files must
+never be mistaken for an absent top-level configuration.
+
+The loader bounds aggregate live allocations across generations, including
+in-flight candidates. Its ceiling is two maximum-sized indexes and, when
+Linux reports physical RAM, at most three eighths of that RAM. This leaves
+space for the rest of the system on small routers. The bound cannot predict
+competing workloads. Revalidation and CRC checking run synchronously on
+reload. Operators should provision spare memory and disk space for replacement
+and retain the previous file until a successful reload. CRC32 detects damage.
+The source and deployment channel must be trusted independently.
+
+See [operator notes](../namespace-lists.md) and
+[emulator checks](../../tools/bench/results/namespace-list-2m/README.md).
+
+## Compressed local storage and exact sharing of namespace blocks
+
+The config path and logical YAML stay unchanged. A regular config file already
+encoded as a single gzip member retains gzip on save. Plain files, new files,
+buffer serialization, JSON, portable settings and downloaded subscriptions
+keep their previous encoding. This is opt-in. The operator must decompress the
+file before starting an older daemon. A single atomic file avoids a window
+where the YAML could reference a partially updated group or subscription.
+Decode directly into libyaml and verify the checksum and end of stream before
+overlay. The limit of 64 MiB of decoded YAML applies to both gzip reads and
+writes. Compression does not remove any editable rule objects from RAM.
+
+The local namespace compiler also accepts an explicit compact mode. It prunes
+subdomains covered by a parent in the very same list, then groups the sorted
+keys in pages of 512. A page may reuse a previous inline page's identical
+tail records when its common stem has the same length and the same final
+label length. This permits an exact set with up to 100 million effective
+names only when the decoded index fits the existing 64 MiB payload limit
+and the process budget. The flat format retains its two-million-key limit.
+Both use immutable resident data, including for cache reconciliation. No
+filesystem access, decompression or probabilistic decision occurs on a DNS
+lookup. Old and new data coexist during replacement. Each index allocation
+of at least 128 KiB uses a private anonymous mapping. The last reader
+releases it directly to the kernel. This prevents glibc's adaptive mmap
+threshold from leaving the previous generation on the heap after reload.
+The mapping contains verified bytes independently of the original file.
+
+On SIGHUP, a configuration import or an edit of existing rules, the
+loader can borrow the previous index as a candidate for reuse. The list
+identifier must match at the same position in the old group. A header
+match only selects the comparison path. The loader compares all decoded
+bytes and verifies EOF, including the gzip trailer, before acquiring a new
+reference. A different payload goes through full validation and budget
+accounting. This allows unchanged lists to stay loaded when a second
+allocation would exceed the memory budget. The comparison still reads
+the file synchronously and a reordered list may need another allocation.
+
+See [operator notes](../namespace-lists.md) and
+[storage measurements](../../tools/bench/results/namespace-storage/README.md).
+
+## Keenetic startup with large local lists
+
+Amends the timeout in "Keenetic startup without uptime retry loop". A
+new process reads and validates the whole configuration before starting
+the status API. In the KN-1910 emulator a two-million-name list delayed
+the first usable socket beyond the previous 60 s deadline. The daemon
+continued to start successfully after the package script reported failure.
+
+The normal initial load deadline is 180 seconds after launch.
+On a busy KN-1910, reading 100,000 exact domains from gzip YAML took
+long enough that the socket appeared after about 203 seconds. The same
+PID then reported HTTP 204. Sample the file offset of the new daemon's
+default configuration on Linux every 15 seconds. An increase between
+two samples extends the deadline to 360 seconds from launch. Only the
+descriptor of the actual config qualifies. Missing fdinfo, an idle
+process and repeated status checks cannot buy extra time.
+
+On a loaded KN-3812 with two million editable rules, the config descriptor
+closed between the old samples at 60 and 90 seconds. Building the index
+then continued for several minutes. On a loaded KN-1910, 100,000 wildcard
+rules from gzip YAML reached the API after roughly 609 seconds with RSS
+around 16 MiB. After a confirmed read, discard the earlier offset and
+sample both RSS and file position from 240 seconds at intervals of at
+least 45 seconds. Two fresh samples showing further reads of that file
+or RSS growth of at least 2 MiB from a baseline of at least 32 MiB grant
+one last window ending 720 seconds from launch. An early read followed
+by a stall or growth without evidence of reading the configuration does
+not qualify.
+
+Shutdown also takes time on this workload. The old daemon logged 40.5
+seconds from receipt of SIGTERM to service shutdown in an emulated
+KN-3812 package upgrade. Eleven polling iterations returned failure
+before cleanup finished. A subsequent upgrade with both virtual CPUs on
+one busy host core exceeded 90 seconds. The status socket had disappeared
+and the old PID was still releasing resources. Teardown closes the socket
+before removing kernel sets and freeing the configuration.
+
+Wait for process exit for up to 90 seconds of system uptime after sending
+SIGTERM. Allow up to 180 seconds from that signal only if the same single
+PID is still present and the original socket path has disappeared. A missing
+socket before the signal earns no extra time. Never force a kill or launch a
+second daemon while the old one is present. A failed signal with a
+live process fails the restart immediately.
+
+Both signed WebUI hops on the emulated KN-1910 recorded two full shutdowns
+and starts. Entware postinst had already restarted the service before the
+installer shell requested its own restart. With two million rows this can
+add several minutes without DNS. On Keenetic only, record the daemon PID
+before opkg. If both observations show one PID, the PID changed and
+`/proc/PID/exe` refers to the installed executable, use the init script's
+idempotent `start` for the final routing check. A failed check still reports
+the restart error. Use `restart` in all ambiguous cases. A failed opkg
+retains its original error and the existing missing-service recovery.
+
+An additional stress test delayed exec by 70 s on a busy KN-3812 emulator.
+One run exceeded 120 s before a response and a second run succeeded.
+The margin applies only while a new process loads its initial state.
+Skip socat while the socket is absent. A second KN-1910 run loaded
+100,000 editable mixed rules. It logged the socket about 176 s after
+process startup but timed out before the client received a reply.
+A socket that appeared after an observed absence now starts the 60 s
+routing wait even on the last startup poll. A pre-existing socket
+could be stale, so wait for a response in that case. Neither a late
+503 nor a second bind starts another wait. An existing process gets
+just the 60 s deadline. Repeated pending responses never extend it. Only HTTP 204
+indicates readiness. Legacy HTTP 200, process exit and both timeouts
+remain failures that propagate through postinst. The script still launches
+once and leaves a running daemon to finish recovery on its own.
+
+## Matching common wildcard forms in large groups
+
+After the first 16 patterns on the linear path, index simple `*literal`
+and `*literal*` rules with 1–64 literal bytes. Reversed byte strings use
+the same hash table as exact domains, with separate tables for suffixes,
+keywords and the two case conventions. Hash matches require byte equality.
+A query tries only lengths present in the index. The longest possible
+walk from any end position is 64 bytes. Other patterns retain their
+existing matcher, including imported escapes and question marks.
+
+The first matching wildcard or regex in the original sequence must win.
+Each indexed entry records its insertion order and how many unindexed
+patterns preceded it. Test only that prefix of the linear sequence when
+there is an indexed hit. Exact domains, ordinary namespaces and local
+lists keep their existing priority. Use PCRE2's own minimum subject
+length to skip impossible matches. A UTF-8 byte length below the minimum
+in characters cannot match. A missing bound leaves matching unchanged.
+Individual PCRE2 expressions still require compilation and a linear scan.
+
+See [fixtures and measurements](../../tools/bench/results/rule-types/README.md).
+
+## Memory used by editable group rules
+
+Group edits replace a complete row. Use a single allocation for the row,
+name, type and pattern when reading YAML or accepting a group API request.
+The strings are owned by that row until its final release. The existing
+constructor for mutable rows retains separately owned strings. Subscription
+overrides still edit their own mutable copies. Neither change to a group nor
+a shared staged copy can leave a borrowed pointer to an old YAML event or
+HTTP request.
+
+## Large rule arrays in HTTP replies
+
+With an active snapshot, retaining a full cJSON tree of 100,000 rows
+during serialization can consume more memory than the rules and matcher.
+For arrays of at least 256 rules, serialize one complete row at a time
+and attach the resulting array as one pre-encoded value. cJSON still
+escapes every field. The only other bytes in that value are the array
+delimiters and commas. Failure discards the entire response. HTTP handlers
+treat response objects as output only. The subscription preview summary
+still bypasses rule serialization entirely.
+
+The status, field order, per-row IDs and response body stay identical.
+This still buffers the resulting JSON for short writes. It reduces the
+cost of encoding an entire group or subscription but does not reduce
+the size transferred to the browser.
+
+## Idle timeout while writing a finite HTTP response
+
+A manual sync with 100,000 typed rules on KN-3812 applied the rules and
+saved the file, but a client reading over a slow pipe received an incomplete
+JSON body. The previous write path kept the read timer armed through
+synchronous response construction and partial writes. A pending expiration
+could therefore close a connection that was still making progress.
+
+When the response first blocks, start a fresh 30-second idle timer. Renew
+it only when another write has advanced the byte offset. A spurious
+writable event cannot extend a stall. Keep the existing keep-alive reset,
+streaming deadlines and disconnect behavior. The socketpair test drives repeated blocked and
+successful writes on a deferred response and verifies the armed timer.
+
+An accepted subscription fetch has a separate wait before the first
+response byte. Under load on KN-1910, a second 100,000-row manual sync
+lost the connection before its HTTP header. The new rows still reached
+the file and kernel sets. The read timer continued to run while the job
+waited for a worker and parsed the list.
+
+Give accepted subscription and Hosts fetches a single 120-second deadline
+from dispatch. This allows two waves of jobs in the four-job parse queue
+and time for parsing on small CPUs. Workers own all inputs by this point,
+so release the request buffer and its listener reservation. Preserve the
+15-second libcurl timeout, input limits and ordinary 30-second idle times.
+Other deferred operations keep their existing deadlines. Timeout or peer
+disconnect detaches the reply without cancelling an accepted update.
+The timer runs on the loop and cannot preempt a synchronous apply or save.
+
+An event stream can miss a heartbeat while a large save occupies the
+loop. Even a queued heartbeat may have had no chance to write when
+maintenance runs before the writable event. Recheck authorization, then
+attempt a bounded nonblocking write on an overdue stream. A partially
+sent header, an unsent event or a heartbeat still expires if the socket
+remains blocked after 30 seconds without progress. Keep the periodic
+authorization check and the limits on stream count, frames and bytes.
+
+## Finite responses containing large rule arrays
+
+Hold immutable row references, freeze override bytes and copy only the
+metadata needed to encode local list references. Count the escaped JSON
+bytes before sending headers. The loop emits at most 32 KiB per writable
+event with the same Content-Length and object fields as a buffered
+response. A slow peer, an intervening group edit or a failed write must
+never leave references to mutable request data. Drop all retained state
+on completion, timeout or disconnect. Across clients, cap the vector
+reservations at one quarter of the large allocation budget. The per-request
+staging check can impose a lower limit.
+
+Published groups with at least 256 immutable rows and no loaded local
+indexes can share their whole pointer vector with HTTP readers. Account
+for the full logical vector in the same staging and client budgets.
+An edit stages an independent vector. On an equivalent reload the owner
+follows the original pointers backing the DNS snapshot. Dropping a reader
+of an active vector takes constant time. The last owner of a retired
+vector still releases its rows. Subscriptions and groups containing local
+indexes keep individual references or copies to avoid retaining a large
+external index after reload.
+
+Keep two sizes with the immutable vector once a reader has measured
+every row. They cover the encoded rows with their separators and the
+largest scratch buffer needed by the encoder. Readers share no response
+bytes or partially computed lengths. Each one checks its own budget
+and measures its own envelope, mutable overrides and subscription rows.
+Recompute snapshot revisions over the full canonical JSON.
+
+Measuring the entire body and computing the revision can each take many
+turns on embedded CPUs. Copy metadata and retain the rows before yielding.
+Measure up to 512 records or about 64 KiB per turn (a single row is
+indivisible), then visit at most 64 KiB per turn for the revision. Both
+passes precede the first response header. An accepted deferred response
+can enter the same preparation phase. An incomplete step must advance a
+finite cursor, after which it gets a fresh idle timer. If another handler
+delayed the loop past that timer, check for writability before abandoning
+preparation. A generated body likewise gets one write attempt and expires
+if the socket is still blocked. Keep the import's revision check synchronous
+with its transaction so another request cannot slip between them.
+
+Compute the opaque preview revision over the same canonical JSON chunks
+that make up the snapshot. When applying a metadata-only import, match
+the current subscription by both ID and URL, parse the requested settings
+and restore the shared row cache with the requested overrides. An explicit
+empty rules array still clears the cache. Validate the source indices
+against both subscription arrays before committing anything.
+
+As specified by D-66, persist only successful changed automatic refreshes.
+An attempted change can set the changed flag even after a failed rebuild
+restores the previous rules. Do not rewrite the file in that case.
+Manual sync still allows a retry of a previously failed save.
+
+## Reject a permanent ipset overflow before filling a staging set
+
+During a full refresh, compare the number of unique permanent networks to
+the live set's reported `maxelem` for that address family. Perform this
+after normalizing prefix aliases, resolving duplicate timeouts and
+preserving longer-lived entries. A proven overflow now returns
+`MT_ERR_SYS`, as the kernel's hash-full ADD did, and logs the actual
+count and capacity before sending any ADD. This preserves HTTP 500 on
+subscription sync. HTTP 503 still indicates queue saturation. The
+existing sets and kernel parameters remain intact. Timed entries
+may expire during staging, so the kernel still decides borderline cases.
+Unit tests exercise both families, implicit host masks and timed entries.
+The isolated netns test also forces a failing real batch ADD directly.
+
+## Exact names in local lists
+
+A namespace policy grants the same action to an entire subtree. That
+changes the routing of child names if a user actually needs a list of
+individual hosts. The opt-in `domain-list` rule uses `MTDNIDX2` files
+built with `--compact --exact`. It keeps the case of every byte and
+retains a child entry even when a parent is present. During lookup it
+checks only the complete key. A group can mix both kinds of lists.
+
+Both file kinds use the same path restrictions, allocation budget, page
+checks and reload protocol. Their magic bytes must match the configured
+rule type. Even identical payloads with the same checksum cannot share
+an index across kinds. The reverse-prefix shortcut uses the original
+query bytes for exact lists. The previous behavior of ordinary rules
+and subscriptions is unchanged. Individual file members share a journal
+ID. No conversion of a user's editable rules runs automatically.
+
+## Ordinary suffix masks in local lists
+
+A user-group `wildcard-list` applies the existing case-sensitive
+`*.key` wildcard semantics to the keys in an `MTDNIDX2` file. A plain
+dot is mandatory even after an empty prefix. A backslash immediately
+before that dot is part of the prefix. Namespace files could lose case
+or child names and are rejected. The matcher tests the exact index at
+each literal dot in one scan position, preserving the relative journal
+priority of wildcard and regex rules. The configuration uses MTCFG1
+type code zero with the literal type. Subscription parsing is unchanged.
+
+## Literal tails of general wildcard patterns
+
+After 1,024 scanned patterns, build an optional table of 4,096 chains if
+a wildcard has at least six mandatory trailing bytes. Classify it by the
+last twelve bytes where available, or six for shorter names. The same
+table accepts both widths. A folded key selects candidates only. Run the
+complete existing matcher on each candidate. The original rule retains
+its case and wildcard behavior. Escaped imported globs, PCRE2 expressions
+and patterns without a usable suffix remain on the generic chain.
+
+Merge at most three chains by one-based scan position, stopping at an
+earlier indexed literal hit. Use positions so that vector growth cannot
+invalidate links. When the query hashes to the same bucket for both
+widths, scan it once. The links use space in the previous compiled rule
+layout. Allocation failures propagate without publishing the new rule.
+The exact and namespace indexes and the order of local lists are unchanged.
+
+The measurement notes in [rule types](../../tools/bench/results/rule-types/README.md)
+include generated masks and masks constructed from real domain names.
+A common tail shared by every mask can still require a full scan.
+
+## Escapes in compiled suffixes and typed wildcard sources
+
+A literal dot inside a DNS label is escaped in the presentation name.
+For a compiled namespace suffix, the preceding dot must be a real label
+separator. Count the backslashes before it to distinguish an escaped dot
+from a genuine separator following a literal backslash. Preserve the
+ordinary namespace matcher and its historical byte comparisons.
+
+An imported keyword can contain a literal star or question mark. The
+importer escapes it. Consume that escape and the following byte together
+even when matching a name with its own presentation escapes. Previously
+the first backslash could match by itself, turning the next byte into a
+wildcard. Manual masks still treat backslashes as literal bytes.
+
+## Keeping group edits loadable and recoverable
+
+A bulk rule or whole group PUT could reuse a known ID more than once.
+The response was successful, but the next YAML load would reject the
+duplicate. Track reused IDs alongside freshly allocated ones. Reject
+duplicate reuse before touching the model and always draw a fresh ID
+for a single rule POST. Preserve the existing policy for unknown IDs.
+Reject embedded NUL in YAML keys and values on both the streaming and
+alias paths. Group JSON and strict document parsing also reject encoded
+NUL and invalid Unicode hex escapes that cJSON can decode to NUL. For
+example, a truncated rule type or list identifier could select a
+different local file. Escaped backslashes still represent literal text.
+
+Changing the routing order, interface or enabled flag during a group PUT
+previously replaced the live model before checking whether the new DNS
+snapshot and kernel sets could be built. An oversized set could leave
+the API and DNS pointing at rules the kernel had rejected. Build the
+candidate DNS snapshot first. Under the netfilter lock, keep the old
+model until enable and sync have succeeded. Publish and optionally save
+only after successful application. The two routes share kernel object
+names, so the kernel transition can interrupt routing. On failure restore
+the old model and try to recreate its route. Log any failed restoration
+and retry enable on the next edit, including an edit with unchanged
+routing fields. Kernel recovery remains best effort.
+
+Unit coverage includes duplicate IDs, escaped text, both YAML paths,
+snapshot and ipset failures, a second failure during rollback, unchanged
+saved bytes and a successful retry.
+
+Group creation and deletion had the same failure mode when a large
+replacement DNS snapshot could not be allocated. Creation now builds
+the snapshot before enabling the route and unwinds the appended group
+on failure. HTTP DELETE prepares a view without the target group before
+detaching its route. Both return 500 on a failed snapshot and leave the
+saved file intact. The low-level removal helpers retain their existing
+semantics. The settings harness verifies create, delete and retries with
+a running DNS listener, kernel set doubles and a real config file.
+
+## Mandatory literal endings in mixed pattern groups
+
+Full scans of common anchored expressions still dominated the cost of
+mixed groups after indexing wildcard rules. A compiled PCRE2 rule now
+keeps an optional bucket number in the space used for the single-star
+offset in a wildcard. Recognize a small grammar ending in `$`, including
+literal dots spelled `[.]` or `\.`, simple classes, common quantifiers,
+a leading redundant `(?i)` and the domain prefixes `(^|\.)` and
+`(?:^|\.)`. Other syntax, including general alternation, mode changes
+and control verbs, stays on the generic chain. No PCRE2 pattern, option
+or matching limit changes. For control bytes, a final newline or
+non-ASCII subjects, search the full candidate sequence to preserve
+PCRE2 end-anchor and Unicode case-folding semantics.
+
+The wildcard filter now shares four tail widths with this index, using
+4, 6, 12 and 18 bytes. Only widths present in the group are queried.
+Compare the original matcher on every candidate. A matching bucket
+alone is insufficient. Merge the generic chain and the distinct buckets
+in original scan order, subject to the same cutoff for an earlier
+indexed keyword or suffix. As soon as any index exists, link every
+subsequent scan entry, including globs below their own activation count.
+A regression test covers the interval between 512 and 1,024 entries.
+
+The first useful tail at or above the threshold activates 4,096 buckets.
+At 32,768 scanned rules a single optional growth attempt can reduce
+collisions. Its additional 96 KiB of retained storage costs at most three
+bytes per scanned rule at that point. A failed allocation keeps the
+smaller table. Tests force relocation, initialization and growth failures,
+and verify every ID before and after a bucket split. See
+[the rule type experiments](../../tools/bench/results/rule-types/README.md).
+
+## Manual configuration storage selection for large editable sets
+
+Keep the conffile location, JSON API and D-99 settings version. A package
+update first saves the live configuration. Automatically switching its
+format there would leave an older daemon unable to recover from a failed
+download or install. Existing files keep their format on every save and
+new paths start as plain YAML. Reject non-regular save targets, unknown
+binary versions and dangling configuration links instead of replacing
+a link, opening a FIFO or selecting fresh defaults.
+
+Run the daemon only without arguments or with one explicit `--config FILE`.
+An incomplete or misspelled offline command must exit with a usage error
+before creating listeners or changing network state. Provide `--help` for
+discovery. Offline diagnostics go to stderr so checks of the source and
+the converted file can compare their stdout counts even with local lists.
+
+Use the router's own binary for an explicit offline conversion. Publish
+only a fully written temporary file, using a same-directory hard link to
+create a new name without replacing an existing target. This operation
+requires a filesystem that supports hard links. Regular daemon saves keep
+the atomic rename. Require supported, unique root and app sections for
+conversion and binary loads so a different build cannot silently drop a
+platform policy. Keep the historical runtime parser for ordinary YAML.
+The compact tables require unique route IDs across both owner types.
+
+Keep the settings, profiles, overrides, Hosts and all editable rows in
+one atomic generation. A separate mutable file per group would complicate
+recovery after an interrupted save and require a backup protocol across
+files. A single gzip stream of canonical YAML still requires full text
+parsing and expansion for each rule. The measurements in
+[rule type experiments](../../tools/bench/results/rule-types/README.md)
+compare equivalent configurations and alternative row encodings.
+
+### MTCFG1 file layout
+
+All integers are unsigned little-endian. IDs are the four bytes in display
+order. The outer marker is eight bytes, hex `89 4d 54 43 46 47 31 0a`.
+Exactly one gzip member follows. Verify the decoded length, complete gzip
+trailer, CRC and both decoded and physical EOF before overlay. A reader
+stages the table records incrementally, without trusting counts for
+preallocation. Never serialize pointers or native structure padding.
+
+1. The first u32 gives the byte length of a single UTF-8 YAML document
+   (1 to 8 MiB in bytes). The settings schema is 0.8.8. Both top-level
+   sequences are present. Each group and subscription has an explicit
+   ID and an empty rules sequence. No YAML aliases or inline routing
+   rules are allowed. Subscription overrides retain their existing
+   absent-versus-empty semantics.
+2. For each group in order, then each subscription in order, encode the
+   ASCII tag `G` or `S`, four owner ID bytes and a u32 row count. An
+   empty panel has the nine-byte header and no rows.
+3. Each row starts with four ID bytes and a flag byte. Bit 7 marks enabled
+   rows. Bit 6 marks a non-empty name and is only valid for groups.
+   Bits 0–5 encode the type in append-only order. Values 1 through 8 are
+   domain, namespace, wildcard, regex, subnet, subnet6, domain-list and
+   namespace-list. Value 0 carries a literal type. Other codes are invalid.
+4. Each row ends with its name if present, its literal type if code 0 and
+   the rule or complete cached subscription source. These fields are
+   NUL-terminated UTF-8, at most 1 MiB each including the terminator.
+
+The decoded 64 MiB cap includes all settings and tables. At most 2,000,000
+rows fit across all panels. Bound the minimum bytes for structs, vector
+slots and strings to three eighths of physical RAM and, on load, bound
+new allocations to half of MemAvailable when known. This early rejection
+cannot predict allocator, matcher, simultaneous generations, transient
+HTTP buffers or kernel memory.
+Do not change the network subscription, HTTP or ipset limits. See
+[manual conversion and rollback](../config-storage.md).
+
+### Compact records during live reload
+
+Use one allocation for the immutable fields of each group row or compact
+subscription cache row. Built-in type names have process lifetime. Resolve
+the effective settings of a cached subscription rule before detaching it
+for an edit. Keep the existing reference counts and the private writable
+representation for edits. Checking uniqueness in groups larger than 65,536
+uses a temporary partition of four-byte IDs by one half, then checks the
+other half for duplicates within each bucket. The comparison covers all
+32 bits, including the all-zero ID.
+
+A reload can retain a row only at the same owner ID, panel and row position,
+after comparing its ID, flags, name, type and rule text. A local list gets a
+new row even if its logical name matches. Verify the file independently.
+Account for the entire candidate against the physical memory limit. Always
+charge staging for the new pointer vectors, every new group row and all
+subscription rows, since overrides can still detach them. Only the application
+reload path can use a staging discount above the ordinary limit. If that
+discount is needed, reject a second DNS snapshot before touching live routes.
+
+Keep the current snapshot only when the pipeline still holds the matching
+publication generation and all ordered matcher inputs agree. Compare the
+resolved local list indexes as well as rule fields, group metadata and
+effective subscription state. Clear the generation before republishing
+after an in-place change so a failed publication cannot certify a stale
+snapshot. Continue to apply kernel routes and refresh sets. Publish the
+new TTL after the transaction succeeds even when the snapshot is retained.
+These are runtime ownership changes. The MTCFG1 bytes and API stay the same.
+
+### Repeated saves
+
+Before replacing a compact file, compare the full candidate with the
+existing decompressed stream, including the metadata, complete rows and
+end-of-stream checks. Only skip a rewrite for a stable regular file owned
+by the current user with mode 0600 and one link. Verify file identity,
+size and timestamps again at the original path. Keep the file and
+directory syncs. A change near the end costs an extra read, but identical
+saves avoid rewriting a potentially large file on flash.
+
+### DNS service during a large save
+
+Saving a committed configuration stays synchronous on the loop thread.
+This preserves ordering with manual edits, SIGHUP and accepted update
+jobs, including after an HTTP client disconnects. When the configuration
+at daemon startup has at least 8,192 editable and cached rows combined,
+try registering the DNS proxy on a child epoll instance. The parent watches
+that instance for ordinary service. If registration fails, keep using the
+parent. The threshold avoids extra descriptors and loop state on small
+installations. A reference to a compiled list counts as one row.
+
+During a committed save, poll one nonblocking batch from that child after
+roughly 16 KiB of uncompressed data. This includes the comparison of a
+compact file that may skip the write. DNS sockets and exchange timers are
+the only services registered on the child. Parent events, including HTTP
+edits, signal handling and worker completions, cannot enter the save.
+Do not poll while a proposed model is subject to rollback, including
+asynchronous subscription creation and configuration import. Keep the
+existing NFQUEUE path.
+
+On a slow flash device the final file fsync can outlast a DNS timeout.
+For saves with a progress callback, a temporary worker runs only that
+fsync. While waiting, the caller can service DNS at 5 ms intervals. Join
+before closing the file, replacing it or reporting success. If creating
+the worker or its completion queue fails, sync on the calling thread.
+The post-rename directory sync remains synchronous. This does not bound
+filesystem latency, time spent in an individual DNS callback, or the
+cost of building a new matcher.
+
+### Keep large user data out of the opkg conffile backup
+
+In Router Emulator, Entware opkg copied a locally modified 28,641,854-byte
+conffile into `config.yaml-opkg.backup` before installing the package.
+This happens even after the daemon verifies an unchanged compact save.
+Keep the package paths, ordinary YAML and existing single-file formats.
+An administrator may manually replace the regular `config.yaml` with
+exactly `@config.mtc` and one LF after installing a compatible version.
+This is an on-disk choice. No normal load, update or save enables it.
+
+Only that basename and marker select the sibling `config.mtc` in the same
+directory. It must be a regular MTCFG1 file. Check both opened files
+against their directory entries. Missing data is an error distinct from
+the first startup with no configuration. There is no general path lookup,
+recursive reference or API input syntax. Apply the same selection on
+offline reads, daemon start, reload and persistence. Exclusive exports
+still refuse occupied paths. Save by atomic replacement of the data file
+alone. Retain the normal startup progress checks for either file.
+
+Only a missing top-level configuration permits startup with defaults.
+The in-memory validator also uses `MT_ERR_NOENT` for a reference to a
+missing profile. Once a file is open, translate that result to
+`MT_ERR_INVAL` at the file boundary. Otherwise the daemon could start
+with a partially populated model. Preserve the in-memory validation API.

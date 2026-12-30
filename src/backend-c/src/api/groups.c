@@ -14,41 +14,39 @@
 #include "magitrickle/rand.h"
 
 #include "rule_request.h"
+#include "rules_output.h"
 
 /* ---- request body -> models (converters.go equivalents) -------------------- */
 
-static mt_err_t fill_rule_fields(mt_rule_t *rule, const cJSON *req) {
-    if (mt_strset(&rule->name, request_string(req, "name")) != MT_OK) { return MT_ERR_NOMEM; }
-    if (mt_strset(&rule->type, request_string(req, "type")) != MT_OK) { return MT_ERR_NOMEM; }
-    if (mt_strset(&rule->rule, request_string(req, "rule")) != MT_OK) { return MT_ERR_NOMEM; }
+static mt_err_t build_rule(const cJSON *req, mt_id_t id, const mt_rule_t *previous,
+                           mt_rule_t **out) {
+    mt_rule_t *rule = mt_rule_new_fields(request_string(req, "name"), request_string(req, "type"),
+                                         request_string(req, "rule"));
+    if (!rule) { return MT_ERR_NOMEM; }
+    rule->id = id;
     /* RuleReq.Enable is a plain bool in Go -- absent/wrong-type/null all
      * decode to its zero value, false. */
     rule->enable = request_enabled(req, false);
+    mt_err_t err = mt_rule_prepare_namespace_list(rule, previous);
+    if (err != MT_OK) { mt_rule_free(rule); return err; }
+    *out = rule;
     return MT_OK;
 }
 
-/* Strict bulk rule PUT rejects unknown IDs. Nested group bodies and
- * single creates assign a new ID instead. Neither can reuse a fresh draw
- * as if it had been part of the original group. */
+/* Strict bulk rule PUT rejects unknown IDs. Nested group bodies assign
+ * a new ID instead. A known ID can only be reused once per replacement. */
 static mt_err_t rule_from_index(const cJSON *req, const mt_id_set_t *baseline,
-                                 mt_id_pool_t *pool, bool strict, mt_rule_t **out) {
+                                 mt_id_pool_t *pool, bool strict, const mt_rule_t *previous,
+                                 mt_rule_t **out) {
     *out = NULL;
     mt_id_t id; bool has_id;
     mt_err_t err = request_id(req, &id, &has_id);
     if (strict && err != MT_OK) { return err; }
     bool found = err == MT_OK && has_id && mt_id_set_has(baseline, id);
     if (strict && has_id && !found) { return MT_ERR_NOENT; }
-    if (!found) {
-        err = mt_id_pool_unique(pool, baseline, &id);
-        if (err != MT_OK) { return err; }
-    }
-    mt_rule_t *rule = mt_rule_new();
-    if (!rule) { return MT_ERR_NOMEM; }
-    rule->id = id;
-    err = fill_rule_fields(rule, req);
-    if (err != MT_OK) { mt_rule_free(rule); return err; }
-    *out = rule;
-    return MT_OK;
+    err = found ? mt_id_set_add(&pool->used, id) : mt_id_pool_unique(pool, baseline, &id);
+    if (err != MT_OK) { return err; }
+    return build_rule(req, id, previous, out);
 }
 
 static mt_err_t build_rules(const cJSON *array, const mt_group_t *existing, bool strict,
@@ -60,7 +58,9 @@ static mt_err_t build_rules(const cJSON *array, const mt_group_t *existing, bool
     cJSON_ArrayForEach(item, array) {
         if (err != MT_OK) { break; }
         mt_rule_t *rule = NULL;
-        err = rule_from_index(item, &baseline, &pool, strict, &rule);
+        const mt_rule_t *previous = existing && out->n_rules < existing->n_rules
+            ? existing->rules[out->n_rules] : NULL;
+        err = rule_from_index(item, &baseline, &pool, strict, previous, &rule);
         if (err == MT_OK) { err = mt_group_add_rule(out, rule); }
         if (err != MT_OK) { mt_rule_free(rule); break; }
     }
@@ -70,11 +70,9 @@ static mt_err_t build_rules(const cJSON *array, const mt_group_t *existing, bool
 }
 
 static mt_err_t replace_rule_fields(mt_rule_t **slot, const cJSON *req) {
-    mt_rule_t *rule = mt_rule_new();
-    if (!rule) { return MT_ERR_NOMEM; }
-    rule->id = (*slot)->id;
-    mt_err_t err = fill_rule_fields(rule, req);
-    if (err != MT_OK) { mt_rule_free(rule); return err; }
+    mt_rule_t *rule;
+    mt_err_t err = build_rule(req, (*slot)->id, *slot, &rule);
+    if (err != MT_OK) { return err; }
     mt_rule_free(*slot);
     *slot = rule;
     return MT_OK;
@@ -195,14 +193,6 @@ static mt_err_t group_from_req(mt_app_t *app, const cJSON *req, const mt_group_t
     return MT_OK;
 }
 
-/* Keep the live group address stable for its ruleset. */
-static void group_move_into(mt_group_t *into, mt_group_t *from) {
-    mt_group_t previous = *into;
-    *into = *from;
-    *from = previous;
-    mt_group_free(from);
-}
-
 static void must_route(mt_httpd_t *h, const char *method, const char *pattern, mt_http_handler_fn fn,
                        void *ud) {
     if (mt_httpd_route(h, method, pattern, fn, ud) != MT_OK) {
@@ -221,18 +211,6 @@ static void maybe_save(mt_groups_ctx_t *ctx, mt_http_req_t *req, mt_http_res_t *
     if (save_if_requested(ctx, req) != MT_OK) {
         mt_http_res_write_error(res, 500, "failed to save config file; changes are not persisted");
     }
-}
-
-/* Called after every in-place group/rule edit in this file (the handlers
- * that go through mt_ruleset_group_mut rather than one of mt_app_t's own
- * mutation functions, which already republish internally) -- otherwise
- * an HTTP-created rule would update netfilter (via mt_app_sync_group)
- * but never actually become resolvable over DNS. Found as a real gap in
- * Phase 7 while wiring subscription rule sets into the same snapshot;
- * see decisions.md and app.h's mt_app_republish_dns_snapshot doc. */
-static void republish_dns_snapshot(mt_groups_ctx_t *ctx) {
-    mt_err_t err = mt_app_republish_dns_snapshot(ctx->app);
-    if (err != MT_OK) { MT_ERROR("failed to republish DNS-matching snapshot: %s", mt_err_str(err)); }
 }
 
 static bool resolve_group(mt_groups_ctx_t *ctx, mt_http_req_t *req, mt_http_res_t *res, mt_ruleset_t **out) {
@@ -269,7 +247,8 @@ static cJSON *parse_body_json(mt_http_req_t *req, bool strict) {
     size_t body_len;
     const uint8_t *body = mt_http_req_body(req, &body_len);
     if (strict) { return mt_json_parse_document((const char *)body, body_len); }
-    return body_len > 0 ? cJSON_ParseWithLength((const char *)body, body_len) : NULL;
+    if (!body_len || mt_json_unsafe_string_encoding((const char *)body, body_len)) { return NULL; }
+    return cJSON_ParseWithLength((const char *)body, body_len);
 }
 
 /* ---- /api/v1/groups ---------------------------------------------------------- */
@@ -287,7 +266,7 @@ static const char *revision_text(uint64_t revision, char text[17]) {
 /* A fresh model starts without a revision. Reusing the exact live group
  * keeps its revision. Batch the initial random seed across one response. */
 static cJSON *groups_json(mt_groups_ctx_t *ctx, bool with_rules, bool compact,
-                          const uint64_t *bases) {
+                          const uint64_t *bases, mt_rows_output_t **rows) {
     cJSON *out = cJSON_CreateObject();
     cJSON *arr = out ? cJSON_AddArrayToObject(out, "groups") : NULL;
     if (!arr) { cJSON_Delete(out); return NULL; }
@@ -301,7 +280,7 @@ static cJSON *groups_json(mt_groups_ctx_t *ctx, bool with_rules, bool compact,
         }
         bool versioned = compact && g->rules_revision;
         bool omit = versioned && bases && bases[i];
-        cJSON *group = mt_group_json(g, with_rules && !omit);
+        cJSON *group = mt_group_output(g, with_rules && !omit, rows);
         char text[17];
         if (!mt_json_append(arr, group) ||
             (versioned && !cJSON_AddStringToObject(group, "rulesRevision", revision_text(g->rules_revision, text))) ||
@@ -315,7 +294,9 @@ static cJSON *groups_json(mt_groups_ctx_t *ctx, bool with_rules, bool compact,
 
 static void handle_get_groups(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     bool with_rules = mt_http_req_query_is_true(req, "with_rules");
-    mt_http_res_write_json(res, 200, groups_json(ud, with_rules, with_rules && compact_rules(req), NULL));
+    mt_rows_output_t *rows = NULL;
+    cJSON *out = groups_json(ud, with_rules, with_rules && compact_rules(req), NULL, &rows);
+    mt_rows_send(res, NULL, 200, out, rows);
 }
 
 static void handle_put_groups(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
@@ -334,6 +315,11 @@ static void handle_put_groups(mt_http_req_t *req, mt_http_res_t *res, void *ud) 
     }
 
     int n_req = cJSON_GetArraySize(groups_j);
+    if (n_req < 0) {
+        cJSON_Delete(json);
+        mt_http_res_write_error(res, 400, "invalid group count");
+        return;
+    }
     mt_group_t **new_groups = n_req > 0 ? calloc((size_t)n_req, sizeof(*new_groups)) : NULL;
     if (n_req > 0 && !new_groups) {
         cJSON_Delete(json);
@@ -380,7 +366,8 @@ static void handle_put_groups(mt_http_req_t *req, mt_http_res_t *res, void *ud) 
         return;
     }
     mt_err_t save = save_if_requested(ctx, req);
-    cJSON *out = groups_json(ctx, true, compact && save == MT_OK, bases);
+    mt_rows_output_t *rows = NULL;
+    cJSON *out = groups_json(ctx, true, compact && save == MT_OK, bases, &rows);
     free(bases);
     if (save != MT_OK) {
         /* Keep the canonical edit baseline, including new IDs, on disk failure. */
@@ -390,10 +377,20 @@ static void handle_put_groups(mt_http_req_t *req, mt_http_res_t *res, void *ud) 
             cJSON_Delete(out);
             out = NULL;
         }
-        mt_http_res_write_json(res, 500, out);
-        return;
     }
-    mt_http_res_write_json(res, 200, out);
+    mt_rows_send(res, NULL, save == MT_OK ? 200 : 500, out, rows);
+}
+
+static void send_group(mt_http_res_t *res, const mt_group_t *g, bool with_rules) {
+    mt_rows_output_t *rows = NULL;
+    cJSON *out = mt_group_output(g, with_rules, &rows);
+    mt_rows_send(res, NULL, 200, out, rows);
+}
+
+static void send_group_rules(mt_http_res_t *res, const mt_group_t *g) {
+    mt_rows_output_t *rows = NULL;
+    cJSON *out = mt_group_rules_output(g, &rows);
+    mt_rows_send(res, NULL, 200, out, rows);
 }
 
 static void handle_create_group(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
@@ -417,7 +414,7 @@ static void handle_create_group(mt_http_req_t *req, mt_http_res_t *res, void *ud
         mt_http_res_write_error(res, err == MT_ERR_EXIST ? 409 : 500, mt_err_str(err));
         return;
     }
-    mt_http_res_write_json(res, 200, mt_group_json(group, true)); /* still valid: no free on success */
+    send_group(res, group, true);
     maybe_save(ctx, req, res);
 }
 
@@ -426,7 +423,7 @@ static void handle_get_group(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     mt_ruleset_t *rs;
     if (!resolve_group(ctx, req, res, &rs)) { return; }
     bool with_rules = mt_http_req_query_is_true(req, "with_rules");
-    mt_http_res_write_json(res, 200, mt_group_json(mt_ruleset_group(rs), with_rules));
+    send_group(res, mt_ruleset_group(rs), with_rules);
 }
 
 static void handle_put_group(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
@@ -440,8 +437,6 @@ static void handle_put_group(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
         return;
     }
 
-    bool was_enabled = mt_ruleset_runtime_enabled(rs);
-
     mt_group_t *live = mt_ruleset_group_mut(rs);
     mt_group_t *built = NULL;
     const char *err_msg = "invalid group";
@@ -451,30 +446,9 @@ static void handle_put_group(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
         mt_http_res_write_error(res, err == MT_ERR_STATE ? 409 : 400, err_msg);
         return;
     }
-    if (mt_ruleset_same_route(rs, built)) {
-        err = mt_app_replace_group_contents(ctx->app, rs, built);
-        if (err != MT_OK) { mt_http_res_write_error(res, 500, mt_err_str(err)); return; }
-        mt_http_res_write_json(res, 200, mt_group_json(live, true));
-        maybe_save(ctx, req, res);
-        return;
-    }
-    if (was_enabled) {
-        err = mt_app_disable_group_for_edit(ctx->app, rs);
-        if (err != MT_OK) { mt_group_free(built); mt_http_res_write_error(res, 500, mt_err_str(err)); return; }
-    }
-    group_move_into(live, built);
-    republish_dns_snapshot(ctx);
-
-    if (was_enabled) {
-        err = mt_ruleset_enable(rs);
-        if (err == MT_OK) { err = mt_app_sync_group(ctx->app, rs); }
-        if (err != MT_OK) {
-            mt_http_res_write_error(res, 500, mt_err_str(err));
-            return;
-        }
-    }
-
-    mt_http_res_write_json(res, 200, mt_group_json(live, true));
+    err = mt_app_replace_group_contents(ctx->app, rs, built);
+    if (err != MT_OK) { mt_http_res_write_error(res, 500, mt_err_str(err)); return; }
+    send_group(res, live, true);
     maybe_save(ctx, req, res);
 }
 
@@ -482,15 +456,8 @@ static void handle_delete_group(mt_http_req_t *req, mt_http_res_t *res, void *ud
     mt_groups_ctx_t *ctx = ud;
     mt_ruleset_t *rs;
     if (!resolve_group(ctx, req, res, &rs)) { return; }
-    if (mt_ruleset_runtime_enabled(rs)) {
-        mt_err_t err = mt_app_disable_group_for_edit(ctx->app, rs);
-        if (err != MT_OK) {
-            mt_http_res_write_error(res, 500, mt_err_str(err));
-            return;
-        }
-    }
-    mt_id_t id = mt_ruleset_group(rs)->id;
-    mt_app_remove_group_by_id(ctx->app, id);
+    mt_err_t err = mt_app_delete_group(ctx->app, rs);
+    if (err != MT_OK) { mt_http_res_write_error(res, 500, mt_err_str(err)); return; }
     mt_http_res_write(res, 200, NULL, NULL, 0);
     maybe_save(ctx, req, res);
 }
@@ -502,7 +469,7 @@ static void handle_get_rules(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     mt_ruleset_t *rs;
     if (!resolve_group(ctx, req, res, &rs)) { return; }
     const mt_group_t *g = mt_ruleset_group(rs);
-    mt_http_res_write_json(res, 200, mt_group_rules_json(g));
+    send_group_rules(res, g);
 }
 
 static void handle_put_rules(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
@@ -535,8 +502,25 @@ static void handle_put_rules(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
     err = mt_app_replace_group_rules(ctx->app, rs, built.rules, built.n_rules);
     if (err != MT_OK) { mt_http_res_write_error(res, 500, mt_err_str(err)); return; }
 
-    mt_http_res_write_json(res, 200, mt_group_rules_json(group));
+    send_group_rules(res, group);
     maybe_save(ctx, req, res);
+}
+
+/* Single-rule edits resolve local lists before publishing the candidate.
+ * A missing or malformed list is a bad request, not an allocation failure. */
+static void single_rule_error(mt_http_res_t *res, const cJSON *req, mt_err_t err) {
+    const char *type = request_string(req, "type");
+    if (mt_rule_is_local_list(type) &&
+        (err == MT_ERR_INVAL || err == MT_ERR_PROTO || err == MT_ERR_LIMIT)) {
+        const char *kind = !strcmp(type, MT_RULE_NAMESPACE_LIST) ? "namespace" :
+                           !strcmp(type, MT_RULE_DOMAIN_LIST) ? "domain" : "wildcard";
+        char message[64];
+        snprintf(message, sizeof(message), err == MT_ERR_LIMIT ?
+                 "%s list limit exceeded" : "invalid or missing %s list", kind);
+        mt_http_res_write_error(res, 400, message);
+    } else {
+        mt_http_res_write_error(res, 500, mt_err_str(err));
+    }
 }
 
 static void handle_create_rule(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
@@ -554,14 +538,14 @@ static void handle_create_rule(mt_http_req_t *req, mt_http_res_t *res, void *ud)
     mt_id_pool_t pool = {0};
     mt_rule_t *rule = NULL;
     mt_err_t build_err = mt_group_collect_rule_ids(group, &baseline, false);
-    if (build_err == MT_OK) { build_err = rule_from_index(json, &baseline, &pool, false, &rule); }
+    mt_id_t id;
+    if (build_err == MT_OK) { build_err = mt_id_pool_unique(&pool, &baseline, &id); }
+    if (build_err == MT_OK) { build_err = build_rule(json, id, NULL, &rule); }
     mt_id_set_clear(&baseline);
     mt_id_set_clear(&pool.used);
+    if (build_err != MT_OK) { single_rule_error(res, json, build_err); }
     cJSON_Delete(json);
-    if (build_err != MT_OK) {
-        mt_http_res_write_error(res, 500, "out of memory");
-        return;
-    }
+    if (build_err != MT_OK) { return; }
     mt_group_t candidate = {0};
     mt_err_t err = mt_group_share_rules(&candidate, group);
     if (err == MT_OK) { err = mt_group_add_rule(&candidate, rule); }
@@ -605,9 +589,11 @@ static void handle_put_rule(mt_http_req_t *req, mt_http_res_t *res, void *ud) {
         err = MT_ERR_STATE;
     }
     if (err == MT_OK) { err = replace_rule_fields(&candidate.rules[idx], json); }
+    if (err != MT_OK) { single_rule_error(res, json, err); }
     cJSON_Delete(json);
     if (err != MT_OK) {
-        mt_group_clear_rules(&candidate); mt_http_res_write_error(res, 500, mt_err_str(err)); return;
+        mt_group_clear_rules(&candidate);
+        return;
     }
     mt_rule_t *rule = candidate.rules[idx];
     err = mt_app_replace_group_rules(ctx->app, rs, candidate.rules, candidate.n_rules);

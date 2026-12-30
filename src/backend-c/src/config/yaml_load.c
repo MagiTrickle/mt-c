@@ -2,16 +2,21 @@
 #include "magitrickle/hosts_json.h"
 /* Config loader: libyaml events + yaml.v2 typing semantics +
  * Go LoadConfig overlay behaviour (config.go). */
+#include <errno.h>
+#include <sys/stat.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <yaml.h>
 
+#include "magitrickle/file_input.h"
 #include "magitrickle/log.h"
 #include "magitrickle/yamlio.h"
 #include "yaml_scalar.h"
 #include "rows.h"
+#include "rule_store.h"
 
 typedef yaml_node_t node_t;
 
@@ -247,7 +252,7 @@ typedef enum getter_res {
     GET_ERR,
 } getter_res_t;
 
-static getter_res_t get_string(node_t *n, char **dst, mt_err_t *err)
+static getter_res_t get_text(node_t *n, const char **dst, mt_err_t *err)
 {
     if (n == NULL || node_is_null(n)) {
         return GET_ABSENT;
@@ -256,8 +261,17 @@ static getter_res_t get_string(node_t *n, char **dst, mt_err_t *err)
         *err = MT_ERR_INVAL;
         return GET_ERR;
     }
-    /* any scalar coerces to its literal text */
-    if (mt_strset(dst, scalar_text(n)) != MT_OK) {
+    /* Any scalar coerces to its literal text. Borrow until the next row. */
+    *dst = scalar_text(n);
+    return GET_OK;
+}
+
+static getter_res_t get_string(node_t *n, char **dst, mt_err_t *err)
+{
+    const char *text;
+    getter_res_t got = get_text(n, &text, err);
+    if (got != GET_OK) { return got; }
+    if (mt_strset(dst, text) != MT_OK) {
         *err = MT_ERR_NOMEM;
         return GET_ERR;
     }
@@ -467,8 +481,9 @@ static mt_err_t load_app_fields(yaml_document_t *doc, node_t *app,
         get_string(map_get(doc, kp, "policyId"), &id, &err);
         if (err == MT_OK) { get_string(map_get(doc, kp, "mode"), &mode, &err); }
         if (err == MT_OK && id) {
-            if (strlen(id) >= sizeof(c->keenetic_policy.policy_id)) { err = MT_ERR_INVAL; }
-            else { strcpy(c->keenetic_policy.policy_id, id); }
+            size_t len = strlen(id);
+            if (len >= sizeof(c->keenetic_policy.policy_id)) { err = MT_ERR_INVAL; }
+            else { memcpy(c->keenetic_policy.policy_id, id, len + 1); }
         }
         if (err == MT_OK && mode) {
             if (strcmp(mode, "include") == 0) { c->keenetic_policy.mode = MT_KN_POLICY_INCLUDE; }
@@ -625,38 +640,23 @@ static mt_err_t load_app(yaml_document_t *doc, node_t *app, mt_app_config_t *con
     return MT_OK;
 }
 
-static mt_err_t load_rule(yaml_document_t *doc, node_t *n, mt_rule_t *r)
-{
-    mt_err_t err = MT_OK;
-    if (n->type != YAML_MAPPING_NODE) {
-        return MT_ERR_INVAL;
-    }
-    GET_OR_FAIL(get_id(map_get(doc, n, "id"), &r->id, &err));
-    GET_OR_FAIL(get_string(map_get(doc, n, "name"), &r->name, &err));
-    GET_OR_FAIL(get_string(map_get(doc, n, "type"), &r->type, &err));
-    GET_OR_FAIL(get_string(map_get(doc, n, "rule"), &r->rule, &err));
-    GET_OR_FAIL(get_bool(map_get(doc, n, "enable"), &r->enable, &err));
-    if (r->name == NULL) {
-        err = mt_strset(&r->name, "");
-        if (err != MT_OK) {
-            return err;
-        }
-    }
-    if (r->type == NULL && (err = mt_strset(&r->type, "")) != MT_OK) {
-        return err;
-    }
-    if (r->rule == NULL && (err = mt_strset(&r->rule, "")) != MT_OK) {
-        return err;
-    }
-    return MT_OK;
-}
-
 static mt_err_t add_rule(yaml_document_t *doc, node_t *item, mt_group_t *g)
 {
-    mt_rule_t *rule = mt_rule_new();
+    if (item->type != YAML_MAPPING_NODE) { return MT_ERR_INVAL; }
+    mt_err_t err = MT_OK;
+    mt_id_t id = {0};
+    bool enable = false;
+    GET_OR_FAIL(get_id(map_get(doc, item, "id"), &id, &err));
+    const char *name = "", *type = "", *text = "";
+    GET_OR_FAIL(get_text(map_get(doc, item, "name"), &name, &err));
+    GET_OR_FAIL(get_text(map_get(doc, item, "type"), &type, &err));
+    GET_OR_FAIL(get_text(map_get(doc, item, "rule"), &text, &err));
+    GET_OR_FAIL(get_bool(map_get(doc, item, "enable"), &enable, &err));
+    mt_rule_t *rule = mt_rule_new_fields(name, type, text);
     if (!rule) { return MT_ERR_NOMEM; }
-    mt_err_t err = load_rule(doc, item, rule);
-    if (err == MT_OK) { err = mt_group_add_rule(g, rule); }
+    rule->id = id;
+    rule->enable = enable;
+    err = mt_group_add_rule(g, rule);
     if (err != MT_OK) { mt_rule_free(rule); }
     return err;
 }
@@ -894,11 +894,113 @@ fail:
 
 #include "yaml_stream.inc"
 
-static mt_err_t load_yaml(mt_config_t *cfg, FILE *file, const char *buf, size_t len)
+/* Resolve lists after parsing, including for streamed rows and alias fallback.
+ * Matching positions are a cheap hint for the usual SIGHUP with unchanged
+ * YAML. Reordered or new entries can always use the normal loader. */
+static mt_err_t prepare_lists(mt_group_t *group, const mt_config_t *active, size_t pos)
+{
+    const mt_group_t *old = active && pos < active->n_groups ? active->groups[pos] : NULL;
+    for (size_t i = 0; i < group->n_rules; i++) {
+        const mt_rule_t *previous = old && i < old->n_rules ? old->rules[i] : NULL;
+        mt_err_t err = mt_rule_prepare_namespace_list(group->rules[i], previous);
+        if (err != MT_OK) { return err; }
+    }
+    return MT_OK;
+}
+
+typedef struct {
+    yaml_document_t *doc;
+    rows_t *rows;
+    bool parsed;
+} store_header_t;
+
+static mt_err_t read_panel_ids(yaml_document_t *doc, mt_config_t *cfg, bool groups)
+{
+    node_t *seq = NULL;
+    size_t count = groups ? cfg->n_groups : cfg->n_subscriptions;
+    if (!map_get_unique(doc, doc_root(doc), groups ? "groups" : "subscriptions", &seq) ||
+        !seq || seq->type != YAML_SEQUENCE_NODE ||
+        (size_t)(seq->data.sequence.items.top - seq->data.sequence.items.start) != count) {
+        return MT_ERR_PROTO;
+    }
+    for (size_t i = 0; i < count; i++) {
+        node_t *item = node_of(doc, seq->data.sequence.items.start[i]);
+        node_t *id = NULL, *rules = NULL;
+        mt_id_t *dst = groups ? &cfg->groups[i]->id : &cfg->subscriptions[i]->id;
+        mt_err_t err = MT_OK;
+        if (!item || item->type != YAML_MAPPING_NODE ||
+            !map_get_unique(doc, item, "id", &id) || get_id(id, dst, &err) != GET_OK ||
+            !map_get_unique(doc, item, "rules", &rules) || !rules ||
+            rules->type != YAML_SEQUENCE_NODE ||
+            rules->data.sequence.items.top != rules->data.sequence.items.start) {
+            return MT_ERR_PROTO;
+        }
+    }
+    return MT_OK;
+}
+
+static mt_err_t parse_store_header(void *opaque, const char *yaml, size_t len, mt_config_t **panels)
+{
+    store_header_t *header = opaque;
+    mt_err_t err = parse_yaml(header->doc, header->rows, NULL, yaml, len, PARSE_STORE_HEADER);
+    if (err != MT_OK) { return err; }
+    header->parsed = true;
+    node_t *root = doc_root(header->doc);
+    if (!root || root->type != YAML_MAPPING_NODE) { return MT_ERR_PROTO; }
+    *panels = &header->rows->data;
+    err = read_panel_ids(header->doc, *panels, true);
+    if (err == MT_OK) { err = read_panel_ids(header->doc, *panels, false); }
+    return err;
+}
+
+/* Decode into the same staged rows as the streaming YAML reader. Validate
+ * every panel and the gzip trailer before overlaying any active fields.
+ * API buffers always retain the text grammar. */
+static mt_err_t read_config(yaml_document_t *doc, rows_t *rows, FILE *file,
+                            const char *buf, size_t len, bool *native_only,
+                            const mt_config_t *active, bool *require_snapshot_reuse)
+{
+    if (file) {
+        int first = fgetc(file);
+        if (first == EOF && ferror(file)) { return MT_ERR_IO; }
+        if (first != EOF && ungetc(first, file) == EOF) { return MT_ERR_IO; }
+        if (first == (unsigned char)MT_STORE_MAGIC[0]) {
+            *native_only = true;
+            store_header_t header = {.doc = doc, .rows = rows};
+            mt_err_t err = mt_store_read(file, parse_store_header, &header,
+                                         active, require_snapshot_reuse);
+            if (err != MT_OK && header.parsed) {
+                yaml_document_delete(doc);
+                clear_rows(rows);
+            }
+            return err;
+        }
+    }
+    return parse_yaml(doc, rows, file, buf, len, *native_only ? PARSE_OFFLINE : PARSE_RUNTIME);
+}
+
+/* Legacy YAML runtime loads ignore unknown fields. An offline conversion
+ * or a compact reload must not discard a different platform's settings. */
+static bool supported_keys(yaml_document_t *doc, node_t *map, const char *const *keys)
+{
+    if (!map || node_is_null(map)) { return true; }
+    if (map->type != YAML_MAPPING_NODE) { return false; }
+    size_t found = 0;
+    for (; *keys; keys++) {
+        node_t *value;
+        if (!map_get_unique(doc, map, *keys, &value)) { return false; }
+        if (value) { found++; }
+    }
+    return found == (size_t)(map->data.mapping.pairs.top - map->data.mapping.pairs.start);
+}
+
+static mt_err_t load_yaml(mt_config_t *cfg, FILE *file, const char *buf, size_t len,
+                          const mt_config_t *active, bool native_only, bool *require_snapshot_reuse)
 {
     yaml_document_t doc = {0};
     rows_t rows = {0};
-    mt_err_t err = parse_yaml(&doc, &rows, file, buf, len);
+    mt_err_t err = read_config(&doc, &rows, file, buf, len, &native_only,
+                               active, require_snapshot_reuse);
     if (err != MT_OK) { return err; }
     mt_hosts_config_t *hosts = &rows.data.hosts;
     mt_id_set_t group_ids = {0};
@@ -947,6 +1049,23 @@ static mt_err_t load_yaml(mt_config_t *cfg, FILE *file, const char *buf, size_t 
     }
 
     node_t *app = root != NULL ? map_get(&doc, root, "app") : NULL;
+    if (native_only) {
+        static const char *const root_keys[] = {
+            "configVersion", "app", "groups", "subscriptions", "profiles", "hosts", NULL
+        };
+        static const char *const app_keys[] = {
+            "httpWeb", "dnsProxy", "netfilter", "link", "showAllInterfaces", "logLevel",
+#ifdef MT_ENTWARE_KN
+            "keeneticPolicy",
+#endif
+            NULL
+        };
+        if (!supported_keys(&doc, root, root_keys) || !supported_keys(&doc, app, app_keys)) {
+            MT_ERROR("Unknown or duplicate configuration section. Use the build for this router");
+            err = MT_ERR_INVAL;
+            goto out;
+        }
+    }
     if (mt_hosts_config_active(have_hosts ? hosts : &cfg->hosts)) {
         mt_dns_mode_t mode = cfg->app.dns_proxy.mode;
         uint16_t queue = cfg->app.dns_proxy.nfqueue.queue_num;
@@ -1010,6 +1129,7 @@ static mt_err_t load_yaml(mt_config_t *cfg, FILE *file, const char *buf, size_t 
             }
             if (err == MT_OK) { err = mt_id_set_add(&group_ids, g->id); }
             if (err == MT_OK) { err = mt_group_check_rule_ids(g); }
+            if (err == MT_OK) { err = prepare_lists(g, active, pos); }
             if (err == MT_OK) {
                 err = mt_config_add_group(cfg, g);
             }
@@ -1078,14 +1198,84 @@ out:
 
 mt_err_t mt_config_load_buffer(mt_config_t *cfg, const char *buf, size_t len)
 {
-    return load_yaml(cfg, NULL, buf, len);
+    return mt_config_load_buffer_replacement(cfg, buf, len, NULL);
+}
+
+mt_err_t mt_config_load_buffer_replacement(mt_config_t *cfg, const char *buf, size_t len,
+                                         const mt_config_t *active)
+{
+    if (cfg == active) { return MT_ERR_INVAL; }
+    return load_yaml(cfg, NULL, buf, len, active, false, NULL);
 }
 
 mt_err_t mt_config_load_file(mt_config_t *cfg, const char *path)
 {
+    return mt_config_load_replacement(cfg, path, NULL);
+}
+
+static mt_err_t load_file(mt_config_t *cfg, const char *path, const mt_config_t *active,
+                           bool offline, bool *require_snapshot_reuse)
+{
+    if (require_snapshot_reuse) { *require_snapshot_reuse = false; }
+    if (cfg == active) { return MT_ERR_INVAL; }
     FILE *file = fopen(path, "rb");
-    if (!file) { return MT_ERR_NOENT; }
-    mt_err_t err = load_yaml(cfg, file, NULL, 0);
+    if (!file) {
+        /* A dangling link at the configured path must not start a fresh
+         * installation with defaults. Only a genuinely absent file may. */
+        struct stat st;
+        if (errno == ENOENT && lstat(path, &st) != 0 && errno == ENOENT) { return MT_ERR_NOENT; }
+        return MT_ERR_IO;
+    }
+    int first = fgetc(file);
+    if (first == '@') {
+        char *target = strdup(path);
+        int fd = -1;
+        mt_err_t err = target ? mt_store_open_sibling(fileno(file), target, &fd) : MT_ERR_NOMEM;
+        free(target);
+        fclose(file);
+        if (err != MT_OK) { return err; }
+        file = fdopen(fd, "rb");
+        if (!file) { close(fd); return MT_ERR_IO; }
+    } else if (ferror(file) || (first != EOF && ungetc(first, file) == EOF)) {
+        fclose(file);
+        return MT_ERR_IO;
+    }
+    mt_err_t err = load_yaml(cfg, file, NULL, 0, active, offline, require_snapshot_reuse);
     fclose(file);
+    /* Startup uses NOENT to keep defaults on a fresh installation. Once
+     * the file was opened, NOENT describes an unresolved reference (for
+     * example a missing routing profile) in a partially loaded config. */
+    if (err == MT_ERR_NOENT) {
+        MT_ERROR("configuration references a missing object, check routing profiles and lists");
+        return MT_ERR_INVAL;
+    }
+    return err;
+}
+
+mt_err_t mt_config_load_offline(mt_config_t *cfg, const char *path)
+{
+    return load_file(cfg, path, NULL, true, NULL);
+}
+
+mt_err_t mt_config_load_replacement(mt_config_t *cfg, const char *path, const mt_config_t *active)
+{
+    return load_file(cfg, path, active, false, NULL);
+}
+
+mt_err_t mt_config_load_for_reload(mt_config_t *cfg, const char *path,
+                                   const mt_config_t *active, bool *require_snapshot_reuse)
+{
+    return load_file(cfg, path, active, false, require_snapshot_reuse);
+}
+
+mt_err_t mt_config_convert_file(const char *input, const char *version,
+                                const char *output, mt_config_format_t format)
+{
+    mt_config_t cfg;
+    mt_err_t err = mt_config_init_defaults(&cfg);
+    if (err != MT_OK) { return err; }
+    err = mt_config_load_offline(&cfg, input);
+    if (err == MT_OK) { err = mt_config_export_file(&cfg, version, output, format); }
+    mt_config_clear(&cfg);
     return err;
 }

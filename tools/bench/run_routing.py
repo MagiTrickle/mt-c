@@ -21,7 +21,7 @@ SOURCES = [
     "src/rules/match.c", "src/rules/wildcard.c", "src/rules/snapshot.c",
     "src/subscriptions/subparse.c", "src/subscriptions/runtime.c", "src/netfilter/ipset.c",
     "src/logging/log.c", "src/config/id.c", "src/config/models.c", "src/api/json.c",
-    "src/util/lookup.c", "src/util/err.c", "src/util/rand.c", "tests/unit/fake_ipset_nl.c",
+    "src/util/bytebuf.c", "src/util/lookup.c", "src/util/err.c", "src/util/rand.c", "tests/unit/fake_ipset_nl.c",
 ]
 FLAGS = [
     "-std=c11", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
@@ -49,6 +49,9 @@ def git(*args):
 def build(tree, binary, journal):
     """Use each tree's own sources, even for files that share an interface."""
     sources = list(SOURCES)
+    for path in ("src/rules/namespace_index.c", "src/util/file_input.c", "src/platform/large_alloc.c"):
+        if (tree / path).exists():
+            sources.append(path)
     flags = FLAGS.copy()
     if journal:
         flags.append("-DHAVE_JOURNAL_MATCH")
@@ -59,6 +62,9 @@ def build(tree, binary, journal):
         flags.append("-DLEGACY_SUB_REFRESH")
     if (tree / "src/api/rules_json.c").exists():
         sources.append("src/api/rules_json.c")
+        if (tree / "src/api/rules_output.c").exists():
+            sources.append("src/api/rules_output.c")
+            inputs.append("src/api/rules_output.h")
         inputs.append("src/api/groups.c")
         adapters.append(str(HARNESS.with_name("subscription_request.c")))
     else:
@@ -72,6 +78,8 @@ def build(tree, binary, journal):
     for path in sorted(inputs):
         digest.update(path.encode() + b"\0" + hashlib.sha256((tree / path).read_bytes()).digest())
     base = ["gcc", *flags, str(HARNESS), *adapters, *sources, "-lpcre2-8", "-lcjson", "-lpthread", "-lm"]
+    if "src/util/file_input.c" in sources:
+        base.append("-lz")
     subprocess.run([*base, "-o", binary], check=True, cwd=tree)
     wrap = ["-Wl,--wrap=" + f for f in ("malloc", "calloc", "realloc", "strdup")]
     subprocess.run([*base, "-DCOUNT_ALLOCATIONS", *wrap, "-o", str(binary) + "-count"],

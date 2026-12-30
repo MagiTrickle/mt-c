@@ -18,20 +18,18 @@ does **not** create new configurable rule types. mt-c retains the existing
 
 `HOST`, `HOST-SUFFIX`, `HOST-KEYWORD` and `IP6-CIDR` are accepted aliases.
 
-Keyword and source wildcard records map to the **existing `wildcard`** rule
-type, rather than adding keyword/domain-wildcard types. `DOMAIN-KEYWORD,openai`
-is converted to a wildcard equivalent to `*openai*` at runtime. Since mt-c's
-legacy Go-compatible wildcard implementation interprets `.` as any byte and
-compares case-sensitively, imported source records use a small, **runtime-only**
-`@mtc:` pattern marker selecting literal-dot, ASCII case-insensitive glob
-matching. The importer escapes any keyword `*`, `?`, or backslash so they
-stay literal. This marker is never persisted or exposed as a configurable
-rule type. Original user-entered wildcard rules still use the unchanged
-Go-compatible implementation.
+Keyword and source wildcard records map to the existing `wildcard` rule
+type. For example, `DOMAIN-KEYWORD,openai` becomes a runtime pattern
+equivalent to `*openai*`. Both manually entered and imported wildcards
+treat the dot literally. Manual patterns are case-sensitive and treat
+backslashes literally. Imported patterns use a runtime-only `@mtc:`
+marker for ASCII case folding and backslash escaping. The importer
+escapes any keyword `*`, `?` or backslash to keep it literal. An escaped
+operator stays literal even if the DNS presentation name itself contains
+a backslash. The marker is never persisted as a separate rule type.
 
-Neither imported keyword nor source wildcard invokes PCRE2. Among typed
-records, only `DOMAIN-REGEX` uses the regex engine; bare rules retain their
-existing type inference.
+Only `DOMAIN-REGEX` among typed records invokes PCRE2. Bare rules retain
+their existing type inference.
 
 ## Source identity and user overrides
 
@@ -44,9 +42,9 @@ If an imported keyword's type is manually overridden to `namespace`, its
 runtime value is `openai`, not `*openai*`. The WebUI displays the imported
 keyword as `*openai*` when its effective type is `wildcard`.
 
-This changes neither the persisted schema nor the public six-type enum;
-older versions still cannot be assumed to understand typed canonical source
-lines in an exported subscription cache.
+Typed import preserves the subscription schema. Local compiled lists are
+only available to user groups. Older versions might not understand typed
+canonical source lines in an exported subscription cache.
 
 ## Supported text source and validation
 
@@ -133,6 +131,40 @@ This imports a common **text rule-set subset**, not full client configs,
 YAML/JSON, MRS/SRS or nested rule providers. `GEOIP`, `GEOSITE`, process rules,
 ASN rules and logical rules are skipped, not approximated or executed.
 See [mihomo-rule-coverage.md](mihomo-rule-coverage.md).
+
+## Preparing a CIDR subscription
+
+If a provider lists many adjacent subnets with the same routing policy,
+combine them on a computer before serving a **new** subscription.
+Use Python 3.8+ with `sqlite3` and a filesystem that supports hard links.
+The temporary sort index uses disk space in the output directory. No
+Python or SQLite installation is needed on the router.
+
+```sh
+python3 tools/compile_cidr.py networks.txt feed.txt
+```
+
+Use `-` for standard input. Supply either one address or CIDR per line, or
+typed lines such as `IP-CIDR,192.0.2.0/25` and `IP-CIDR6,2001:db8::/64`.
+Empty lines and whole-line comments starting with `#`, `;` or `//` are
+ignored. Mixed formats, host bits in a network address, modifiers, extra
+fields and unknown types cause an error. The command never overwrites a file.
+
+For example, `192.0.2.0/25` and `192.0.2.128/25` become
+`IP-CIDR,192.0.2.0/24`. Gaps are preserved. The tool retains every distinct
+`/32` and `/128`, even inside a network, since timed DNS updates can touch
+those keys. A default route takes two `/1` entries in the kernel.
+
+Serve the resulting text at your own subscription URL and regenerate it
+when the source changes. Keep policies in separate files. Use only active
+entries with no individual overrides. Aggregation changes the source keys
+and order, so existing rule IDs and exceptions cannot be transferred.
+Keep the original list for edits. Check the resulting policy before use.
+
+The output must fit 100,000 subscription rows and 65,536 entries per
+address family. Other rules and dynamic DNS entries in the same set also
+need capacity. Leave room for these when sizing the feed. Scattered
+addresses may give no reduction at all.
 
 ## Tests
 

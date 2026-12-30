@@ -8,6 +8,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <zlib.h>
+
+#include "magitrickle/file_input.h"
 
 #include "magitrickle/yamlio.h"
 #include "magitrickle/version.h"
@@ -536,6 +539,68 @@ TEST streamed_scalars_keep_yaml_types_and_quoted_text(void)
     PASS();
 }
 
+TEST group_rule_type_and_text_do_not_truncate(void)
+{
+    const char *rows[] = {
+        "type: \"domain\\0-list\", rule: exact",
+        "type: domain, rule: \"left\\0extra\"",
+        "type: \"namespace-list\\0extra\", rule: right",
+        "type: domain-list, rule: \"left\\0extra\"",
+        "\"type\\0extra\": domain, rule: exact",
+        "type: &kind domain, rule: \"left\\0extra\"",
+        "type: &kind domain, \"rule\\0extra\": exact",
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(*rows); i++) {
+        char doc[192];
+        snprintf(doc, sizeof(doc), "configVersion: 0.8\ngroups:\n- rules:\n"
+                 "  - {id: abcd0001, %s}\n", rows[i]);
+        mt_config_t cfg;
+        ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+        ASSERT_EQ(MT_ERR_INVAL, load_str(&cfg, doc));
+        mt_config_clear(&cfg);
+    }
+    mt_config_t cfg;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_ERR_INVAL, load_str(&cfg, "configVersion: 0.8\ngroups:\n- rules:\n"
+              "  - {id: \"abcd0001\\0extra\", type: domain, rule: exact}\n"));
+    mt_config_clear(&cfg);
+    PASS();
+}
+
+TEST group_row_strings_follow_the_last_owner(void)
+{
+    mt_config_t cfg;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, load_str(&cfg, "configVersion: 0.8\ngroups:\n- rules:\n"
+              "  - {id: abcd0001, name: 'Фильтр', type: domain, rule: first.test, enable: true}\n"
+              "  - {id: abcd0002, name: null, type: 'null', rule: ~}\n"));
+    mt_group_t shared = {0};
+    ASSERT_EQ(MT_OK, mt_group_share_rules(&shared, cfg.groups[0]));
+    mt_config_clear(&cfg);
+    ASSERT_EQ((size_t)2, shared.n_rules);
+    mt_rule_t *r = shared.rules[0];
+    ASSERT(r->inline_fields && r->enable);
+    ASSERT_STR_EQ("Фильтр", r->name);
+    ASSERT_STR_EQ("domain", r->type);
+    ASSERT_STR_EQ("first.test", r->rule);
+    ASSERT_STR_EQ("", shared.rules[1]->name);
+    ASSERT_STR_EQ("null", shared.rules[1]->type);
+    ASSERT_STR_EQ("", shared.rules[1]->rule);
+    ASSERT_FALSE(shared.rules[1]->enable);
+    mt_group_clear_rules(&shared);
+
+    const char *keys[] = {"name", "type", "rule"};
+    for (size_t i = 0; i < 3; i++) {
+        char doc[160];
+        snprintf(doc, sizeof(doc), "configVersion: 0.8\ngroups:\n- rules:\n"
+                 "  - {id: abcd0001, %s: [bad]}\n", keys[i]);
+        ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+        ASSERT_EQ(MT_ERR_INVAL, load_str(&cfg, doc));
+        mt_config_clear(&cfg);
+    }
+    PASS();
+}
+
 TEST priority_defaults_boundaries_and_save_reload(void)
 {
     mt_group_t *g = mt_group_new();
@@ -855,16 +920,190 @@ TEST streamed_rows_preserve_error_order_and_legacy_keys(void)
     PASS();
 }
 
+TEST offline_validation_preserves_runtime_overlay_compatibility(void)
+{
+    static const char *const cases[] = {
+        "groups: []\n---\ngroups: [{id: abcd0001}]\n",
+        "groups: []\n...\n---\ngroups: [\n",
+        "groups: [{id: abcd0001, rules: [], rules: [{rule: lost.test}]}]\n",
+        "subscriptions: [{id: abcd0001, overrides: [], overrides: [{rule: lost.test, enable: false}]}]\n",
+        "app: {logLevel: info, logLevel: debug}\n",
+        "app: {unknownSetting: true}\n"
+    };
+    char path[] = "/tmp/mt-yaml-offline-XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT(fd >= 0);
+    ASSERT_EQ(0, close(fd));
+    /* An anchor forces the legacy document loader. Both loaders must
+     * reject the same ambiguous inputs only during offline operations. */
+    for (unsigned alias = 0; alias < 2; alias++) {
+        const char *prefix = alias ? "configVersion: &v 0.8\n" : "configVersion: 0.8\n";
+        for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+            FILE *file = fopen(path, "wb");
+            ASSERT(file);
+            ASSERT(fprintf(file, "%s%s", prefix, cases[i]) > 0);
+            ASSERT_EQ(0, fclose(file));
+            mt_config_t cfg;
+            ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+            ASSERT_EQ(MT_OK, mt_config_load_file(&cfg, path));
+            mt_config_clear(&cfg);
+            ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+            ASSERT(mt_config_load_offline(&cfg, path) != MT_OK);
+            mt_config_clear(&cfg);
+        }
+    }
+    ASSERT_EQ(0, unlink(path));
+    PASS();
+}
+
+TEST compressed_file_preserves_rows_and_atomic_writes(void)
+{
+    char path[] = "/tmp/mt-yaml-gzip-XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT(fd >= 0);
+    gzFile gz = gzdopen(fd, "wb");
+    ASSERT(gz);
+    ASSERT(gzputs(gz, "configVersion: 0.8\ngroups:\n- id: abcd0001\n  name: First\n  rules:\n") > 0);
+    for (unsigned i = 1; i <= 1024; i++) {
+        ASSERT(gzprintf(gz, "  - {id: '%08x', rule: h%u.test, type: domain, enable: true}\n", i, i) > 0);
+    }
+    ASSERT(gzputs(gz, "subscriptions:\n- id: abcd0002\n  name: Sub\n"
+                      "  rules: [{id: '10000001', type: domain, rule: sub.test, enable: true}]\n"
+                      "  overrides: [{rule: sub.test, enable: false}]\n"
+                      "other: &x {nested: 1}\ncopy: *x\n") > 0);
+    ASSERT_EQ(Z_OK, gzclose(gz));
+    mt_config_t cfg;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, mt_config_load_file(&cfg, path));
+    ASSERT_EQ(1024u, cfg.groups[0]->n_rules);
+    ASSERT_STR_EQ("h1024.test", cfg.groups[0]->rules[1023]->rule);
+    ASSERT_EQ(1u, cfg.subscriptions[0]->n_overrides);
+    ASSERT_FALSE(cfg.subscriptions[0]->rules[0]->enable);
+    cfg.groups[0]->rules[0]->enable = false;
+    char *expected = NULL, *actual = NULL;
+    size_t len, other;
+    ASSERT_EQ(MT_OK, mt_config_save_buffer(&cfg, MT_CONFIG_VERSION, &expected, &len));
+    ASSERT_EQ(MT_OK, mt_config_save_file(&cfg, MT_CONFIG_VERSION, path));
+    struct stat st;
+    ASSERT_EQ(0, stat(path, &st));
+    ASSERT_EQ(0600, st.st_mode & 0777);
+    ASSERT(st.st_size > 16 && (size_t)st.st_size < len);
+    gz = gzopen(path, "rb");
+    ASSERT(gz && !gzdirect(gz));
+    actual = malloc(len + 1);
+    ASSERT(actual);
+    ASSERT_EQ((int)len, gzread(gz, actual, (unsigned)len + 1));
+    ASSERT_MEM_EQ(expected, actual, len);
+    ASSERT_EQ(Z_OK, gzclose(gz));
+    free(actual);
+
+    /* A short write during gzclose must fail before rename. */
+    pid_t child = fork();
+    ASSERT(child >= 0);
+    if (!child) {
+        struct rlimit limit = {16, 16};
+        if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &limit)) { _exit(2); }
+        cfg.groups[0]->rules[0]->enable = true;
+        _exit(mt_config_save_file(&cfg, MT_CONFIG_VERSION, path) == MT_OK ? 1 : 0);
+    }
+    int status;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    mt_config_clear(&cfg);
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+    ASSERT_EQ(MT_OK, mt_config_load_file(&cfg, path));
+    ASSERT_EQ(MT_OK, mt_config_save_buffer(&cfg, MT_CONFIG_VERSION, &actual, &other));
+    ASSERT_EQ(len, other);
+    ASSERT_MEM_EQ(expected, actual, len);
+    free(expected);
+    free(actual);
+    mt_config_clear(&cfg);
+    ASSERT_EQ(0, unlink(path));
+    PASS();
+}
+
+TEST compressed_file_rejects_bad_trailers_before_overlay(void)
+{
+    char path[] = "/tmp/mt-yaml-footer-XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT(fd >= 0);
+    gzFile gz = gzdopen(fd, "wb");
+    ASSERT(gz);
+    ASSERT(gzputs(gz, "configVersion: 0.8\ngroups: []\n...\n#") > 0);
+    /* A valid YAML document can finish many reads before the gzip footer. */
+    for (unsigned i = 0; i < 8192; i++) { ASSERT(gzputs(gz, "abcdefgh") > 0); }
+    ASSERT_EQ(Z_OK, gzclose(gz));
+    struct stat st;
+    ASSERT_EQ(0, stat(path, &st));
+    for (unsigned i = 0; i < 3; i++) {
+        FILE *file = fopen(path, "r+b");
+        ASSERT(file);
+        if (!i) {
+            ASSERT_EQ(0, fseek(file, 0L, SEEK_END));
+            ASSERT_EQ(0, fputc(0, file));
+        } else if (i == 1) {
+            ASSERT_EQ(0, ftruncate(fileno(file), st.st_size));
+            ASSERT_EQ(0, fseek(file, -8L, SEEK_END));
+            int c = fgetc(file);
+            ASSERT(c >= 0);
+            ASSERT_EQ(0, fseek(file, -1L, SEEK_CUR));
+            ASSERT_EQ(c ^ 1, fputc(c ^ 1, file));
+        } else {
+            ASSERT_EQ(0, ftruncate(fileno(file), st.st_size - 8));
+        }
+        ASSERT_EQ(0, fclose(file));
+        mt_config_t cfg;
+        ASSERT_EQ(MT_OK, mt_config_init_defaults(&cfg));
+        ASSERT_EQ(MT_OK, load_str(&cfg, "configVersion: 0.8\ngroups: [{id: aaaa0001, name: Keep}]\n"));
+        ASSERT_EQ(MT_ERR_PROTO, mt_config_load_file(&cfg, path));
+        ASSERT_EQ(1u, cfg.n_groups);
+        ASSERT_STR_EQ("Keep", cfg.groups[0]->name);
+        mt_config_clear(&cfg);
+    }
+    ASSERT_EQ(0, unlink(path));
+    PASS();
+}
+
+TEST compressed_input_limit_is_inclusive(void)
+{
+    char path[] = "/tmp/mt-yaml-limit-XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT(fd >= 0);
+    gzFile gz = gzdopen(fd, "wb");
+    ASSERT(gz);
+    ASSERT_EQ(8, gzputs(gz, "abcdefgh"));
+    ASSERT_EQ(Z_OK, gzclose(gz));
+    for (size_t limit = 7; limit <= 8; limit++) {
+        FILE *file = fopen(path, "rb");
+        ASSERT(file);
+        mt_file_input_t input;
+        ASSERT_EQ(MT_OK, mt_file_input_begin(&input, file, limit));
+        unsigned char buf[4];
+        size_t got;
+        ASSERT_EQ(MT_OK, mt_file_input_read(&input, buf, sizeof(buf), &got));
+        ASSERT_EQ(4u, got);
+        ASSERT_MEM_EQ("abcd", buf, 4);
+        ASSERT_EQ(limit == 8 ? MT_OK : MT_ERR_LIMIT, mt_file_input_finish(&input, true));
+        ASSERT_EQ(0, fclose(file));
+    }
+    ASSERT_EQ(0, unlink(path));
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
 {
     GREATEST_MAIN_BEGIN();
     RUN_TEST(file_roundtrip_and_short_write_preserve_original);
+    RUN_TEST(compressed_file_preserves_rows_and_atomic_writes);
+    RUN_TEST(compressed_file_rejects_bad_trailers_before_overlay);
+    RUN_TEST(compressed_input_limit_is_inclusive);
     RUN_TEST(subscription_download_interface_roundtrip_and_validation);
     RUN_TEST(version_gate);
     RUN_TEST(streamed_collections_match_the_document_loader);
     RUN_TEST(streamed_rows_preserve_error_order_and_legacy_keys);
+    RUN_TEST(offline_validation_preserves_runtime_overlay_compatibility);
     RUN_TEST(overlay_and_defaults);
     RUN_TEST(dns_transport_roundtrip_and_legacy_overlay);
     RUN_TEST(dns_interception_roundtrip_canonicalization_and_legacy_overlay);
@@ -880,6 +1119,8 @@ int main(int argc, char **argv)
     RUN_TEST(save_shape_matches_committed_fixture);
     RUN_TEST(quoted_id_shapes);
     RUN_TEST(streamed_scalars_keep_yaml_types_and_quoted_text);
+    RUN_TEST(group_rule_type_and_text_do_not_truncate);
+    RUN_TEST(group_row_strings_follow_the_last_owner);
     RUN_TEST(priority_defaults_boundaries_and_save_reload);
     RUN_TEST(invalid_priorities_preserve_config_before_any_overlay);
     RUN_TEST(priority_prevalidation_preserves_legacy_malformed_overlay_timing);

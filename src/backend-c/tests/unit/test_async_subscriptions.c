@@ -106,6 +106,7 @@ TEST async_sync_applies_on_the_loop_and_rejects_duplicate_inflight_sync(void) {
     ASSERT_EQ(1u, f.completed); ASSERT_EQ(MT_OK, f.error); ASSERT(f.changed);
     s = f.cfg.subscriptions[0]; ASSERT_EQ(2u, s->n_rules); ASSERT_EQ(100u, s->last_check);
     ASSERT(!s->sync_pending); ASSERT_STR_EQ("one.example", s->rules[0]->rule);
+    ASSERT(s->rules[0]->inline_fields && s->rules[1]->inline_fields);
     cleanup(&f); PASS();
 }
 TEST reload_or_replace_during_fetch_cannot_overwrite_new_subscription_state(void) {

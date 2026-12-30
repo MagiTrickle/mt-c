@@ -3,6 +3,7 @@
 #include "greatest.h"
 
 #include <arpa/inet.h>
+#include <inttypes.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -455,6 +456,10 @@ TEST config_snapshot_is_read_only_and_includes_live_settings(void) {
 TEST config_apply_rejects_stale_preview_and_commits_valid_settings(void) {
     harness_t *h = harness_start(true);
     ASSERT(h != NULL);
+    /* The NFQUEUE mode string and the nfqueue options map are distinct
+     * fields. Both have to survive the snapshot and the apply round trip. */
+    h->cfg.app.dns_proxy.mode = MT_DNS_MODE_NFQUEUE;
+    h->cfg.app.dns_proxy.nfqueue.queue_num = 42;
     cJSON *snapshot = NULL;
     ASSERT_EQ(200, do_request("GET", "/api/v1/system/config/snapshot", NULL, &snapshot));
     const cJSON *revision = cJSON_GetObjectItemCaseSensitive(snapshot, "revision");
@@ -480,9 +485,87 @@ TEST config_apply_rejects_stale_preview_and_commits_valid_settings(void) {
     ASSERT_EQ(MT_OK, mt_config_init_defaults(&reloaded));
     ASSERT_EQ(MT_OK, mt_config_load_file(&reloaded, h->config_path));
     ASSERT_STR_EQ("debug", reloaded.app.log_level);
+    ASSERT_EQ(MT_DNS_MODE_NFQUEUE, reloaded.app.dns_proxy.mode);
+    ASSERT_EQ(42, reloaded.app.dns_proxy.nfqueue.queue_num);
     mt_config_clear(&reloaded);
     cJSON_Delete(request);
     cJSON_Delete(snapshot);
+    harness_stop(h);
+    PASS();
+}
+
+TEST streamed_snapshot_preserves_revision_and_import_cache_semantics(void) {
+    harness_t *h = harness_start(true);
+    ASSERT(h);
+    const char *fixture =
+        "configVersion: 0.8.5\ngroups:\n- id: '01010101'\n  name: 'manual'\n"
+        "  enable: false\n  rules: [{id: aaaa0001, type: domain, rule: a.test, enable: true}]\n"
+        "subscriptions:\n- id: aabbccdd\n  url: https://example.org/list\n  last_update: 31337\n"
+        "  enable: false\n  overrides: [{rule: example.org, type: domain, enable: false}]\n"
+        "  rules: [{id: bbbb0001, rule: example.org, type: domain, enable: false}]\n"
+        "- id: aabbccde\n  url: https://example.org/second\n  enable: false\n  last_update: 9\n"
+        "  rules: [{id: bbbb0002, rule: second.test, type: domain, enable: true}]\n"
+        "- id: aabbccdf\n  url: https://example.org/third\n  enable: false\n  last_update: 17\n"
+        "  rules: [{id: bbbb0003, rule: third.test, type: domain, enable: true}]\n";
+    ASSERT_EQ(MT_OK, mt_config_load_buffer(&h->cfg, fixture, strlen(fixture)));
+    cJSON *expected = NULL;
+    ASSERT_EQ(MT_OK, mt_config_save_json(&h->cfg, h->ctx.config_version, &expected));
+    if (!cJSON_GetObjectItemCaseSensitive(expected, "profiles")) {
+        ASSERT(cJSON_AddArrayToObject(expected, "profiles"));
+    }
+    char *text = cJSON_PrintUnformatted(expected);
+    ASSERT(text);
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (const char *p = text; *p; p++) { hash = (hash ^ (unsigned char)*p) * UINT64_C(1099511628211); }
+    char revision[17];
+    snprintf(revision, sizeof(revision), "%016" PRIx64, hash);
+    cJSON *snapshot = NULL;
+    ASSERT_EQ(200, do_request("GET", "/api/v1/system/config/snapshot", NULL, &snapshot));
+    ASSERT(snapshot);
+    cJSON *config = cJSON_GetObjectItemCaseSensitive(snapshot, "config");
+    cJSON *version = cJSON_GetObjectItemCaseSensitive(snapshot, "revision");
+    ASSERT(cJSON_IsString(version));
+    ASSERT_STR_EQ(revision, version->valuestring);
+    char *wire = cJSON_PrintUnformatted(config);
+    ASSERT(wire);
+    ASSERT_STR_EQ(text, wire);
+    cJSON_free(text);
+    cJSON_free(wire);
+    cJSON_Delete(expected);
+
+    /* Cache inheritance is by ID and URL, not the order of the request.
+     * Explicit empty rules and a changed URL both discard the old rows. */
+    cJSON *subs = cJSON_GetObjectItemCaseSensitive(config, "subscriptions");
+    cJSON *first = cJSON_DetachItemFromArray(subs, 0);
+    ASSERT(first);
+    cJSON_DeleteItemFromObjectCaseSensitive(first, "rules");
+    cJSON_DeleteItemFromObjectCaseSensitive(first, "overrides");
+    ASSERT(cJSON_AddItemToArray(subs, first));
+    cJSON *second = cJSON_GetArrayItem(subs, 0);
+    ASSERT(cJSON_ReplaceItemInObjectCaseSensitive(second, "rules", cJSON_CreateArray()));
+    cJSON *third = cJSON_GetArrayItem(subs, 1);
+    cJSON_DeleteItemFromObjectCaseSensitive(third, "rules");
+    ASSERT(cJSON_ReplaceItemInObjectCaseSensitive(third, "url", cJSON_CreateString("https://example.org/new")));
+    char *payload = cJSON_PrintUnformatted(snapshot);
+    ASSERT(payload);
+    ASSERT(strlen(payload) < 7900);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/system/config/apply", payload, NULL));
+    ASSERT_EQ(409, do_request("POST", "/api/v1/system/config/apply", payload, NULL));
+    cJSON_free(payload);
+    cJSON_Delete(snapshot);
+    ASSERT_EQ((size_t)3, h->cfg.n_subscriptions);
+    ASSERT_EQ((size_t)0, h->cfg.subscriptions[0]->n_rules);
+    ASSERT_EQ((size_t)0, h->cfg.subscriptions[1]->n_rules);
+    ASSERT_EQ(0u, h->cfg.subscriptions[1]->last_update);
+    const mt_subscription_t *saved = h->cfg.subscriptions[2];
+    ASSERT_EQ((size_t)1, saved->n_rules);
+    ASSERT_EQ((size_t)0, saved->n_overrides);
+    ASSERT_EQ(31337u, saved->last_update);
+    ASSERT_STR_EQ("example.org", saved->rules[0]->rule);
+    ASSERT(saved->rules[0]->enable);
+    char id[MT_ID_STR_LEN];
+    mt_id_format(saved->rules[0]->id, id);
+    ASSERT_STR_EQ("bbbb0001", id);
     harness_stop(h);
     PASS();
 }
@@ -718,6 +801,7 @@ int main(int argc, char **argv) {
     RUN_TEST(config_snapshot_is_read_only_and_includes_live_settings);
     RUN_TEST(config_apply_rejects_stale_preview_and_commits_valid_settings);
     RUN_TEST(config_apply_save_failure_restores_subscription_exceptions);
+    RUN_TEST(streamed_snapshot_preserves_revision_and_import_cache_semantics);
     RUN_TEST(config_apply_checks_field_names_not_a_magic_field_count);
     RUN_TEST(config_snapshot_roundtrips_full_uint64_without_rounding);
     RUN_TEST(save_config_noop_without_path);

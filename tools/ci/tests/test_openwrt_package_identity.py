@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Package metadata must agree with the declared architecture before upload."""
+"""OpenWrt packages must have the declared architecture and sysupgrade rule."""
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -18,6 +19,8 @@ APK_CHECK = ROOT / "tools/ci/check-openwrt-apk.py"
 SPEC = importlib.util.spec_from_file_location("check_openwrt_apk", APK_CHECK)
 APK = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(APK)
+KEEP = "lib/upgrade/keep.d/magitrickle"
+RULE = b"/etc/magitrickle/\n"
 
 
 def tar_bytes(files):
@@ -48,13 +51,13 @@ class PackageIdentityTests(unittest.TestCase):
         self.directory = Path(temporary.name)
 
     def ipk(self, architecture="powerpc_8548", container="tar", extra="", control_count=1,
-            hook=b"#!/bin/sh\ndefault_postinst \"$@\"\n"):
+            hook=b"#!/bin/sh\ndefault_postinst \"$@\"\n", data_files=(("./" + KEEP, RULE),)):
         control = ("Package: mt-c\nVersion: 1.0-1\n"
                    + (f"Architecture: {architecture}\n" if architecture is not None else "")
                    + extra).encode()
         control_files = [("./control", control)] * control_count + [("./postinst", hook)]
         files = [("debian-binary", b"2.0\n"), ("control.tar.gz", tar_bytes(control_files)),
-                 ("data.tar.gz", tar_bytes([]))]
+                 ("data.tar.gz", tar_bytes(data_files))]
         package = self.directory / "mt-c_1.0-1_powerpc_8548.ipk"
         package.write_bytes(ar_bytes(files) if container == "ar" else tar_bytes(files))
         return package
@@ -115,10 +118,29 @@ class PackageIdentityTests(unittest.TestCase):
         result = self.check_ipk(self.ipk(), expected=None)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_ipk_requires_one_complete_sysupgrade_rule(self):
+        for payload in ([], [(KEEP, b"/etc/magitrickle/state/config.yaml\n")],
+                        [(KEEP, RULE), ("./" + KEEP, RULE)]):
+            with self.subTest(payload=payload):
+                result = self.check_ipk(self.ipk(data_files=payload))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(KEEP, result.stderr)
+
     def test_apk_uses_the_sdk_tool_and_accepts_exact_architecture(self):
-        package, tool = self.apk_tool({"info": {"name": "mt-c", "arch": "powerpc64_e5500"}})
+        entry = {"name": "magitrickle", "hash": hashlib.sha256(RULE).hexdigest()}
+        package, tool = self.apk_tool({"info": {"name": "mt-c", "arch": "powerpc64_e5500"},
+                                       "paths": [{"name": "lib/upgrade/keep.d", "files": [entry]}]})
         APK.check_package(package, tool, "powerpc64_e5500")
         self.assertEqual(package.read_bytes(), b"candidate APK bytes")
+
+    def test_apk_requires_one_complete_sysupgrade_rule(self):
+        entry = {"name": "magitrickle", "hash": hashlib.sha256(RULE).hexdigest()}
+        for files in ([], [dict(entry, hash="0" * 64)], [entry, entry]):
+            with self.subTest(files=files):
+                package, tool = self.apk_tool({"info": {"name": "mt-c", "arch": "powerpc64_e5500"},
+                                               "paths": [{"name": "lib/upgrade/keep.d", "files": files}]})
+                with self.assertRaisesRegex(APK.PackageError, KEEP):
+                    APK.check_package(package, tool, "powerpc64_e5500")
 
     def test_apk_rejects_missing_wrong_or_non_string_architecture(self):
         for architecture in (None, "powerpc_8548", [], ""):

@@ -39,6 +39,8 @@ struct mt_app {
     atomic_int policy_apply_error;
 #endif
     mt_config_t *cfg;
+    void (*save_progress)(void *);
+    void *save_ud;
     /* Immutable startup helper names: rulesets borrow these, not the
      * reloadable configuration strings. */
     char *ipset_prefix;
@@ -48,6 +50,7 @@ struct mt_app {
     mt_ipt_t *ipt6;
     mt_rtnl_t *rtnl;
     mt_dns_pipeline_t *pipeline;
+    uint64_t published_generation;
     uint32_t start_idx;
     bool running;
     uint64_t next_sub_revision;
@@ -196,10 +199,43 @@ static bool same_group(const mt_group_t *a, const mt_group_t *b) {
     for (size_t i = 0; i < a->n_rules; i++) {
         const mt_rule_t *x = a->rules[i], *y = b->rules[i];
         if (x == y) { continue; }
-        if (!mt_id_equal(x->id, y->id) || x->enable != y->enable || !same_text(x->name, y->name) ||
+        /* An atomic file replacement can keep the same logical list name. */
+        if (x->namespace_index != y->namespace_index ||
+            !mt_id_equal(x->id, y->id) || x->enable != y->enable || !same_text(x->name, y->name) ||
             !same_text(x->type, y->type) || !same_text(x->rule, y->rule)) { return false; }
     }
     return true;
+}
+
+/* Compare the complete inputs used by mt_ruleset_snapshot_build. Group order
+ * resolves ties. A local list may have new content under its old file name.
+ * Matching fields alone are insufficient if an earlier publication failed
+ * or the pipeline was cleared independently. */
+static bool can_reuse_snapshot(const mt_app_t *app, const mt_config_t *next) {
+    const mt_config_t *old = app->cfg;
+    if (!app->published_generation ||
+        app->published_generation != mt_dns_pipeline_snapshot_generation(app->pipeline) ||
+        old->n_groups != next->n_groups || old->n_subscriptions != next->n_subscriptions) {
+        return false;
+    }
+    for (size_t i = 0; i < next->n_groups; i++) {
+        const mt_group_t *a = old->groups[i], *b = next->groups[i];
+        if (mt_group_routing_order(a) != mt_group_routing_order(b) || !same_group(a, b)) {
+            return false;
+        }
+    }
+    for (size_t i = 0; i < next->n_subscriptions; i++) {
+        const mt_subscription_t *a = old->subscriptions[i], *b = next->subscriptions[i];
+        if (!mt_id_equal(a->id, b->id) || !same_text(a->name, b->name) ||
+            a->priority != b->priority || mt_sub_runtime_enabled(a) != mt_sub_runtime_enabled(b) ||
+            !same_subscription_rows(a, b)) { return false; }
+    }
+    return true;
+}
+
+static void publish_snapshot(mt_app_t *app, mt_ruleset_snapshot_t *snapshot) {
+    mt_dns_pipeline_set_snapshot(app->pipeline, snapshot);
+    app->published_generation = mt_dns_pipeline_snapshot_generation(app->pipeline);
 }
 
 static void free_subscription_rulesets(mt_app_t *app) {
@@ -329,11 +365,14 @@ static mt_err_t rebuild_subscription_rulesets_inner(mt_app_t *app, const mt_subs
  * immutable matcher before any kernel work, then publish only after apply.
  * Allocation failure cannot leave new sets behind an old DNS snapshot. */
 static mt_err_t rebuild_subscription_rulesets(mt_app_t *app, const mt_subscription_t *only) {
+    /* The caller staged the model in place. A failed rollback must leave
+     * reuse disabled until the next successful publication. */
+    app->published_generation = 0;
     mt_ruleset_snapshot_t *snapshot = app->pipeline ? mt_ruleset_snapshot_build(app->cfg) : NULL;
     if (app->pipeline && !snapshot) { return MT_ERR_NOMEM; }
     mt_err_t err = rebuild_subscription_rulesets_inner(app, only);
     if (err == MT_OK && snapshot) {
-        mt_dns_pipeline_set_snapshot(app->pipeline, snapshot); snapshot = NULL;
+        publish_snapshot(app, snapshot); snapshot = NULL;
     }
     mt_ruleset_snapshot_free(snapshot);
     return err;
@@ -345,10 +384,12 @@ static void republish_or_log(mt_app_t *app) {
 }
 
 mt_err_t mt_app_republish_dns_snapshot(mt_app_t *app) {
+    /* This path can follow an in-place mutation that already took effect. */
+    app->published_generation = 0;
     if (!app->pipeline) { return MT_OK; }
     mt_ruleset_snapshot_t *snap = mt_ruleset_snapshot_build(app->cfg);
     if (!snap) { return MT_ERR_NOMEM; }
-    mt_dns_pipeline_set_snapshot(app->pipeline, snap);
+    publish_snapshot(app, snap);
     return MT_OK;
 }
 
@@ -376,6 +417,9 @@ mt_app_t *mt_app_create(const mt_app_deps_t *deps) {
     app->ipt6 = deps->ipt6;
     app->rtnl = deps->rtnl;
     app->pipeline = deps->pipeline;
+    if (deps->pipeline_prepared) {
+        app->published_generation = mt_dns_pipeline_snapshot_generation(app->pipeline);
+    }
     app->start_idx = deps->start_idx;
     app->port_remap = deps->port_remap;
 
@@ -586,7 +630,7 @@ mt_err_t mt_app_replace_groups(mt_app_t *app, mt_group_t **groups, size_t n) {
     app->rulesets = next; next = NULL; app->n_rulesets = n; app->cap_rulesets = n;
     app->cfg->groups = replacement.groups; app->cfg->n_groups = n;
     replacement.groups = NULL; replacement.n_groups = 0;
-    if (snapshot) { mt_dns_pipeline_set_snapshot(app->pipeline, snapshot); snapshot = NULL; }
+    if (snapshot) { publish_snapshot(app, snapshot); snapshot = NULL; }
 
 done:
     if (err != MT_OK && touched) {
@@ -656,18 +700,24 @@ static mt_err_t mt_app_add_group_unlocked(mt_app_t *app, mt_group_t *group) {
         return err;
     }
 
-    if (app->running) {
+    mt_ruleset_snapshot_t *snapshot = NULL;
+    if (app->pipeline) {
+        snapshot = mt_ruleset_snapshot_build(app->cfg);
+        if (!snapshot) { err = MT_ERR_NOMEM; }
+    }
+    if (err == MT_OK && app->running) {
         err = mt_ruleset_enable(rs);
         if (err == MT_OK) { err = mt_ruleset_sync(rs, app->cache, (int64_t)time(NULL)); }
-        if (err != MT_OK) {
-            mt_ruleset_disable(rs);
-            rulesets_remove_at(app, app->n_rulesets - 1);
-            mt_ruleset_free(rs);
-            mt_config_remove_group_by_index(app->cfg, group_idx);
-            return err;
-        }
     }
-    republish_or_log(app);
+    if (err != MT_OK) {
+        mt_ruleset_snapshot_free(snapshot);
+        mt_ruleset_disable(rs);
+        rulesets_remove_at(app, app->n_rulesets - 1);
+        mt_ruleset_free(rs);
+        mt_config_remove_group_by_index(app->cfg, group_idx);
+        return err;
+    }
+    if (snapshot) { publish_snapshot(app, snapshot); }
     return MT_OK;
 }
 
@@ -678,36 +728,103 @@ mt_err_t mt_app_add_group(mt_app_t *app, mt_group_t *group) {
     return r;
 }
 
+static mt_err_t disable_group_for_edit(mt_ruleset_t *rs) {
+#ifdef MT_ENTWARE_KN
+    mt_err_t err = mt_ruleset_check_detach(rs);
+    if (err != MT_OK) { return err; }
+#endif
+    return mt_ruleset_disable(rs);
+}
+
+static void swap_group_contents(mt_group_t *live, mt_group_t *candidate) {
+    mt_group_t previous = *live;
+    *live = *candidate;
+    *candidate = previous;
+}
+
+static mt_err_t enable_and_sync_group(mt_app_t *app, mt_ruleset_t *rs) {
+    mt_err_t err = mt_ruleset_enable(rs);
+    if (err == MT_OK) { err = mt_ruleset_sync(rs, app->cache, (int64_t)time(NULL)); }
+    return err;
+}
+
+static void restore_group_route(mt_app_t *app, mt_ruleset_t *rs) {
+    if (mt_ruleset_runtime_enabled(rs)) { return; }
+    mt_err_t err = enable_and_sync_group(app, rs);
+    if (err != MT_OK) { MT_ERROR("failed to restore group route: %s", mt_err_str(err)); }
+}
+
+/* Route identity changed. The previous and candidate sets use the same
+ * kernel names, so keep the old model until the new route is usable.
+ * On failure disable the candidate before swapping ownership back. */
+static mt_err_t replace_group_route(mt_app_t *app, mt_ruleset_t *rs, mt_group_t *candidate) {
+    mt_group_t *live = mt_ruleset_group_mut(rs);
+    bool enabled = mt_ruleset_runtime_enabled(rs);
+    if (!enabled && !app->running) {
+        swap_group_contents(live, candidate);
+        return MT_OK;
+    }
+    /* A previous rollback may have failed to re-enable this route. */
+    mt_err_t err = enabled ? disable_group_for_edit(rs) : MT_OK;
+    if (err == MT_OK) {
+        swap_group_contents(live, candidate);
+        err = enable_and_sync_group(app, rs);
+        if (err == MT_OK) { return MT_OK; }
+        mt_err_t cleanup = mt_ruleset_disable(rs);
+        if (cleanup != MT_OK) { MT_ERROR("failed to remove candidate route: %s", mt_err_str(cleanup)); }
+        swap_group_contents(live, candidate);
+    }
+    restore_group_route(app, rs);
+    return err;
+}
+
+/* Build the snapshot before making kernel changes. NULL candidate
+ * means delete. Only the array is copied, never the rule rows. */
+static mt_err_t prepare_group_snapshot(mt_app_t *app, mt_ruleset_t *rs, mt_group_t *candidate,
+                                       size_t *index, mt_ruleset_snapshot_t **out) {
+    size_t i = 0;
+    while (i < app->n_rulesets && app->rulesets[i] != rs) { i++; }
+    if (i == app->n_rulesets) { return MT_ERR_NOENT; }
+    if (index) { *index = i; }
+    *out = NULL;
+    if (!app->pipeline) { return MT_OK; }
+    mt_config_t view = *app->cfg;
+    view.groups = malloc(view.n_groups * sizeof(*view.groups));
+    if (!view.groups) { return MT_ERR_NOMEM; }
+    memcpy(view.groups, app->cfg->groups, view.n_groups * sizeof(*view.groups));
+    if (candidate) {
+        view.groups[i] = candidate;
+    } else {
+        view.n_groups--;
+        memmove(&view.groups[i], &view.groups[i + 1], (view.n_groups - i) * sizeof(*view.groups));
+    }
+    *out = mt_ruleset_snapshot_build(&view);
+    free(view.groups);
+    return *out ? MT_OK : MT_ERR_NOMEM;
+}
+
 /* Caller holds nf_mu from candidate binding through final publication and
  * freeing superseded data. The committer can never observe a temporary model. */
 static mt_err_t apply_group_contents(mt_app_t *app, mt_ruleset_t *rs, mt_group_t *candidate) {
-    if (!mt_ruleset_same_route(rs, candidate)) { return MT_ERR_INVAL; }
-    size_t index = 0;
-    while (index < app->n_rulesets && app->rulesets[index] != rs) { index++; }
-    if (index == app->n_rulesets) { return MT_ERR_NOENT; }
-    mt_ruleset_snapshot_t *snapshot = NULL;
-    if (app->pipeline) {
-        mt_config_t view = *app->cfg;
-        view.groups = malloc(view.n_groups * sizeof(*view.groups));
-        if (!view.groups) { return MT_ERR_NOMEM; }
-        memcpy(view.groups, app->cfg->groups, view.n_groups * sizeof(*view.groups));
-        view.groups[index] = candidate;
-        snapshot = mt_ruleset_snapshot_build(&view);
-        free(view.groups);
-        if (!snapshot) { return MT_ERR_NOMEM; }
-    }
+    if (!mt_id_equal(mt_ruleset_group(rs)->id, candidate->id)) { return MT_ERR_INVAL; }
+    mt_ruleset_snapshot_t *snapshot;
+    mt_err_t err = prepare_group_snapshot(app, rs, candidate, NULL, &snapshot);
+    if (err != MT_OK) { return err; }
     mt_group_t *live = mt_ruleset_group_mut(rs);
-    mt_err_t err = mt_ruleset_rebind_group(rs, candidate);
-    if (err == MT_OK && mt_ruleset_runtime_enabled(rs)) {
-        err = mt_ruleset_sync(rs, app->cache, (int64_t)time(NULL));
+    if (mt_ruleset_runtime_enabled(rs) && mt_ruleset_same_route(rs, candidate)) {
+        err = mt_ruleset_rebind_group(rs, candidate);
+        if (err == MT_OK) {
+            err = mt_ruleset_sync(rs, app->cache, (int64_t)time(NULL));
+        }
+        (void)mt_ruleset_rebind_group(rs, live);
+        if (err == MT_OK) { swap_group_contents(live, candidate); }
+    } else {
+        err = replace_group_route(app, rs, candidate);
     }
-    (void)mt_ruleset_rebind_group(rs, live);
     if (err == MT_OK) {
-        mt_group_t previous = *live;
-        *live = *candidate;
         live->rules_revision = 0;
-        *candidate = previous; /* caller frees exactly the superseded ownership */
-        if (snapshot) { mt_dns_pipeline_set_snapshot(app->pipeline, snapshot); snapshot = NULL; }
+        mt_group_publish_rules(live);
+        if (snapshot) { publish_snapshot(app, snapshot); snapshot = NULL; }
     }
     mt_ruleset_snapshot_free(snapshot);
     return err;
@@ -725,7 +842,7 @@ mt_err_t mt_app_replace_group_rules(mt_app_t *app, mt_ruleset_t *rs, mt_rule_t *
     app_nf_enter(app);
     /* The metadata remains borrowed and unchanged; only rules transfer. */
     mt_group_t candidate = *mt_ruleset_group(rs);
-    candidate.rules = rules; candidate.n_rules = n;
+    candidate.rules = rules; candidate.n_rules = n; candidate.vector = NULL;
     mt_err_t err = apply_group_contents(app, rs, &candidate);
     mt_group_clear_rules(&candidate);
     app_nf_leave(app);
@@ -743,13 +860,27 @@ mt_err_t mt_app_sync_group(mt_app_t *app, mt_ruleset_t *rs) {
     return r;
 }
 
-mt_err_t mt_app_disable_group_for_edit(mt_app_t *app, mt_ruleset_t *rs) {
+static void unlink_group(mt_app_t *app, size_t index) {
+    mt_ruleset_free(app->rulesets[index]);
+    rulesets_remove_at(app, index);
+    mt_config_remove_group_by_index(app->cfg, index);
+}
+
+mt_err_t mt_app_delete_group(mt_app_t *app, mt_ruleset_t *rs) {
     app_nf_enter(app);
-    mt_err_t err = MT_OK;
-#ifdef MT_ENTWARE_KN
-    err = mt_ruleset_check_detach(rs);
-#endif
-    if (err == MT_OK) { err = mt_ruleset_disable(rs); }
+    size_t index;
+    mt_ruleset_snapshot_t *snapshot = NULL;
+    mt_err_t err = prepare_group_snapshot(app, rs, NULL, &index, &snapshot);
+    if (err == MT_OK && mt_ruleset_runtime_enabled(rs)) {
+        err = disable_group_for_edit(rs);
+        if (err != MT_OK) { restore_group_route(app, rs); }
+    }
+    if (err == MT_OK) {
+        unlink_group(app, index);
+        if (snapshot) { publish_snapshot(app, snapshot); }
+    } else {
+        mt_ruleset_snapshot_free(snapshot);
+    }
     app_nf_leave(app);
     return err;
 }
@@ -772,9 +903,7 @@ void mt_app_clear_groups(mt_app_t *app) {
 
 static void mt_app_remove_group_by_index_unlocked(mt_app_t *app, size_t idx) {
     if (idx >= app->n_rulesets) { return; }
-    mt_ruleset_free(app->rulesets[idx]);
-    rulesets_remove_at(app, idx);
-    mt_config_remove_group_by_index(app->cfg, idx);
+    unlink_group(app, idx);
     republish_or_log(app);
 }
 
@@ -1076,7 +1205,7 @@ static mt_err_t apply_subscription_rules(mt_app_t *app, mt_subscription_t *sub,
 static mt_err_t apply_subscription_body(mt_app_t *app, mt_subscription_t *sub, int64_t now,
                                         const char *url, const char *body, bool *changed) {
     mt_sub_rule_t **rules = NULL; size_t n = 0;
-    mt_err_t err = mt_sub_parse_rules(body, &rules, &n);
+    mt_err_t err = mt_sub_parse_fetched_rules(body, &rules, &n, NULL);
     if (err != MT_OK) { return err; }
     return apply_subscription_rules(app, sub, now, url, rules, n, changed);
 }
@@ -1139,7 +1268,7 @@ static mt_err_t mt_app_sync_due_subscriptions_unlocked(mt_app_t *app, int64_t no
         }
         mt_sub_rule_t **rules = NULL;
         size_t n = 0;
-        err = mt_sub_parse_rules(body, &rules, &n);
+        err = mt_sub_parse_fetched_rules(body, &rules, &n, NULL);
         free(body);
         if (err == MT_OK && prepare_update(&updates[count], sub, rules, n) == MT_OK) { count++; }
     }
@@ -1350,11 +1479,24 @@ static mt_err_t clone_reload_group(mt_config_t *dst, const mt_group_t *source)
     return err;
 }
 
+mt_err_t mt_app_prepare_import(mt_app_t *app, mt_config_t *candidate, const char *text) {
+    if (!app || !candidate || candidate == app->cfg || !text) { return MT_ERR_INVAL; }
+    mt_err_t err = mt_config_init_defaults(candidate);
+    if (err != MT_OK) { return err; }
+    return mt_config_load_buffer_replacement(candidate, text, strlen(text), app->cfg);
+}
+
+static mt_err_t apply_config(mt_app_t *app, mt_config_t *candidate, const char *path,
+                             const char *version, bool require_snapshot_reuse);
+
 mt_err_t mt_app_reload_config(mt_app_t *app, const char *path) {
     mt_config_t next = {0};
+    bool require_snapshot_reuse = false;
     mt_err_t err = mt_app_config_clone(&next.app, &app->cfg->app);
     if (err == MT_OK) { err = mt_config_clone_profiles(&next, app->cfg); }
-    if (err == MT_OK) { err = mt_config_load_file(&next, path); }
+    if (err == MT_OK) {
+        err = mt_config_load_for_reload(&next, path, app->cfg, &require_snapshot_reuse);
+    }
     if (err == MT_OK && !next.hosts.present) {
         if (next.app.dns_proxy.mode == MT_DNS_MODE_NFQUEUE && mt_hosts_config_active(&app->cfg->hosts)) {
             err = MT_ERR_INVAL;
@@ -1369,7 +1511,7 @@ mt_err_t mt_app_reload_config(mt_app_t *app, const char *path) {
         }
     }
     if (err != MT_OK) { mt_config_clear(&next); return err; }
-    return mt_app_apply_config(app, &next, NULL, NULL);
+    return apply_config(app, &next, NULL, NULL, require_snapshot_reuse);
 }
 
 /* Keep the existing link, kernel sets and guard installed across a reload.
@@ -1397,6 +1539,11 @@ static bool keep_reload_route(const mt_ruleset_deps_t *deps, const mt_config_t *
 
 mt_err_t mt_app_apply_config(mt_app_t *app, mt_config_t *candidate,
                               const char *path, const char *version) {
+    return apply_config(app, candidate, path, version, false);
+}
+
+static mt_err_t apply_config(mt_app_t *app, mt_config_t *candidate, const char *path,
+                             const char *version, bool require_snapshot_reuse) {
     if (!app || !candidate || candidate == app->cfg || (path && !version)) { return MT_ERR_INVAL; }
     /* Ownership moves even on failure, so every caller has one cleanup rule. */
     mt_config_t next = *candidate;
@@ -1469,7 +1616,11 @@ mt_err_t mt_app_apply_config(mt_app_t *app, mt_config_t *candidate,
         }
         if (!subs[i]) { err = MT_ERR_NOMEM; goto done; }
     }
-    if (app->pipeline) {
+    if (app->pipeline && !can_reuse_snapshot(app, &next)) {
+        if (require_snapshot_reuse) {
+            MT_ERROR("Compact reload exceeds the model budget for rebuilding the DNS snapshot");
+            err = MT_ERR_LIMIT; goto done;
+        }
         snapshot = mt_ruleset_snapshot_build(&next);
         if (!snapshot) { err = MT_ERR_NOMEM; goto done; }
     }
@@ -1490,17 +1641,25 @@ mt_err_t mt_app_apply_config(mt_app_t *app, mt_config_t *candidate,
     }
     if (err != MT_OK) { goto done; }
     old = *app->cfg; *app->cfg = next; memset(&next, 0, sizeof(next)); swapped = true;
+    /* snapshot_build enumerates enabled groups, then enabled subscriptions.
+     * Only can_reuse_snapshot permits the live index in place of a candidate. */
+    const mt_ruleset_snapshot_t *view = snapshot ? snapshot :
+        mt_dns_pipeline_snapshot_view(app->pipeline, app->published_generation);
+    size_t position = 0;
     for (size_t family = 0; app->running && err == MT_OK && family < 2; family++) {
         mt_ruleset_t **sets = family ? subs : groups;
         mt_ruleset_t **previous = family ? previous_subs : previous_groups;
         size_t old_count = family ? old_ns : old_ng;
         size_t count = family ? ns : ng;
         for (size_t i = 0; err == MT_OK && i < count; i++) {
-            if (i < old_count && sets[i] == previous[i]) {
-                err = mt_ruleset_rebind_group(sets[i], family ? synth[i] : app->cfg->groups[i]);
-            }
+            const mt_group_t *group = family ? synth[i] : app->cfg->groups[i];
+            const mt_group_snapshot_t *entry = NULL;
+            if (view && group->enable && position < view->n_groups) { entry = view->groups[position++]; }
+            if (i < old_count && sets[i] == previous[i]) { err = mt_ruleset_rebind_group(sets[i], group); }
             if (err == MT_OK) { err = mt_ruleset_enable(sets[i]); }
-            if (err == MT_OK) { err = mt_ruleset_sync(sets[i], app->cache, (int64_t)time(NULL)); }
+            if (err == MT_OK) {
+                err = mt_ruleset_sync_snapshot(sets[i], app->cache, (int64_t)time(NULL), entry);
+            }
         }
     }
     if (err != MT_OK) { goto done; }
@@ -1542,7 +1701,23 @@ mt_err_t mt_app_apply_config(mt_app_t *app, mt_config_t *candidate,
     if (app->pipeline) {
         uint32_t ttl = (uint32_t)(app->cfg->app.netfilter.ipset.additional_ttl / MT_DURATION_SEC);
         mt_dns_pipeline_set_additional_ttl(app->pipeline, ttl);
-        mt_dns_pipeline_set_snapshot(app->pipeline, snapshot); snapshot = NULL;
+        if (snapshot) { publish_snapshot(app, snapshot); snapshot = NULL; }
+        else {
+            /* can_reuse_snapshot verified the complete ordered rows and
+             * resolved list indexes. A text load may have made fresh copies.
+             * Keep the vectors backing the retained domain tables and retire
+             * the new copies with the old config, only after commit. */
+            for (size_t i = 0; i < ng; i++) {
+                mt_group_t *live = app->cfg->groups[i], *prior = old.groups[i];
+                if (live->subscription || prior->subscription) { continue; }
+                mt_rule_t **rows = live->rules;
+                live->rules = prior->rules;
+                prior->rules = rows;
+                mt_group_vector_t *vector = live->vector;
+                live->vector = prior->vector;
+                prior->vector = vector;
+            }
+        }
     }
     mt_config_clear(&old);
     swapped = false; touched = false;
@@ -1593,12 +1768,26 @@ done:
     return err;
 }
 
-mt_err_t mt_app_save_config(mt_app_t *app, const char *path, const char *version) {
+mt_err_t mt_app_save_tentative_config(mt_app_t *app, const char *path, const char *version) {
     return mt_config_save_file(app->cfg, version, path);
+}
+
+void mt_app_set_save_progress(mt_app_t *app, void (*progress)(void *), void *ud) {
+    app->save_progress = progress;
+    app->save_ud = ud;
+}
+
+mt_err_t mt_app_save_config(mt_app_t *app, const char *path, const char *version) {
+    return mt_config_save_with_progress(app->cfg, version, path, app->save_progress, app->save_ud);
 }
 
 mt_err_t mt_app_config_snapshot_json(mt_app_t *app, const char *version, cJSON **out) {
     return mt_config_save_json(app->cfg, version, out);
+}
+
+mt_err_t mt_app_config_snapshot_rows(mt_app_t *app, const char *version, cJSON **out,
+                                     mt_config_json_rows_fn rows, void *ud) {
+    return mt_config_save_json_rows(app->cfg, version, out, rows, ud);
 }
 
 #include "hosts_app.inc"

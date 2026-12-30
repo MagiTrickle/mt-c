@@ -1,0 +1,3 @@
+first,encoding,source_ipv4,source_ipv6,input_bytes,distinct_input,output_ipv4,output_ipv6,output_bytes,retained_ids,shared_rows
+0,raw,200000,100000,5513028,300000,6,6,308,12,12
+1,typed,200000,100000,8013035,300000,23,22,1181,45,45

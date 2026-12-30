@@ -6,7 +6,9 @@ ARGS=""
 PREARGS=""
 DESC="MagiTrickle Daemon"
 PATH=/opt/sbin:/opt/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+STARTUP_TIMEOUT=180
 READY_TIMEOUT=60
+SHUTDOWN_TIMEOUT=90
 SOCKET_PATH=/opt/var/run/magitrickle.sock
 
 ACTION=$1
@@ -27,12 +29,99 @@ get_uptime() {
     cut -d. -f1 /proc/uptime
 }
 
+start_routing_deadline() {
+  waiting_for_api=no
+  routing_failure="routing readiness timed out after ${READY_TIMEOUT}s"
+  deadline=$(( $1 + READY_TIMEOUT ))
+}
+
+# Some Keenetic kernels omit /proc/PID/io. Sample the actual config
+# descriptor instead. Missing fdinfo or a concurrent close gets no credit.
+config_read_position() {
+  for fd in "/proc/$routing_pid/fd/"*; do
+    # A compact configuration can live next to the package's short marker.
+    [ "$fd" -ef /opt/var/lib/magitrickle/config.yaml ] ||
+      [ "$fd" -ef /opt/var/lib/magitrickle/config.mtc ] || continue
+    { read -r label offset rest < "/proc/$routing_pid/fdinfo/${fd##*/}"; } 2>/dev/null || continue
+    [ "$label" = pos: ] || continue
+    case "$offset" in ''|*[!0-9]*) continue ;; esac
+    printf '%s\n' "$offset"
+    break
+  done
+}
+
+# Once parsing finishes the config fd closes. For a large, still growing
+# index, two later RSS samples can distinguish construction from a stall.
+startup_rss_kib() {
+  while read -r field value unit; do
+    [ "$field" = VmRSS: ] && [ "$unit" = kB ] || continue
+    case "$value" in ''|*[!0-9]*) return ;; esac
+    printf '%s\n' "$value"
+    break
+  done 2>/dev/null < "/proc/$routing_pid/status"
+}
+
 wait_for_routing() {
   routing_pid=$1
   routing_request='{"action":"status"}'
-  routing_failure="routing readiness timed out after ${READY_TIMEOUT}s"
-  deadline=$(( $(get_uptime) + READY_TIMEOUT ))
-  while [ "$(get_uptime)" -lt "$deadline" ]; do
+  # A new daemon validates its configuration and lists before opening
+  # the API. An already running daemon gets only the routing deadline.
+  saw_missing_socket=no
+  if [ -n "$routing_pid" ]; then
+    waiting_for_api=yes
+    started=$(get_uptime)
+    deadline=$((started + STARTUP_TIMEOUT))
+    # Compact reads can finish in under 60s even if indexing takes minutes.
+    sample_at=$((started + 15))
+    previous_position=
+    reading=yes
+    previous_rss=
+    routing_failure="daemon startup timed out after ${STARTUP_TIMEOUT}s without a routing API response"
+  else
+    start_routing_deadline "$(get_uptime)"
+  fi
+  while :; do
+    now=$(get_uptime)
+    # A slow startup can bind just before the last poll and still need
+    # time to enter the event loop. An existing socket may be stale.
+    if [ "$waiting_for_api" = yes ] && [ "$saw_missing_socket" = yes ] && [ -S "$SOCKET_PATH" ]; then
+      start_routing_deadline "$now"
+    elif [ "$waiting_for_api" = yes ] && [ "$now" -ge "$sample_at" ] && [ "$now" -lt "$deadline" ]; then
+      position=$(config_read_position)
+      advanced=no
+      if [ -n "$previous_position" ] && [ -n "$position" ] && [ "$position" -gt "$previous_position" ]; then
+        advanced=yes
+      fi
+      previous_position=$position
+      if [ "$reading" = yes ]; then
+        if [ "$advanced" = yes ]; then
+          deadline=$((started + 2 * STARTUP_TIMEOUT))
+          reading=no
+          # The final window requires two fresh samples after 240s.
+          previous_position=
+          sample_at=$((started + STARTUP_TIMEOUT + 60))
+          routing_failure="daemon startup timed out after $((2 * STARTUP_TIMEOUT))s without a routing API response"
+        else
+          sample_at=$((now + 15))
+        fi
+      else
+        # A small MIPS router may still be parsing YAML well below 32 MiB.
+        # Accept another advancing read or a growing large index.
+        rss=$(startup_rss_kib) || rss=
+        if [ "$advanced" = yes ] || {
+          [ -n "$previous_rss" ] && [ -n "$rss" ] && [ "$previous_rss" -ge 32768 ] &&
+          [ "$rss" -ge "$((previous_rss + 2048))" ]
+        }; then
+          deadline=$((started + 4 * STARTUP_TIMEOUT))
+          sample_at=$deadline
+          routing_failure="daemon startup timed out after $((4 * STARTUP_TIMEOUT))s without a routing API response"
+        else
+          previous_rss=$rss
+          sample_at=$((now + 45))
+        fi
+      fi
+    fi
+    [ "$now" -lt "$deadline" ] || return 1
     if [ -n "$routing_pid" ]; then
       if ! kill -0 "$routing_pid" 2>/dev/null; then
         routing_failure="daemon exited before routing was ready"
@@ -44,12 +133,23 @@ wait_for_routing() {
         return 1
       fi
     fi
+    # Avoid starting socat once a second during a long initial read.
+    if [ ! -S "$SOCKET_PATH" ]; then
+      saw_missing_socket=yes
+      sleep 1
+      continue
+    fi
     # Query the existing hook without asking it to rebuild the rules.
     # Readiness includes policy resolution and the applied netfilter generation.
     response=$(
       printf 'POST /api/v1/system/hooks/netfilterd HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' "${#routing_request}" "$routing_request" |
         socat -T 1 - UNIX-CONNECT:"$SOCKET_PATH",connect-timeout=1 2>/dev/null
     )
+    # A path present at launch needs a real response. Neither a later
+    # response nor a disappearing socket can restart the routing timer.
+    if [ "$waiting_for_api" = yes ] && [ -n "$response" ]; then
+      start_routing_deadline "$(get_uptime)"
+    fi
     case "$response" in
       'HTTP/1.1 204 '*|'HTTP/1.0 204 '*) return 0 ;;
       'HTTP/1.1 200 '*|'HTTP/1.0 200 '*)
@@ -61,7 +161,6 @@ wait_for_routing() {
     esac
     sleep 1
   done
-  return 1
 }
 
 has_raw_out() {
@@ -114,21 +213,36 @@ start() {
 
 stop() {
   echo -e -n "$ansi_white Shutting down $PROC... $ansi_std"
-  killall $PROC 2>/dev/null
-  COUNTER=0
-  LIMIT=10
-  while [ -n "`pidof $PROC`" -a "$COUNTER" -le "$LIMIT" ]; do
-    sleep 1;
-    COUNTER=`expr $COUNTER + 1`
-  done
-
-  if [ -n "`pidof $PROC`" ]; then
-    echo -e "            $ansi_red failed. $ansi_std"
-    return 255
-  else
-    echo -e "            $ansi_green done. $ansi_std"
-    return 0
+  # Large rule sets can take tens of seconds to release after SIGTERM.
+  # Do not start a second process or force-kill the old one mid-cleanup.
+  cleanup_pid=
+  if [ -S "$SOCKET_PATH" ]; then
+    cleanup_pid=$(pidof "$PROC" 2>/dev/null)
+    case "$cleanup_pid" in *[!0-9]*) cleanup_pid= ;; esac
   fi
+  if ! killall "$PROC" 2>/dev/null && pidof "$PROC" >/dev/null 2>&1; then
+    echo -e "            $ansi_red failed: cannot signal $PROC. $ansi_std"
+    return 255
+  fi
+  stop_started=$(get_uptime)
+  while remaining=$(pidof "$PROC" 2>/dev/null); do
+    stop_elapsed=$(( $(get_uptime) - stop_started ))
+    # Teardown unlinks the API socket before removing the kernel sets
+    # and freeing all rows. Give the same process one more window only
+    # if we actually saw it close the socket.
+    stop_timeout=$SHUTDOWN_TIMEOUT
+    if [ "$stop_elapsed" -ge "$SHUTDOWN_TIMEOUT" ] && [ -n "$cleanup_pid" ] &&
+       [ "$remaining" = "$cleanup_pid" ] && [ ! -e "$SOCKET_PATH" ]; then
+      stop_timeout=$((2 * SHUTDOWN_TIMEOUT))
+    fi
+    if [ "$stop_elapsed" -ge "$stop_timeout" ]; then
+      echo -e "            $ansi_red failed: shutdown timed out after ${stop_timeout}s. $ansi_std"
+      return 255
+    fi
+    sleep 1
+  done
+  echo -e "            $ansi_green done. $ansi_std"
+  return 0
 }
 
 check() {

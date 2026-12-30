@@ -7,7 +7,8 @@
  * Contract notes (compatibility-contract.md §1):
  * - absent `enable` in YAML unmarshals to false (plain Go bool);
  * - rule types: domain | namespace | wildcard | regex | subnet | subnet6;
- *   imported keyword/glob entries map to existing wildcard.
+ *   imported keyword/glob entries map to existing wildcard. User groups
+ *   can also attach a local compiled namespace-list or domain-list.
  * - group color is normalized at load: invalid -> "#ffffff", valid ->
  *   lowercased.
  */
@@ -28,6 +29,9 @@
 
 #define MT_RULE_DOMAIN    "domain"
 #define MT_RULE_NAMESPACE "namespace"
+#define MT_RULE_NAMESPACE_LIST "namespace-list"
+#define MT_RULE_DOMAIN_LIST "domain-list"
+#define MT_RULE_WILDCARD_LIST "wildcard-list"
 #define MT_RULE_WILDCARD  "wildcard"
 #define MT_RULE_REGEX     "regex"
 #define MT_RULE_SUBNET    "subnet"
@@ -42,12 +46,16 @@
 
 typedef struct mt_rule {
     mt_id_t id;
+    bool enable;
+    bool inline_fields; /* immutable fields stored inline or interned */
+    uint16_t extra_refs; /* loop-owned, never serialized */
     char *name;
     char *type;
     char *rule;
-    bool enable;
-    uint16_t extra_refs; /* loop-owned, never serialized */
+    struct mt_namespace_index *namespace_index; /* optional immutable local list */
 } mt_rule_t;
+
+typedef struct mt_group_vector mt_group_vector_t;
 
 typedef struct mt_group {
     mt_id_t id;
@@ -61,6 +69,7 @@ typedef struct mt_group {
     struct mt_subscription *subscription; /* retained rows for synthesized groups only */
     mt_rule_t **rules;
     size_t n_rules;
+    mt_group_vector_t *vector; /* loop-owned, follows rules across swaps */
     uint64_t rules_revision; /* runtime only, zero until a compact client reads this list */
 } mt_group_t;
 
@@ -82,6 +91,7 @@ typedef struct mt_sub_rule {
     char *rule;
     char *type;
     bool enable;
+    bool inline_fields; /* packed cache or fetch row, detach before editing strings */
     uint16_t extra_refs; /* loop-owned once published */
 } mt_sub_rule_t;
 
@@ -201,11 +211,29 @@ typedef struct mt_config {
 } mt_config_t;
 
 mt_rule_t *mt_rule_new(void);
+/* Set the ID, enabled flag and any resolved list before publishing a row.
+ * After publication both snapshots and groups can retain it. Replace the
+ * whole row to edit it. Strings are inline or shared, never use mt_strset. */
+mt_rule_t *mt_rule_new_fields(const char *name, const char *type, const char *text);
+bool mt_rule_is_local_list(const char *type);
+/* Resolve a local list on a fresh user rule. A borrowed previous rule
+ * can supply a validated index for comparison on reload. */
+mt_err_t mt_rule_prepare_namespace_list(mt_rule_t *r, const mt_rule_t *previous);
 void mt_rule_free(mt_rule_t *r);
 
 mt_group_t *mt_group_new(void);
 void mt_group_free(mt_group_t *g);
 void mt_group_clear_rules(mt_group_t *g);
+/* Published ordinary groups can lend the immutable vector to a reader.
+ * If retain returns NULL, take individual row references instead. Staged
+ * edits always have their own vector. All calls run on the model thread. */
+void mt_group_publish_rules(mt_group_t *g);
+mt_group_vector_t *mt_group_retain_vector(const mt_group_t *g);
+void mt_group_release_vector(mt_group_vector_t *vector);
+/* Filled by the loop's JSON encoder only after a complete length pass.
+ * Values are local to this immutable vector. No response bytes are kept. */
+typedef struct { size_t bytes, longest; } mt_group_json_size_t;
+mt_group_json_size_t *mt_group_vector_json_size(mt_group_vector_t *vector);
 /* A staged group has its own pointer array. Shared rows are read-only:
  * replace a changed row before releasing the previous reference. */
 mt_err_t mt_group_share_rules(mt_group_t *dst, const mt_group_t *source);
@@ -214,6 +242,9 @@ mt_err_t mt_group_collect_rule_ids(const mt_group_t *group, mt_id_set_t *ids, bo
 mt_err_t mt_group_check_rule_ids(const mt_group_t *group);
 
 mt_sub_rule_t *mt_sub_rule_new(void);
+/* Non-NULL type and text. The returned row owns immutable strings and
+ * may be initialized with an ID and enable flag before publication. */
+mt_sub_rule_t *mt_cached_rule_new(const char *type, const char *text);
 void mt_sub_rule_free(mt_sub_rule_t *r);
 /* A compact update shares unchanged rows. Detach a row before mutating it. */
 mt_err_t mt_sub_rule_detach(mt_sub_rule_t **slot);

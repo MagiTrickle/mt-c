@@ -452,6 +452,124 @@ TEST rule_crud_roundtrip(void) {
     PASS();
 }
 
+TEST group_rule_replacement_and_append_keep_unique_ids(void) {
+    harness_t *h = harness_start_saved(true);
+    ASSERT(h);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups?save=true",
+        "{\"id\":\"aabbccdd\",\"rules\":[{\"type\":\"domain\",\"rule\":\"first.test\"}]}", &out));
+    cJSON *first = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(out, "rules"), 0);
+    char id[9], body[256];
+    snprintf(id, sizeof(id), "%s", jstr(first, "id"));
+    cJSON_Delete(out);
+
+    const char *path = "/api/v1/groups/aabbccdd/rules?save=true";
+    snprintf(body, sizeof(body), "{\"rules\":[{\"id\":\"%s\"},{\"id\":\"%s\"}]}", id, id);
+    ASSERT_EQ(400, do_request("PUT", path, body, NULL));
+    ASSERT_EQ(400, do_request("PUT", "/api/v1/groups/aabbccdd?save=true", body, NULL));
+
+    /* A client can clone a rule while keeping its original ID in the
+     * request. Creating a row must always give the clone a fresh ID. */
+    snprintf(body, sizeof(body), "{\"id\":\"%s\",\"type\":\"domain\",\"rule\":\"second.test\"}", id);
+    ASSERT_EQ(200, do_request("POST", path, body, &out));
+    ASSERT(strcmp(jstr(out, "id"), id) != 0);
+
+    mt_config_t saved;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&saved));
+    ASSERT_EQ(MT_OK, mt_config_load_file(&saved, h->save_path));
+    ASSERT_EQ(1, saved.n_groups);
+    ASSERT_EQ(2, saved.groups[0]->n_rules);
+    mt_rule_t **rules = saved.groups[0]->rules;
+    char actual[MT_ID_STR_LEN];
+    mt_id_format(rules[0]->id, actual);
+    ASSERT_STR_EQ(id, actual);
+    mt_id_format(rules[1]->id, actual);
+    ASSERT_STR_EQ(jstr(out, "id"), actual);
+    ASSERT_STR_EQ("first.test", rules[0]->rule);
+    ASSERT_STR_EQ("second.test", rules[1]->rule);
+    mt_config_clear(&saved);
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST group_rules_reject_embedded_nul_before_lookup(void) {
+    harness_t *h = harness_start();
+    ASSERT(h);
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups", "{\"id\":\"aabbccdd\"}", NULL));
+    const char *path = "/api/v1/groups/aabbccdd/rules";
+    const char *bad[] = {
+        "{\"type\":\"domain\\u0000-list\",\"rule\":\"example\"}",
+        "{\"type\":\"domain-list\",\"rule\":\"left\\u0000extra\"}",
+        "{\"type\":\"namespace-list\\u0000extra\",\"rule\":\"right\"}",
+        "{\"type\":\"domain\\u000g-list\",\"rule\":\"example\"}",
+        "{\"type\":\"domain\",\"rule\":\"a\\u00fgb\"}",
+    };
+    cJSON *out = NULL;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+        ASSERT_EQ(400, do_request("POST", path, bad[i], &out));
+        ASSERT_STR_EQ("failed to parse request", jstr(out, "error"));
+        cJSON_Delete(out);
+    }
+    ASSERT_EQ(200, do_request("POST", path,
+        "{\"type\":\"wildcard\",\"rule\":\"*\\\\u0000*\"}", &out));
+    ASSERT_STR_EQ("*\\u0000*", jstr(out, "rule"));
+    cJSON_Delete(out);
+    harness_stop(h);
+    PASS();
+}
+
+TEST rejected_namespace_lists_keep_live_and_saved_rules(void) {
+    harness_t *h = harness_start_saved(true);
+    ASSERT(h);
+    cJSON *out = NULL;
+    ASSERT_EQ(200, do_request("POST", "/api/v1/groups?save=true",
+        "{\"id\":\"aabbccdd\",\"name\":\"g\",\"rules\":[{\"type\":\"domain\","
+        "\"rule\":\"example.org\",\"enable\":true}]}", &out));
+    cJSON *rules = cJSON_GetObjectItemCaseSensitive(out, "rules");
+    ASSERT_EQ(1, cJSON_GetArraySize(rules));
+    const char *id = jstr(cJSON_GetArrayItem(rules, 0), "id");
+    ASSERT(id);
+    char path[96], missing[128], missing_masks[128];
+    snprintf(path, sizeof(path), "/api/v1/groups/aabbccdd/rules/%s?save=true", id);
+    snprintf(missing, sizeof(missing),
+             "{\"type\":\"namespace-list\",\"rule\":\"missing-%s\",\"enable\":true}", id);
+    snprintf(missing_masks, sizeof(missing_masks),
+             "{\"type\":\"wildcard-list\",\"rule\":\"missing-%s\",\"enable\":true}", id);
+    cJSON_Delete(out);
+
+    const struct { const char *body, *error; } bad[] = {
+        {"{\"type\":\"namespace-list\",\"rule\":\"../not-a-list\",\"enable\":true}",
+         "invalid or missing namespace list"},
+        {missing, "invalid or missing namespace list"},
+        {missing_masks, "invalid or missing wildcard list"},
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        ASSERT_EQ(400, do_request("POST", "/api/v1/groups/aabbccdd/rules?save=true", bad[i].body, &out));
+        ASSERT_STR_EQ(bad[i].error, jstr(out, "error"));
+        cJSON_Delete(out);
+        ASSERT_EQ(400, do_request("PUT", path, bad[i].body, &out));
+        ASSERT_STR_EQ(bad[i].error, jstr(out, "error"));
+        cJSON_Delete(out);
+    }
+    ASSERT_EQ(200, do_request("GET", "/api/v1/groups/aabbccdd/rules", NULL, &out));
+    rules = cJSON_GetObjectItemCaseSensitive(out, "rules");
+    ASSERT_EQ(1, cJSON_GetArraySize(rules));
+    ASSERT_STR_EQ("domain", jstr(cJSON_GetArrayItem(rules, 0), "type"));
+    ASSERT_STR_EQ("example.org", jstr(cJSON_GetArrayItem(rules, 0), "rule"));
+    cJSON_Delete(out);
+    mt_config_t loaded;
+    ASSERT_EQ(MT_OK, mt_config_init_defaults(&loaded));
+    ASSERT_EQ(MT_OK, mt_config_load_file(&loaded, h->save_path));
+    ASSERT_EQ(1, loaded.n_groups);
+    ASSERT_EQ(1, loaded.groups[0]->n_rules);
+    ASSERT_STR_EQ("domain", loaded.groups[0]->rules[0]->type);
+    ASSERT_STR_EQ("example.org", loaded.groups[0]->rules[0]->rule);
+    mt_config_clear(&loaded);
+    harness_stop(h);
+    PASS();
+}
+
 TEST put_rules_strict_id_validation(void) {
     harness_t *h = harness_start();
     ASSERT(h != NULL);
@@ -613,7 +731,34 @@ TEST fifty_thousand_group_rules_full_compact_strict_and_persist(void) {
     ASSERT_EQ(200, do_request("POST", "/api/v1/groups/aabbccdd/rules", "{\"rule\":\"last.example\",\"type\":\"namespace\",\"enable\":true}", NULL));
     ASSERT_EQ(200, do_request("GET", "/api/v1/groups/aabbccdd/rules", NULL, &out));
     ASSERT_EQ(50001, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(out, "rules")));
-    cJSON_Delete(out); harness_stop(h); PASS();
+    char *expected = cJSON_PrintUnformatted(out);
+    ASSERT(expected);
+    cJSON_Delete(out);
+
+    /* Leave an entire reply unread while another client removes the live
+     * group. The original client must still receive its full snapshot. */
+    int slow = connect_tcp(test_port);
+    ASSERT(slow >= 0);
+    struct timeval timeout = {30, 0};
+    int window = 128 * 1024;
+    ASSERT_EQ(0, setsockopt(slow, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+    ASSERT_EQ(0, setsockopt(slow, SOL_SOCKET, SO_RCVBUF, &window, sizeof(window)));
+    const char get[] = "GET /api/v1/groups/aabbccdd/rules HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    ASSERT_EQ((ssize_t)(sizeof(get) - 1), send(slow, get, sizeof(get) - 1, MSG_NOSIGNAL));
+    char first;
+    ASSERT_EQ(1, recv(slow, &first, 1, MSG_PEEK));
+    ASSERT_EQ(200, do_request("PUT", "/api/v1/groups", "{\"groups\":[]}", NULL));
+    ASSERT_EQ(404, do_request("GET", "/api/v1/groups/aabbccdd/rules", NULL, NULL));
+    size_t cap = strlen(expected) + 1024;
+    char *response = malloc(cap);
+    ASSERT(response);
+    ASSERT(recv_response(slow, response, cap) > 0);
+    close(slow);
+    ASSERT_EQ(200, status_code_of(response));
+    ASSERT_EQ(0, strcmp(expected, body_of(response)));
+    cJSON_free(expected);
+    free(response);
+    harness_stop(h); PASS();
 }
 
 TEST compact_reply_only_reuses_the_confirmed_group_revision(void) {
@@ -889,6 +1034,9 @@ int main(int argc, char **argv) {
     RUN_TEST(delete_group_removes_it);
     RUN_TEST(put_groups_bulk_replace_reuses_ids_and_validates);
     RUN_TEST(rule_crud_roundtrip);
+    RUN_TEST(group_rule_replacement_and_append_keep_unique_ids);
+    RUN_TEST(group_rules_reject_embedded_nul_before_lookup);
+    RUN_TEST(rejected_namespace_lists_keep_live_and_saved_rules);
     RUN_TEST(put_rules_strict_id_validation);
     RUN_TEST(rule_created_via_http_is_dns_matchable);
     GREATEST_MAIN_END();

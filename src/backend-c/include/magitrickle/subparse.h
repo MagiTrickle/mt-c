@@ -42,12 +42,18 @@
 /* Worker-safe: cancel is optional; failure always returns NULL/0 output. */
 mt_err_t mt_sub_parse_rules_cancel(const char *list, mt_sub_rule_t ***out_rules,
                                    size_t *out_n, const atomic_bool *cancel);
+/* Fetch jobs use the same parser with privately owned, packed rows. Their
+ * strings may be inline or interned. Detach before editing the fields. */
+mt_err_t mt_sub_parse_fetched_rules(const char *list, mt_sub_rule_t ***out_rules,
+                                    size_t *out_n, const atomic_bool *cancel);
 void mt_sub_rules_free(mt_sub_rule_t **rules, size_t n);
 /* Modifies only the caller-owned parsed array, never existing live rules. */
 mt_err_t mt_sub_reconcile_rules(mt_sub_rule_t **parsed, size_t n,
                                  mt_sub_rule_t **existing, size_t n_existing);
-/* Prepare the unique rows returned by mt_sub_parse_rules[_cancel]. Apply
- * explicit overrides and restore IDs without replacing the live rule array.
+/* Prepare unique parser output on the loop. Apply explicit overrides and
+ * restore IDs without replacing the live rule array. Unchanged packed rows
+ * may now reference the live cache. Detach before further edits and always
+ * release the candidate with mt_sub_rules_free, including on failure.
  * Reordering alone leaves changed false. */
 mt_err_t mt_sub_prepare_refresh(mt_subscription_t *sub, mt_sub_rule_t **parsed,
                                 size_t n, bool *changed);

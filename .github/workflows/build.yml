@@ -382,7 +382,7 @@ jobs:
             fi
             python3 "$pins" verify
             sdk_phase "Install feed recipes"
-            ./scripts/feeds install libyaml pcre2 libmnl libcurl openssl-util libubus libubox rpcd-mod-luci \
+            ./scripts/feeds install libyaml pcre2 libmnl libcurl zlib openssl-util libubus libubox rpcd-mod-luci \
               iptables-nft iptables-mod-conntrack-extra kmod-ipt-nat kmod-ipt-ipset ip6tables-nft libatomic \
               > "$log_dir/feeds-install.log" 2>&1
 
@@ -391,7 +391,7 @@ jobs:
             # `feeds install` only exposes recipes; it does not stage their
             # headers or libraries. Build compile-time dependencies first.
             # cJSON installs a private static archive into staging. PCRE2,
-            # yaml, libmnl and curl remain normal runtime libraries.
+            # yaml, libmnl, zlib and curl remain normal runtime libraries.
             jobs=$(nproc)
             # Never run clean and compile as parallel goals: clean can remove
             # outputs while their compiler is still using them.
@@ -402,7 +402,7 @@ jobs:
             # Separate top-level goals share dependency staging. Let one SDK
             # invocation own that graph; its recursive compiler uses all CPUs.
             : > "$log_dir/deps-build.log"
-            for package in libubox ubus yaml pcre2 libmnl curl libcjson; do
+            for package in libubox ubus yaml pcre2 libmnl zlib curl libcjson; do
               sdk_phase "Compile dependency: $package"
               flags=()
               if [ "$version" = snapshot ] && [ "$package" = curl ] &&

@@ -266,6 +266,41 @@ TEST parsed_records_are_independent_of_the_download(void)
     PASS();
 }
 
+TEST fetched_records_are_packed_and_legacy_parsers_still_allow_string_edits(void)
+{
+    char body[] = "HOST,ExAmple.org.\nDOMAIN,example.org\nplain.test\n";
+    atomic_bool cancel = false;
+    mt_sub_rule_t **fresh = NULL, **old = NULL;
+    size_t n = 0, n_old = 0;
+    ASSERT_EQ(MT_OK, mt_sub_parse_rules_cancel(body, &old, &n_old, &cancel));
+    ASSERT_EQ(MT_OK, mt_sub_parse_fetched_rules(body, &fresh, &n, &cancel));
+    memset(body, 0, sizeof(body));
+    ASSERT_EQ(2u, n);
+    ASSERT_EQ(n_old, n);
+    for (size_t i = 0; i < n; i++) {
+        ASSERT(fresh[i]->inline_fields && !old[i]->inline_fields);
+        ASSERT_STR_EQ(old[i]->type, fresh[i]->type);
+        ASSERT_STR_EQ(old[i]->rule, fresh[i]->rule);
+        ASSERT(fresh[i]->enable && !mt_id_is_zero(fresh[i]->id));
+    }
+    ASSERT_STR_EQ("DOMAIN,example.org", fresh[0]->rule);
+    ASSERT_EQ(MT_OK, mt_strset(&old[0]->type, "legacy-type"));
+    old[0]->enable = false;
+    ASSERT_EQ(MT_OK, mt_sub_reconcile_rules(fresh, n, old, n_old));
+    ASSERT(mt_id_equal(old[0]->id, fresh[0]->id));
+    ASSERT(!fresh[0]->enable);
+    ASSERT_EQ(MT_OK, mt_strset(&old[0]->type, MT_RULE_DOMAIN));
+    mt_sub_rules_free(old, n_old);
+    ASSERT_STR_EQ("legacy-type", fresh[0]->type);
+    ASSERT_EQ(MT_OK, mt_sub_rule_detach(&fresh[1]));
+    ASSERT_EQ(MT_OK, mt_strset(&fresh[1]->rule, "other.test"));
+    mt_sub_rules_free(fresh, n);
+    atomic_store(&cancel, true);
+    ASSERT_EQ(MT_ERR_CANCELED, mt_sub_parse_fetched_rules("one.test", &fresh, &n, &cancel));
+    ASSERT(!fresh && !n);
+    PASS();
+}
+
 TEST hash_inside_typed_payload_is_literal(void)
 {
     mt_sub_rule_t **rules = NULL;
@@ -559,6 +594,7 @@ int main(int argc, char **argv)
     RUN_TEST(comments_only_return_empty_rules);
     RUN_TEST(mixed_formats_keep_order_identity_and_overrides);
     RUN_TEST(parsed_records_are_independent_of_the_download);
+    RUN_TEST(fetched_records_are_packed_and_legacy_parsers_still_allow_string_edits);
     RUN_TEST(hash_inside_typed_payload_is_literal);
     RUN_TEST(mixed_source_keeps_ambiguous_records_whole);
     RUN_TEST(long_comments_do_not_consume_rule_limits);

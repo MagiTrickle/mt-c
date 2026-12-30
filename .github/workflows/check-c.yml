@@ -21,7 +21,7 @@ jobs:
       - name: Install tooling
         run: |
           sudo apt-get update
-          sudo apt-get install -y libpcre2-dev libyaml-dev libmnl-dev libcjson-dev libcurl4-openssl-dev
+          sudo apt-get install -y libpcre2-dev libyaml-dev libmnl-dev libcjson-dev libcurl4-openssl-dev zlib1g-dev
           case "${{ matrix.task }}" in
             build-test) sudo apt-get install -y iproute2 ;;
             static_analysis) sudo apt-get install -y clang-tidy cppcheck ;;
@@ -33,6 +33,73 @@ jobs:
         run: |
           make -j"$(nproc)" CFLAGS_EXTRA=-Werror
           make -j"$(nproc)" test
+      - name: Check namespace and exact lists against the production matcher
+        if: matrix.task == 'build-test' && matrix.variant == 'generic'
+        working-directory: src/backend-c
+        run: |
+          python3 -B ../../tools/test_compile_namespace.py
+          python3 -B ../../tools/bench/tests/test_namespace_storage.py
+          make -j"$(nproc)" CFLAGS_EXTRA=-Werror bench_namespace_list
+          export DIVERSE=1
+          build/host/bench-namespace-list generate > "$RUNNER_TEMP/names.txt"
+          python3 ../../tools/compile_namespace.py "$RUNNER_TEMP/names.txt" "$RUNNER_TEMP/large.mtn"
+          build/host/bench-namespace-list check "$RUNNER_TEMP/large.mtn"
+          python3 ../../tools/compile_namespace.py --compact "$RUNNER_TEMP/names.txt" "$RUNNER_TEMP/pages.mtn"
+          build/host/bench-namespace-list check "$RUNNER_TEMP/pages.mtn"
+          unset DIVERSE
+          export COUNT=2000001
+          build/host/bench-namespace-list sorted | python3 ../../tools/compile_namespace.py --presorted --compact /dev/stdin "$RUNNER_TEMP/shared.mtn"
+          build/host/bench-namespace-list check "$RUNNER_TEMP/shared.mtn"
+          build/host/bench-namespace-list check-range "$RUNNER_TEMP/shared.mtn" 1999500 501
+          python3 -B ../../tools/bench/namespace-storage.py 10000 --emit --scatter |
+            python3 ../../tools/compile_namespace.py --presorted --compact /dev/stdin "$RUNNER_TEMP/hex.mtn"
+          COUNT=10000 SCATTER=1 build/host/bench-namespace-list check "$RUNNER_TEMP/hex.mtn"
+          export COUNT=10000 SCATTER=1
+          build/host/bench-namespace-list generate |
+            python3 -B ../../tools/compile_namespace.py --compact --parts 8 /dev/stdin "$RUNNER_TEMP/parts0"
+          build/host/bench-namespace-list generate 1 |
+            python3 -B ../../tools/compile_namespace.py --compact --previous "$RUNNER_TEMP/parts0" /dev/stdin "$RUNNER_TEMP/parts1"
+          build/host/bench-namespace-list check-parts 1 "$RUNNER_TEMP/parts1"/*.mtn
+          build/host/bench-namespace-list generate 2 |
+            python3 -B ../../tools/compile_namespace.py --compact --previous "$RUNNER_TEMP/parts1" /dev/stdin "$RUNNER_TEMP/parts2"
+          build/host/bench-namespace-list check-parts 2 "$RUNNER_TEMP/parts2"/*.mtn
+          unset SCATTER
+          export EXACT=1
+          build/host/bench-namespace-list generate |
+            python3 -B ../../tools/compile_namespace.py --compact --exact --parts 8 /dev/stdin "$RUNNER_TEMP/domains"
+          build/host/bench-namespace-list check-parts 0 "$RUNNER_TEMP/domains"/*.mtn
+          export EXACT=uniform
+          build/host/bench-namespace-list sorted |
+            python3 -B ../../tools/compile_namespace.py --compact --exact --presorted /dev/stdin "$RUNNER_TEMP/uniform.mtn"
+          build/host/bench-namespace-list check "$RUNNER_TEMP/uniform.mtn"
+      - name: Check editable group and subscription rules across all storage formats
+        if: matrix.task == 'build-test' && matrix.variant == 'generic'
+        working-directory: src/backend-c
+        run: |
+          make -j"$(nproc)" CFLAGS_EXTRA=-Werror bench_rule_types bench_rule_cache bench_large_rules
+          python3 -B ../../tools/test_compile_cidr.py
+          printf '%s\n' 192.0.2.0/25 192.0.2.128/25 192.0.2.7 2001:db8::/64 2001:db8:0:1::/64 |
+            python3 -B ../../tools/compile_cidr.py - "$RUNNER_TEMP/prefixes.txt"
+          build/host/bench-large-rules fetch packed "$RUNNER_TEMP/prefixes.txt" "$RUNNER_TEMP/prefixes.txt" |
+            python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["old"]==r["rows"]==r["kept"]==3 and not r["changed"]'
+          python3 -B ../../tools/bench/tests/test_rule_types.py
+          python3 -B ../../tools/bench/tests/test_rule_store.py
+          python3 -B ../../tools/bench/rule_store_io.py --rows 1000 --trials 1 --shapes router no-namespace
+          python3 -B ../../tools/bench/rule_store_io.py --rows 1000 --trials 1 --shapes router no-namespace --reload
+          python3 -B ../../tools/bench/rule_store_io.py --rows 1000 --trials 1 --shapes router no-namespace --responses
+      - name: Check HTTP responses while serving DNS
+        if: matrix.task == 'build-test' && matrix.variant == 'generic'
+        working-directory: src/backend-c
+        run: |
+          make -j"$(nproc)" -f Makefile -f ../../tools/bench/http-latency/bench.mk CFLAGS_EXTRA=-Werror bench_http_latency
+          work=$(mktemp -d "$RUNNER_TEMP/router-http-XXXXXX")
+          python3 -B ../../tools/bench/rule_types.py group router 100 > "$work/seed"
+          python3 -B ../../tools/bench/rule_types.py cases router 10000 > "$work/cases"
+          BENCH_EXPORT=compact BENCH_GROUP_ROWS=10000 build/host/bench-rule-types "$work/seed" "$work/cases" "$work/router.mtc"
+          python3 -B ../../tools/bench/http-latency/bench.py "$work/router.mtc" --rows 10000 --trials 1 > "$work/timing.csv"
+          python3 -c 'import csv,sys; a=list(csv.DictReader(sys.stdin)); assert len(a)==6 and all(int(r["batches"])>1 for r in a if r["phase"]=="prep")' < "$work/timing.csv"
+          python3 -B ../../tools/bench/http-latency/bench.py "$work/router.mtc" --rows 10000 --trials 1 --save --cooperative
+          python3 -B ../../tools/bench/http-latency/bench.py "$work/router.mtc" --rows 10000 --trials 2 --save --cooperative --changed
       - name: Check platform payload isolation
         if: matrix.task == 'build-test'
         run: |
@@ -59,7 +126,7 @@ jobs:
       - name: Install tooling
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake fakeroot libjson-c-dev libpcre2-dev libyaml-dev libmnl-dev libcjson-dev libcurl4-openssl-dev
+          sudo apt-get install -y cmake fakeroot libjson-c-dev libpcre2-dev libyaml-dev libmnl-dev libcjson-dev libcurl4-openssl-dev zlib1g-dev
       - name: Build native OpenWrt libraries
         run: sh tools/ci/openwrt-host-libs.sh "$RUNNER_TEMP/openwrt-native"
       - name: Build and test, including real ubusd
@@ -98,7 +165,7 @@ jobs:
       - name: Install libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libpcre2-dev libyaml-dev libmnl-dev libcjson-dev libcurl4-openssl-dev
+          sudo apt-get install -y libpcre2-dev libyaml-dev libmnl-dev libcjson-dev libcurl4-openssl-dev zlib1g-dev
 
       - name: Run differential/regression suites
         working-directory: src/backend-c
@@ -124,6 +191,6 @@ jobs:
           # No feed sysroot is set up here, so this is core-only (see the
           # Makefile's `all` rule) -- mt-dnstool is the dependency-free
           # binary that build actually produces; magitrickled-c itself
-          # needs libyaml/cJSON/PCRE2/libmnl/libcurl for the target arch,
+          # needs libyaml/cJSON/PCRE2/libmnl/libcurl/zlib for the target arch,
           # which is Phase 8 territory (root Makefile's C_SYSROOT).
           file build/cross-mipsel-linux-gnu/mt-dnstool | grep -q MIPS

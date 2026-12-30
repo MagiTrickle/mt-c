@@ -60,6 +60,7 @@ typedef void (*mt_sub_fetch_done_fn)(void *ud, mt_err_t err, const char *body, s
 typedef void (*mt_sub_rules_done_fn)(void *ud, mt_err_t err,
                                     mt_sub_rule_t **rules, size_t n);
 /* Fetch + parse in a worker; callback runs on the loop and ALWAYS owns rules.
+ * Rows have packed strings. Use mt_sub_rule_detach before editing them.
  * Error/cancellation returns NULL/0. No live model or HTTP object is read by a
  * worker; accepted jobs own URL and interface copies. Queue saturation returns
  * MT_ERR_LIMIT without calling done. */

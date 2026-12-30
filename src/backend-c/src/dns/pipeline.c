@@ -11,6 +11,7 @@ struct mt_dns_pipeline {
     mt_match_sink_cb sink;
     void *sink_ud;
     mt_ruleset_snapshot_t *snapshot; /* owned; loop-thread only (D-17) */
+    uint64_t snapshot_generation;
 #ifdef MT_ENTWARE_KN
     bool service_hints;
 #endif
@@ -21,6 +22,7 @@ struct mt_dns_pipeline {
  * are borrowed, so buffered actions must own those bytes until flush. */
 #define ACTION_BATCH_CAP 32
 #define ACTION_NAME_CAP 4096
+_Static_assert(ACTION_BATCH_CAP <= UINT8_MAX, "Batch attempt count must fit in uint8_t");
 typedef struct action_batch {
     struct {
         mt_match_action_t action;
@@ -48,7 +50,8 @@ static void flush_actions(mt_dns_pipeline_t *p, action_batch_t *batch)
                              &batch->entries[j].action, batch->entries[j].addr)) {
                 /* Pass the retry budget to the next occurrence. The last
                  * write then has the full count without a second scan. */
-                batch->entries[j].action.attempts += action->attempts;
+                mt_match_action_t *next = &batch->entries[j].action;
+                next->attempts = (uint8_t)(next->attempts + action->attempts);
                 superseded = true;
                 break;
             }
@@ -118,7 +121,19 @@ void mt_dns_pipeline_set_snapshot(mt_dns_pipeline_t *p,
 {
     mt_ruleset_snapshot_t *old = p->snapshot;
     p->snapshot = snap;
+    if (++p->snapshot_generation == 0) { p->snapshot_generation++; }
     mt_ruleset_snapshot_free(old);
+}
+
+uint64_t mt_dns_pipeline_snapshot_generation(const mt_dns_pipeline_t *p)
+{
+    return p && p->snapshot ? p->snapshot_generation : 0;
+}
+
+const mt_ruleset_snapshot_t *mt_dns_pipeline_snapshot_view(const mt_dns_pipeline_t *p,
+                                                          uint64_t generation)
+{
+    return generation && generation == mt_dns_pipeline_snapshot_generation(p) ? p->snapshot : NULL;
 }
 
 bool mt_dns_pipeline_match_name(const mt_dns_pipeline_t *p, const char *domain,

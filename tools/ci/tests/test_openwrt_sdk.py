@@ -366,7 +366,7 @@ class SdkTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.count("NO_DEPS"), 1)
         self.assertEqual(result.stdout.splitlines()[-1], "-j2 package/mt-c/compile NO_DEPS=1 V=s")
-        for package in ("libubox", "ubus", "yaml", "pcre2", "libmnl", "curl", "libcjson"):
+        for package in ("libubox", "ubus", "yaml", "pcre2", "libmnl", "zlib", "curl", "libcjson"):
             self.assertIn(f"package/{package}/compile", result.stdout)
         for failure in ("package/ubus/compile", "package/mt-c/compile"):
             failed = self.compile_package(failure)

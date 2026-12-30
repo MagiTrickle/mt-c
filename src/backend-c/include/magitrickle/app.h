@@ -145,10 +145,13 @@ mt_err_t mt_app_add_group(mt_app_t *app, mt_group_t *group);
  * reaches a.recordsCache through the RuleSet's owning *App). rs must be one
  * of app's own rulesets (e.g. from mt_app_find_group_by_id). */
 mt_err_t mt_app_sync_group(mt_app_t *app, mt_ruleset_t *rs);
-mt_err_t mt_app_disable_group_for_edit(mt_app_t *app, mt_ruleset_t *rs);
-/* Content-only replacements consume candidate/rules on success and failure.
- * Same routing identity is required. Keep live model and DNS snapshot until
- * the private ipset fill succeeds; nf_mu covers rebind, apply and ownership. */
+/* Stage DNS before disabling and removing the group. Consumes the live
+ * ruleset on success. An error keeps the group and the prior snapshot. */
+mt_err_t mt_app_delete_group(mt_app_t *app, mt_ruleset_t *rs);
+/* Replacements consume candidate/rules on success and failure. The group ID
+ * must stay the same. Keep the DNS snapshot until sync succeeds. Content
+ * updates stage the ipsets. Route changes restore the old group and try to
+ * reactivate its route on error. nf_mu covers the entire transition. */
 mt_err_t mt_app_replace_group_contents(mt_app_t *app, mt_ruleset_t *rs, mt_group_t *candidate);
 mt_err_t mt_app_replace_group_rules(mt_app_t *app, mt_ruleset_t *rs, mt_rule_t **rules, size_t n);
 
@@ -156,11 +159,9 @@ mt_err_t mt_app_replace_group_rules(mt_app_t *app, mt_ruleset_t *rs, mt_rule_t *
  * RemoveGroupByIndex/RemoveGroupByID below -- does call Disable() itself)
  * then frees every mt_ruleset_t and empties cfg->groups. */
 void mt_app_clear_groups(mt_app_t *app);
-/* No Disable() call (matches Go exactly: RemoveGroupByIndex/ByID are
- * "dumb" splices -- callers, i.e. the HTTP handlers in Phase 6, disable
- * the group themselves first when it's enabled, exactly like
- * api/v1/handlers.go's DeleteGroup does). Frees the mt_ruleset_t and
- * removes the matching cfg->groups entry. */
+/* Low-level splices mirror Go's RemoveGroupByIndex and RemoveGroupByID.
+ * The caller is responsible for disabling the group first. HTTP DELETE
+ * uses mt_app_delete_group to stage the replacement snapshot. */
 void mt_app_remove_group_by_index(mt_app_t *app, size_t idx);
 bool mt_app_remove_group_by_id(mt_app_t *app, mt_id_t id);
 
@@ -334,8 +335,18 @@ bool mt_iface_is_ignored_for_test(const char *name);
 mt_err_t mt_app_reload_config(mt_app_t *app, const char *path);
 
 mt_err_t mt_app_save_config(mt_app_t *app, const char *path, const char *version);
+
+/* For mt_app_save_config on the event loop. A progress callback may
+ * service DNS, but must never change the model or dispatch other requests.
+ * A tentative state that might roll back must not be visible to DNS. */
+void mt_app_set_save_progress(mt_app_t *app, void (*progress)(void *), void *ud);
+mt_err_t mt_app_save_tentative_config(mt_app_t *app, const char *path, const char *version);
 /* Read the live in-memory configuration without persisting it. */
 mt_err_t mt_app_config_snapshot_json(mt_app_t *app, const char *version, cJSON **out);
+mt_err_t mt_app_config_snapshot_rows(mt_app_t *app, const char *version, cJSON **out,
+                                     mt_config_json_rows_fn rows, void *ud);
+/* Parse a complete import into a fresh candidate. Clear it on failure. */
+mt_err_t mt_app_prepare_import(mt_app_t *app, mt_config_t *candidate, const char *text);
 /* Apply a complete prepared model. Consumes/zeros candidate on every valid
  * call (success or failure). Optional path/version persist before retiring old
  * models and registries; failure restores them without serialization/reparse.

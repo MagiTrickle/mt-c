@@ -65,6 +65,13 @@ for fixture in "$DIR"/fixtures/*.yaml; do
     name=$(basename "$fixture" .yaml)
     golden="$GOLDEN/config-fixtures/$name.golden.yaml"
     "$CONFIGTOOL" resave "$fixture" 0.99.0 > "$OUT/$name.c.yaml"
+    gzip -n -1c "$fixture" > "$OUT/$name.gz"
+    "$CONFIGTOOL" resave "$OUT/$name.gz" 0.99.0 > "$OUT/$name.from-gzip.yaml"
+    if ! diff -u "$golden" "$OUT/$name.from-gzip.yaml" > "$OUT/$name.gzip.diff" 2>&1; then
+        echo "   REGRESSION in $name after gzip decoding (vs golden)"
+        head -20 "$OUT/$name.gzip.diff"
+        fail=1
+    fi
     if ! diff -u "$golden" "$OUT/$name.c.yaml" > "$OUT/$name.diff" 2>&1; then
         echo "   REGRESSION in $name (vs golden):"
         head -20 "$OUT/$name.diff"

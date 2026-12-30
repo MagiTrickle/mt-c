@@ -128,6 +128,7 @@ TEST first_sync_fetches_and_marks_changed(void) {
     ASSERT_EQ(2u, cur->n_rules);
     ASSERT_STR_EQ("one.example", cur->rules[0]->rule);
     ASSERT_STR_EQ("two.example", cur->rules[1]->rule);
+    ASSERT(cur->rules[0]->inline_fields && cur->rules[1]->inline_fields);
     ASSERT_EQ((uint32_t)1000, cur->last_update);
     ASSERT_EQ((uint32_t)1000, cur->last_check);
 

@@ -47,6 +47,8 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     candidate = BACKEND / "src/rules/match.c"
     sources = [ROOT / "tools/bench/namespace_memory.c", candidate,
+               BACKEND / "src/rules/namespace_index.c", BACKEND / "src/util/err.c",
+               BACKEND / "src/util/file_input.c", BACKEND / "src/platform/large_alloc.c",
                BACKEND / "src/rules/wildcard.c", BACKEND / "src/util/lookup.c",
                BACKEND / "src/logging/log.c", BACKEND / "src/util/rand.c"]
     metadata = dict(started_at=datetime.now(timezone.utc).isoformat(), baseline_ref=BASE_REF, baseline_git_blob=blob, cpu=cpu, platform=platform.platform(),
@@ -67,7 +69,7 @@ def main():
             command = [args.cc, "-std=c11", "-O2", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Wextra", "-Werror",
                        "-I" + str(BACKEND / "include"), '-DMATCH_SOURCE="' + str(source) + '"']
             if variant == "candidate": command.append("-DCOMPACT_NAMESPACE")
-            command += [str(sources[0]), *map(str, sources[2:]), "-lpcre2-8", "-o", str(binary)]
+            command += [str(sources[0]), *map(str, sources[2:]), "-lpcre2-8", "-lz", "-o", str(binary)]
             metadata["commands"].append(command)
             subprocess.run(command, check=True)
             binaries[variant] = binary

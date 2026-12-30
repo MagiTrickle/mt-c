@@ -95,8 +95,8 @@ APK_DIR := $(BUILD_DIR)/apk
 # Build properties
 
 # Cross-toolchain prefix (passed straight to src/backend-c/Makefile's
-# CROSS_COMPILE) and the sysroot providing the 5 feed deps (libyaml,
-# cJSON, PCRE2, libmnl, libcurl) built for that target/libc. Empty means
+# CROSS_COMPILE) and the sysroot providing the 6 feed deps (libyaml,
+# cJSON, PCRE2, libmnl, libcurl, zlib) built for that target/libc. Empty means
 # host-native gcc -- correct only when TARGET actually matches the build
 # host's own architecture (e.g. local dev, or a real per-target CI runner
 # image). See docs/c-rewrite/toolchains.md for the real Entware/OpenWrt
@@ -109,7 +109,7 @@ CROSS_COMPILE ?=
 SYSROOT ?=
 
 # Runtime deps the C backend needs that the old Go binary didn't: its linked
-# libraries (libyaml, cJSON, PCRE2, libmnl, libcurl -- see
+# libraries (libyaml, cJSON, PCRE2, libmnl, libcurl, zlib -- see
 # docs/c-rewrite/dependencies.md, confirmed available in both feeds during
 # the Phase 0 audit) plus openssl-util for detached update verification.
 # Package NAMES below are this project's best-effort
@@ -118,8 +118,8 @@ SYSROOT ?=
 # named `cJSON`; OpenWrt uses `libcjson`.
 # ipk Depends fields are comma-separated; apk's `-I "depends:..."` is
 # space-separated.
-DEPS_IPK := libatomic, libyaml, libpcre2, libmnl, libcurl, openssl-util
-DEPS_APK := libatomic libyaml libpcre2 libmnl libcurl libcjson openssl-util
+DEPS_IPK := libatomic, libyaml, libpcre2, libmnl, libcurl, zlib, openssl-util
+DEPS_APK := libatomic libyaml libpcre2 libmnl libcurl zlib libcjson openssl-util
 ifeq ($(PLATFORM),openwrt)
 DEPS_IPK := $(DEPS_IPK), libubus, libubox, rpcd-mod-luci
 DEPS_APK += libubus libubox rpcd-mod-luci

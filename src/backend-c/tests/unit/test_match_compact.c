@@ -75,6 +75,10 @@ static void *moving_realloc(void *ptr, size_t size)
 #define mt_matcher_add compact_matcher_add
 #define mt_matcher_match compact_matcher_match
 #define mt_matcher_add_rule compact_matcher_add_rule
+#define mt_matcher_add_group compact_matcher_add_group
+#define mt_matcher_can_sync_cache compact_matcher_can_sync_cache
+#define mt_matcher_add_namespace_list compact_matcher_add_namespace_list
+#define mt_matcher_add_local_list compact_matcher_add_local_list
 #define mt_matcher_find_rule compact_matcher_find_rule
 #define mt_matcher_find_query compact_matcher_find_query
 #define malloc moving_malloc
@@ -95,6 +99,10 @@ static void *moving_realloc(void *ptr, size_t size)
 #undef mt_matcher_add
 #undef mt_matcher_match
 #undef mt_matcher_add_rule
+#undef mt_matcher_add_group
+#undef mt_matcher_can_sync_cache
+#undef mt_matcher_add_namespace_list
+#undef mt_matcher_add_local_list
 #undef mt_matcher_find_rule
 #undef mt_matcher_find_query
 
@@ -444,6 +452,153 @@ static void scan_growth_and_retry(void)
     }
 }
 
+static void literal_growth_and_retry(void)
+{
+    size_t calls = 0;
+    for (size_t fail = 0; fail == 0 || fail <= calls; fail++) {
+        mt_matcher_t *m = compact_matcher_new();
+        CHECK(m != NULL);
+        for (size_t j = 0; j < 32; j++) {
+            CHECK(compact_matcher_add(m, MT_RULE_WILDCARD, "other*.invalid") == MT_OK);
+        }
+        allocation_calls = 0;
+        fail_at = fail;
+        for (unsigned i = 0; i < 160; i++) {
+            char pattern[48], key[32];
+            snprintf(key, sizeof(key), ".host%03u.test", i);
+            snprintf(pattern, sizeof(pattern), "%s*%s%s", (i & 1) ? "@mtc:" : "", key, (i & 2) ? "*" : "");
+            mt_id_t id = {{(uint8_t)i}};
+            mt_err_t err = compact_matcher_add_rule(m, MT_RULE_WILDCARD, pattern, id);
+            if (err != MT_OK) {
+                CHECK(err == MT_ERR_NOMEM && fail_at && allocation_calls == fail_at);
+                CHECK(!compact_matcher_match(m, key));
+                fail_at = 0;
+                CHECK(compact_matcher_add_rule(m, MT_RULE_WILDCARD, pattern, id) == MT_OK);
+            }
+            size_t before = allocation_calls;
+            CHECK(compact_matcher_add(m, MT_RULE_WILDCARD, pattern) == MT_OK);
+            CHECK(before == allocation_calls);
+        }
+        if (!fail) { calls = allocation_calls; }
+        CHECK(fail_at == 0);
+        for (unsigned i = 0; i < 160; i++) {
+            char name[32];
+            snprintf(name, sizeof(name), "www.host%03u.test", i);
+            const mt_id_t *id = compact_matcher_find_rule(m, name);
+            CHECK(id && id->b[0] == (uint8_t)i);
+        }
+        compact_matcher_free(m);
+        CHECK(live_blocks == 0 && live_bytes == 0);
+    }
+}
+
+static void tail_index_growth_and_retry(void)
+{
+    /* Fail vector growth, string copy and bucket allocation in turn at
+     * the first indexed insertion. Force subsequent reallocations to move. */
+    for (size_t fail = 1; fail <= 3; fail++) {
+        mt_matcher_t *m = compact_matcher_new();
+        CHECK(m != NULL);
+        for (unsigned i = 0; i < TAIL_THRESHOLD; i++) {
+            CHECK(compact_matcher_add(m, MT_RULE_WILDCARD, "a?*.example.net") == MT_OK);
+        }
+        CHECK(m->chains == NULL && m->n_scan == TAIL_THRESHOLD);
+        allocation_calls = 0;
+        fail_at = fail;
+        CHECK(compact_matcher_add(m, MT_RULE_WILDCARD, "b?*.example.net") == MT_ERR_NOMEM);
+        fail_at = 0;
+        CHECK(m->chains == NULL && m->n_scan == TAIL_THRESHOLD);
+        CHECK(compact_matcher_match(m, "ax.example.net"));
+        CHECK(!compact_matcher_match(m, "bx.example.net"));
+        CHECK(compact_matcher_add(m, MT_RULE_WILDCARD, "b?*.example.net") == MT_OK);
+        CHECK(m->chains != NULL);
+        for (unsigned i = 0; i < 2 * TAIL_THRESHOLD; i++) {
+            char pattern[64];
+            snprintf(pattern, sizeof(pattern), "@mtc:host?*.site-%04u.test", i);
+            CHECK(compact_matcher_add(m, MT_RULE_WILDCARD, pattern) == MT_OK);
+        }
+        CHECK(compact_matcher_match(m, "ax.example.net"));
+        CHECK(compact_matcher_match(m, "bx.example.net"));
+        CHECK(!compact_matcher_match(m, "BX.EXAMPLE.NET"));
+        for (unsigned i = 0; i < 2 * TAIL_THRESHOLD; i++) {
+            char host[64];
+            snprintf(host, sizeof(host), "Host7.SITE-%04u.TEST", i);
+            CHECK(compact_matcher_match(m, host));
+            host[0] = 'z';
+            CHECK(!compact_matcher_match(m, host));
+        }
+        compact_matcher_free(m);
+        CHECK(live_blocks == 0 && live_bytes == 0);
+    }
+}
+
+static void regex_index_growth_and_retry(void)
+{
+    /* Vector growth and the optional index can independently fail. The
+     * rejected regex must leave neither a stale link nor a PCRE2 handle. */
+    for (size_t fail = 1; fail <= 2; fail++) {
+        mt_matcher_t *m = compact_matcher_new();
+        CHECK(m != NULL);
+        for (size_t i = 0; i < REGEX_THRESHOLD; i++) {
+            CHECK(compact_matcher_add(m, MT_RULE_WILDCARD, "unused*.invalid") == MT_OK);
+        }
+        CHECK(m->chains == NULL && m->n_scan == REGEX_THRESHOLD);
+        allocation_calls = 0;
+        fail_at = fail;
+        const char *expr = "(?i)(^|\\.)host[.]example[.]test$";
+        CHECK(compact_matcher_add(m, MT_RULE_REGEX, expr) == MT_ERR_NOMEM);
+        fail_at = 0;
+        CHECK(m->chains == NULL && m->n_scan == REGEX_THRESHOLD);
+        CHECK(!compact_matcher_match(m, "A.host.example.test"));
+        CHECK(compact_matcher_add(m, MT_RULE_REGEX, expr) == MT_OK);
+        CHECK(m->chains && compact_matcher_match(m, "A.HOST.example.test"));
+        CHECK(!compact_matcher_match(m, "myhost.example.test"));
+        CHECK(compact_matcher_add(m, MT_RULE_WILDCARD, "a?*.other.test") == MT_OK);
+        CHECK(compact_matcher_match(m, "ax.other.test"));
+        compact_matcher_free(m);
+        CHECK(live_blocks == 0 && live_bytes == 0);
+    }
+}
+
+static void tail_rebuild_relinks_every_chain(void)
+{
+    /* A failed optional enlargement must leave the small table usable.
+     * With a successful split, stale links could skip rules or join two
+     * formerly colliding chains. Check the original ID for every row. */
+    for (unsigned fail = 0; fail < 2; fail++) {
+        mt_matcher_t *m = compact_matcher_new();
+        CHECK(m != NULL);
+        CHECK(compact_matcher_add(m, MT_RULE_REGEX, "^start\\.test$") == MT_OK);
+        CHECK(compact_matcher_add(m, MT_RULE_REGEX, "left|right") == MT_OK);
+        for (unsigned i = 2; i < TAIL_GROW_AT; i++) {
+            char pattern[48];
+            snprintf(pattern, sizeof(pattern), "a?*.r%05u.test", i);
+            mt_id_t id = {{(uint8_t)(i >> 8), (uint8_t)i}};
+            CHECK(compact_matcher_add_rule(m, MT_RULE_WILDCARD, pattern, id) == MT_OK);
+        }
+        CHECK(m->chains && m->bucket_mask == SMALL_TAIL_BUCKETS - 1);
+        allocation_calls = 0;
+        fail_at = fail ? 2 : 0;
+        CHECK(compact_matcher_add(m, MT_RULE_REGEX, "^finish[.]test$") == MT_OK);
+        CHECK(allocation_calls == 2);
+        fail_at = 0;
+        CHECK(m->bucket_mask == (fail ? SMALL_TAIL_BUCKETS : TAIL_BUCKETS) - 1);
+        CHECK(compact_matcher_match(m, "start.test"));
+        CHECK(compact_matcher_match(m, "right"));
+        CHECK(compact_matcher_match(m, "FINISH.TEST"));
+        for (unsigned i = 2; i < TAIL_GROW_AT; i++) {
+            char name[48];
+            snprintf(name, sizeof(name), "ax.r%05u.test", i);
+            const mt_id_t *id = compact_matcher_find_rule(m, name);
+            CHECK(id && id->b[0] == (uint8_t)(i >> 8) && id->b[1] == (uint8_t)i);
+            name[0] = 'z';
+            CHECK(!compact_matcher_match(m, name));
+        }
+        compact_matcher_free(m);
+        CHECK(live_blocks == 0 && live_bytes == 0);
+    }
+}
+
 static void compact_storage_bound(void)
 {
     ns_trie_t current = {0};
@@ -473,7 +628,11 @@ int main(void)
     mixed_rules_keep_their_semantics();
     exact_growth_and_retry();
     scan_growth_and_retry();
+    literal_growth_and_retry();
+    tail_index_growth_and_retry();
+    regex_index_growth_and_retry();
+    tail_rebuild_relinks_every_chain();
     compact_storage_bound();
-    printf("PASS: 11 compact matcher test groups, %zu checks\n", checks);
+    printf("PASS: 15 compact matcher test groups, %zu checks\n", checks);
     return 0;
 }

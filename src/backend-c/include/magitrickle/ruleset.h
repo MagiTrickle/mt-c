@@ -88,6 +88,12 @@ mt_err_t mt_ruleset_prepare_iptables(mt_ruleset_t *rs);
  * rule_set.go's sync(). No-op unless both runtime- and configured-enabled. */
 mt_err_t mt_ruleset_sync(mt_ruleset_t *rs, mt_cache_t *cache, int64_t now);
 
+/* During a reload the loop can supply the DNS entry built for this exact
+ * ordered group, or NULL for the normal bounded reconciliation path. */
+struct mt_group_snapshot;
+mt_err_t mt_ruleset_sync_snapshot(mt_ruleset_t *rs, mt_cache_t *cache, int64_t now,
+                                  const struct mt_group_snapshot *entry);
+
 /* Direct single-address add -- port of RuleSet.AddIPv4Subnet/AddIPv6Subnet,
  * called from the DNS hot path for a freshly-resolved A/AAAA/CNAME address.
  * ttl may be NULL (permanent entry). */

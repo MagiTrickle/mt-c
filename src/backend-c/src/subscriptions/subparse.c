@@ -493,6 +493,7 @@ typedef struct parse_state {
     size_t n;
     mt_source_index_t seen;
     mt_id_pool_t pool;
+    bool packed;
 } parse_state_t;
 
 static mt_err_t append_parsed_rule(parse_state_t *state, const char *text, const char *type)
@@ -508,12 +509,17 @@ static mt_err_t append_parsed_rule(parse_state_t *state, const char *text, const
         if (!grown) { return MT_ERR_NOMEM; }
         state->rules = grown;
     }
-    mt_sub_rule_t *rule = mt_sub_rule_new();
+    /* Legacy parse callers edit these strings directly with mt_strset.
+     * The fetch path can use the same row layout as the persisted cache. */
+    if (!type) { type = mt_sub_detect_type(text); }
+    mt_sub_rule_t *rule = state->packed ? mt_cached_rule_new(type, text) : mt_sub_rule_new();
     if (!rule) { return MT_ERR_NOMEM; }
     rule->enable = true;
     err = mt_id_pool_unique(&state->pool, NULL, &rule->id);
-    if (err == MT_OK) { err = mt_strset(&rule->rule, text); }
-    if (err == MT_OK) { err = mt_strset(&rule->type, type ? type : mt_sub_detect_type(text)); }
+    if (!state->packed && err == MT_OK) {
+        err = mt_strset(&rule->rule, text);
+        if (err == MT_OK) { err = mt_strset(&rule->type, type); }
+    }
     if (err != MT_OK) { mt_sub_rule_free(rule); return err; }
     state->rules[state->n++] = rule;
     return MT_OK;
@@ -598,14 +604,14 @@ static mt_err_t parse_line(parse_state_t *state, const char *line, const char *e
     return MT_OK;
 }
 
-mt_err_t mt_sub_parse_rules_cancel(const char *list, mt_sub_rule_t ***out_rules,
-                                   size_t *out_n, const atomic_bool *cancel) {
+static mt_err_t parse_rules(const char *list, mt_sub_rule_t ***out_rules,
+                            size_t *out_n, const atomic_bool *cancel, bool packed) {
     *out_rules = NULL; *out_n = 0;
     if (!list) { return MT_ERR_INVAL; }
     if (canceled(cancel)) { return MT_ERR_CANCELED; }
     if (strncmp(list, "\xef\xbb\xbf", 3) == 0) { list += 3; }
     bool mixed = strchr(list, ',') && has_typed_records(list);
-    parse_state_t state = {.seen.key_at = sub_key};
+    parse_state_t state = {.seen.key_at = sub_key, .packed = packed};
     mt_err_t err = MT_OK;
     for (const char *line = list; *line;) {
         if (canceled(cancel)) { err = MT_ERR_CANCELED; break; }
@@ -620,6 +626,16 @@ mt_err_t mt_sub_parse_rules_cancel(const char *list, mt_sub_rule_t ***out_rules,
     if (err != MT_OK) { mt_sub_rules_free(state.rules, state.n); return err; }
     *out_rules = state.rules; *out_n = state.n;
     return MT_OK;
+}
+
+mt_err_t mt_sub_parse_fetched_rules(const char *list, mt_sub_rule_t ***out_rules,
+                                    size_t *out_n, const atomic_bool *cancel) {
+    return parse_rules(list, out_rules, out_n, cancel, true);
+}
+
+mt_err_t mt_sub_parse_rules_cancel(const char *list, mt_sub_rule_t ***out_rules,
+                                   size_t *out_n, const atomic_bool *cancel) {
+    return parse_rules(list, out_rules, out_n, cancel, false);
 }
 
 mt_err_t mt_sub_parse_rules(const char *list, mt_sub_rule_t ***out_rules, size_t *out_n) {
@@ -654,7 +670,11 @@ static mt_err_t fix_ids(mt_sub_rule_t **rules, size_t n, const bool *new_rows, b
                 err = mt_id_set_add(&pool.used, *id);
                 if (err != MT_ERR_EXIST) { continue; }
             }
-            err = mt_id_pool_unique(&pool, NULL, id);
+            if (rules[i]->extra_refs) {
+                err = mt_sub_rule_detach(&rules[i]);
+                if (err != MT_OK) { break; }
+            }
+            err = mt_id_pool_unique(&pool, NULL, &rules[i]->id);
         }
     }
     mt_id_set_clear(&pool.used);
@@ -707,13 +727,29 @@ static mt_err_t reconcile_rules(mt_sub_rule_t **parsed, size_t n,
             new_rows[i] = true;
             continue;
         }
-        const mt_sub_rule_t *old = existing[row - 1];
+        mt_sub_rule_t *old = existing[row - 1];
+        /* A fetch has already resolved overrides. Reuse only identical
+         * packed records, leaving legacy mutable results independent.
+         * fix_ids detaches any survivor whose old ID needs repairing. */
+        if (!preserve_effective && r->inline_fields && old->inline_fields &&
+            old->extra_refs < UINT16_MAX && r->enable == old->enable &&
+            strcmp(r->type, old->type) == 0) {
+            old->extra_refs++;
+            parsed[i] = old;
+            mt_sub_rule_free(r);
+            continue;
+        }
+        bool copy_type = preserve_effective && old->type && *old->type &&
+                         (!r->type || strcmp(r->type, old->type) != 0);
+        if (r->extra_refs || copy_type) {
+            err = mt_sub_rule_detach(&parsed[i]);
+            if (err != MT_OK) { break; }
+            r = parsed[i];
+        }
         r->id = old->id;
         if (preserve_effective) {
             r->enable = old->enable;
-            if (old->type && *old->type && (!r->type || strcmp(r->type, old->type) != 0)) {
-                err = mt_strset(&r->type, old->type);
-            }
+            if (copy_type) { err = mt_strset(&r->type, old->type); }
         } else if (!*changed && (r->enable != old->enable ||
                                  strcmp(effective_type(r), effective_type(old)) != 0)) {
             *changed = true;

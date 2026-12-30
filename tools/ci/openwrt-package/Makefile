@@ -24,7 +24,7 @@ define Package/mt-c
   TITLE:=DNS-based routing application
   URL:=https://github.com/MagiTrickle/mt-c
   CONFLICTS:=magitrickle
-  DEPENDS:=+iptables-nft +iptables-mod-conntrack-extra +kmod-ipt-nat +kmod-ipt-ipset +ip6tables-nft +libatomic +libyaml +libpcre2 +libmnl +libcurl +openssl-util +libubus +libubox +rpcd-mod-luci
+  DEPENDS:=+iptables-nft +iptables-mod-conntrack-extra +kmod-ipt-nat +kmod-ipt-ipset +ip6tables-nft +libatomic +libyaml +libpcre2 +libmnl +libcurl +zlib +openssl-util +libubus +libubox +rpcd-mod-luci
 endef
 
 define Package/mt-c/description
@@ -74,6 +74,10 @@ define Package/mt-c/install
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/files/openwrt/etc/init.d/magitrickle \
 		$(1)/etc/init.d/magitrickle
+
+	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/files/openwrt/lib/upgrade/keep.d/magitrickle \
+		$(1)/lib/upgrade/keep.d/magitrickle
 endef
 
 $(eval $(call BuildPackage,mt-c))

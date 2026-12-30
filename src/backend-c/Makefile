@@ -8,10 +8,10 @@
 #                         SYSROOT=/path/to/sysroot BUILD=cross-mipsel
 #   Per-target CFLAGS/LDFLAGS come from the toolchain descriptor
 #   (docs/c-rewrite/toolchains.md); never use -march=native. SYSROOT must
-#   provide the 5 feed deps (libyaml, cJSON, PCRE2, libmnl, libcurl) built
+#   provide the 6 feed deps (libyaml, cJSON, PCRE2, libmnl, libcurl, zlib) built
 #   for that target/libc, or the link step fails -- this Makefile builds
 #   the full daemon (not just the dependency-free core) for any
-#   CROSS_COMPILE target given a sysroot with those 5 libs (Phase 8; see
+#   CROSS_COMPILE target given a sysroot with those 6 libs (Phase 8; see
 #   decisions.md D-37/D-38 for which real targets have been validated this
 #   way in this sandbox, and which remain unverified pending real
 #   Entware/OpenWrt toolchain+feed provisioning).
@@ -111,18 +111,19 @@ CORE_SRCS := \
     src/crypto/base64.c \
     src/crypto/crypt.c
 
-# Config/rules/subscriptions: need libyaml + libpcre2-8 (host + feed
+# Config/rules/subscriptions: need libyaml + libpcre2-8 + zlib (host + feed
 # sysroots; the cross skeleton target builds core only until Phase 8
 # toolchain descriptors provide the dep sysroots).
 CONFIG_SRCS := \
     src/config/duration.c \
     src/config/id.c \
     src/config/models.c src/config/profiles.c src/config/hosts_models.c \
-    src/config/yaml_scalar.c \
+    src/util/file_input.c src/platform/large_alloc.c \
+    src/config/yaml_scalar.c src/config/rule_store.c \
     src/config/yaml_load.c \
     src/config/yaml_save.c \
     src/rules/wildcard.c \
-    src/rules/match.c \
+    src/rules/namespace_index.c src/rules/match.c \
     src/rules/snapshot.c \
     src/subscriptions/subparse.c \
     src/subscriptions/runtime.c \
@@ -153,6 +154,7 @@ NETFILTER_SRCS := \
 API_SRCS := \
     src/api/json.c \
     src/api/rules_json.c \
+    src/api/rules_output.c \
     src/api/httpd.c \
     src/api/auth.c \
     src/api/app.c \
@@ -212,7 +214,7 @@ CACHETOOL_OBJ := $(CACHETOOL_SRC:%.c=$(BUILDDIR)/%.o)
 
 PCRE2_LIB ?= -lpcre2-8
 CJSON_LIB ?= -lcjson
-DEP_LIBS := -lyaml $(PCRE2_LIB) -lmnl $(CJSON_LIB) -lm -lcurl
+DEP_LIBS := -lyaml $(PCRE2_LIB) -lmnl $(CJSON_LIB) -lm -lcurl -lz
 ifeq ($(PLATFORM),openwrt)
 DEP_LIBS += -lubus -lubox
 endif
@@ -240,13 +242,13 @@ FUZZ_BINS := $(FUZZ_SRCS:tests/fuzz/%.c=$(BUILDDIR)/fuzz/%)
 .PHONY: all core clean test sanitize static_analysis fuzz
 
 # The full daemon loads YAML config, so it links the config layer + deps
-# (libyaml/cJSON/PCRE2/libmnl/libcurl) -- cross builds need those 5 libs
+# (libyaml/cJSON/PCRE2/libmnl/libcurl/zlib) -- cross builds need those 6 libs
 # present in SYSROOT (Phase 8; `core` below remains available for anyone
 # who only wants the dependency-free subset, e.g. an early sysroot-less
 # cross smoke build).
 #
 # A CROSS_COMPILE build with no SYSROOT normally has nowhere to find those
-# 5 libs for the target arch, so it stays core-only, exactly as before
+# 6 libs for the target arch, so it stays core-only, exactly as before
 # Phase 8. Feed SDKs already configure the compiler sysroot and expose
 # dependency headers/libs through their target flags; they opt into the
 # full daemon with WITH_DEPS=1 instead of adding a second --sysroot.
@@ -314,6 +316,8 @@ $(BUILDDIR)/tests/%: tests/unit/%.c $(TEST_LIB)
 	    -o $@ $< $(TEST_LIB) $(LDLIBS) $(DEP_LIBS)
 
 $(BUILDDIR)/tests/test_port_remap: private TEST_WRAP := getifaddrs freeifaddrs
+$(BUILDDIR)/tests/test_namespace_index: private TEST_WRAP := mt_namespace_index_reload
+$(BUILDDIR)/tests/test_save_sync: private TEST_WRAP := fsync pthread_create
 
 # Exercise production dispatch/lifetime code without exposing test-only APIs.
 $(BUILDDIR)/tests/test_dns_pipeline: private TEST_WRAP := \
@@ -365,7 +369,7 @@ $(BUILDDIR)/tests/test_keenetic_policy_addresses: private TEST_WRAP := getifaddr
 $(BUILDDIR)/tests/test_large_subscriptions: private TEST_WRAP := mt_random_bytes
 $(BUILDDIR)/tests/test_ipset_nl_commands: private TEST_WRAP := \
     mnl_socket_open mnl_socket_bind mnl_socket_close mnl_socket_sendto mnl_socket_recvfrom
-$(BUILDDIR)/tests/test_profiles_reload: private TEST_WRAP := mt_ipset_nl_real_new
+$(BUILDDIR)/tests/test_profiles_reload: private TEST_WRAP := mt_ipset_nl_real_new mt_staging_budget
 $(BUILDDIR)/tests/test_profile_routes: private TEST_WRAP := mnl_socket_sendto
 $(BUILDDIR)/tests/test_rtnl_responses: private TEST_WRAP := mnl_socket_sendto mnl_socket_recvfrom
 $(BUILDDIR)/tests/test_route_recovery: private TEST_WRAP := \
@@ -451,6 +455,22 @@ $(FUZZ_RUN_TARGETS): run-fuzz/%: $(BUILDDIR)/fuzz/%
 .PHONY: bench_large_rules
 bench_large_rules: $(BUILDDIR)/bench-large-rules
 $(BUILDDIR)/bench-large-rules: ../../tools/bench/large-rules.c $(LIB_OBJS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIB_OBJS) $(LDLIBS) $(DEP_LIBS)
+
+.PHONY: bench_rule_types
+bench_rule_types: $(BUILDDIR)/bench-rule-types
+$(BUILDDIR)/bench-rule-types: ../../tools/bench/rule-types.c $(LIB_OBJS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIB_OBJS) $(LDLIBS) $(DEP_LIBS)
+
+.PHONY: bench_rule_cache
+bench_rule_cache: $(BUILDDIR)/bench-rule-cache
+# Includes ruleset.c for its private projection helpers. Never touches kernel sets.
+$(BUILDDIR)/bench-rule-cache: ../../tools/bench/rule-cache.c $(LIB_OBJS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(filter-out $(BUILDDIR)/src/netfilter/ruleset.o,$(LIB_OBJS)) $(LDLIBS) $(DEP_LIBS)
+
+.PHONY: bench_namespace_list
+bench_namespace_list: $(BUILDDIR)/bench-namespace-list
+$(BUILDDIR)/bench-namespace-list: ../../tools/bench/namespace-list.c $(LIB_OBJS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIB_OBJS) $(LDLIBS) $(DEP_LIBS)
 
 .PHONY: bench_subscription_overrides

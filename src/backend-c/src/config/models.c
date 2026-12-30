@@ -1,4 +1,7 @@
 #include "magitrickle/models.h"
+#include "magitrickle/namespace_index.h"
+#include "magitrickle/paths.h"
+#include "magitrickle/log.h"
 #include "magitrickle/lookup.h"
 #include "magitrickle/subparse.h"
 #include "rows.h"
@@ -44,19 +47,166 @@ mt_rule_t *mt_rule_new(void)
     return calloc(1, sizeof(mt_rule_t));
 }
 
+char *const mt_row_types[MT_ROW_TYPES] = {
+    NULL, MT_RULE_DOMAIN, MT_RULE_NAMESPACE, MT_RULE_WILDCARD, MT_RULE_REGEX,
+    MT_RULE_SUBNET, MT_RULE_SUBNET6, MT_RULE_DOMAIN_LIST, MT_RULE_NAMESPACE_LIST
+};
+
+unsigned char mt_row_type_code(const char *type)
+{
+    for (size_t i = 1; i < MT_ROW_TYPES; i++) {
+        if (type == mt_row_types[i] || !strcmp(type, mt_row_types[i])) { return (unsigned char)i; }
+    }
+    return 0;
+}
+
+typedef struct {
+    char *name, *type, *text;
+} row_fields_t;
+
+/* Allocate the model and its private strings together. Most rows have
+ * no name and use one of the built-in types. Only their source text
+ * needs storage. An empty name can use the final NUL of the source. */
+static void *new_row(size_t base, const char *name, const char *type, const char *text,
+                     row_fields_t *fields)
+{
+    char *known = mt_row_types[mt_row_type_code(type)];
+    size_t texts = strlen(text) + 1;
+    size_t names = *name ? strlen(name) + 1 : 0;
+    size_t types = known ? 0 : strlen(type) + 1;
+    if (texts > SIZE_MAX - base || names > SIZE_MAX - base - texts ||
+        types > SIZE_MAX - base - texts - names) { return NULL; }
+    char *row = malloc(base + texts + names + types);
+    if (!row) { return NULL; }
+    fields->text = row + base;
+    memcpy(fields->text, text, texts);
+    fields->name = fields->text + texts - (names ? 0 : 1);
+    if (names) { memcpy(fields->name, name, names); }
+    fields->type = known ? known : fields->text + texts + names;
+    if (types) { memcpy(fields->type, type, types); }
+    return row;
+}
+
+mt_rule_t *mt_rule_new_fields(const char *name, const char *type, const char *text)
+{
+    row_fields_t f;
+    mt_rule_t *r = new_row(sizeof(*r), name, type, text, &f);
+    if (r) {
+        *r = (mt_rule_t){.inline_fields = true, .name = f.name, .type = f.type, .rule = f.text};
+    }
+    return r;
+}
+
+bool mt_rule_is_local_list(const char *type)
+{
+    return type && (!strcmp(type, MT_RULE_NAMESPACE_LIST) || !strcmp(type, MT_RULE_DOMAIN_LIST) ||
+                    !strcmp(type, MT_RULE_WILDCARD_LIST));
+}
+
+mt_err_t mt_rule_prepare_namespace_list(mt_rule_t *r, const mt_rule_t *previous)
+{
+    if (!mt_rule_is_local_list(r->type)) { return MT_OK; }
+    /* Both exact hosts and plain "*.host" masks need the original case. */
+    bool exact = strcmp(r->type, MT_RULE_NAMESPACE_LIST) != 0;
+    const char *kind = !exact ? "namespace" : !strcmp(r->type, MT_RULE_DOMAIN_LIST) ? "domain" : "wildcard";
+    /* Treat the rule as a short local identifier. No paths, extensions,
+     * URLs or downloader-provided names are interpreted here. */
+    const char *name = r->rule;
+    if (!name || !*name || strlen(name) > 64 || r->namespace_index) { return MT_ERR_INVAL; }
+    for (const char *p = name; *p; p++) {
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+              (*p >= '0' && *p <= '9') || *p == '-' || *p == '_')) { return MT_ERR_INVAL; }
+    }
+    if (!r->enable) { return MT_OK; }
+    char path[sizeof(MT_APP_STATE_DIR "/lists/.mtn") + 64];
+    (void)snprintf(path, sizeof(path), MT_APP_STATE_DIR "/lists/%s.mtn", name);
+    mt_namespace_index_t *prior = previous && previous->namespace_index &&
+        previous->rule && !strcmp(previous->rule, name) ? previous->namespace_index : NULL;
+    mt_err_t err = mt_namespace_index_reload(path, prior, &r->namespace_index);
+    if (err == MT_OK && mt_namespace_index_exact(r->namespace_index) != exact) {
+        /* A namespace file may have dropped children. Substituting either
+         * format for the other can silently change which names are routed. */
+        mt_namespace_index_release(r->namespace_index);
+        r->namespace_index = NULL;
+        err = MT_ERR_PROTO;
+    }
+    if (err != MT_OK) {
+        MT_ERROR("cannot load %s list %s: %s", kind, name, mt_err_str(err));
+        /* MT_ERR_NOENT is reserved for an absent top-level configuration
+         * at startup. Never discard the rest of the config on a missing list. */
+        return err == MT_ERR_NOENT ? MT_ERR_INVAL : err;
+    }
+    MT_INFO("loaded %s list %s: %zu domains%s", kind, name,
+            mt_namespace_index_count(r->namespace_index),
+            prior == r->namespace_index ? " (unchanged)" : "");
+    return MT_OK;
+}
+
 void mt_rule_free(mt_rule_t *r)
 {
     if (r == NULL) {
         return;
     }
     if (r->extra_refs) { r->extra_refs--; return; }
-    free(r->name);
-    free(r->type);
-    free(r->rule);
+    mt_namespace_index_release(r->namespace_index);
+    if (!r->inline_fields) {
+        free(r->name);
+        free(r->type);
+        free(r->rule);
+    }
     free(r);
 }
 
 /* ---- group ---- */
+
+struct mt_group_vector {
+    mt_rule_t **rows;
+    size_t count, refs;
+    mt_group_json_size_t json;
+};
+
+mt_group_json_size_t *mt_group_vector_json_size(mt_group_vector_t *v)
+{
+    return &v->json;
+}
+
+/* Pin a whole immutable vector in constant time on a read. A local list
+ * can retain a much larger index than its JSON representation, so leave
+ * those groups on the per-row path. Failure is only a missed optimization. */
+void mt_group_publish_rules(mt_group_t *g)
+{
+    if (g->vector || g->subscription || g->n_rules < 256) { return; }
+    for (size_t i = 0; i < g->n_rules; i++) {
+        const mt_rule_t *r = g->rules[i];
+        if (!r || !r->inline_fields || r->namespace_index) { return; }
+    }
+    mt_group_vector_t *v = malloc(sizeof(*v));
+    if (v) {
+        *v = (mt_group_vector_t){.rows = g->rules, .count = g->n_rules, .refs = 1};
+        g->vector = v;
+    }
+}
+
+mt_group_vector_t *mt_group_retain_vector(const mt_group_t *g)
+{
+    mt_group_vector_t *v = g->vector;
+    if (!v || v->refs == SIZE_MAX) { return NULL; }
+    v->refs++;
+    return v;
+}
+
+static void free_rows(mt_rule_t **rows, size_t count)
+{
+    for (size_t i = 0; i < count; i++) { mt_rule_free(rows[i]); }
+    free(rows);
+}
+
+void mt_group_release_vector(mt_group_vector_t *v)
+{
+    if (--v->refs) { return; }
+    free_rows(v->rows, v->count);
+    free(v);
+}
 
 mt_group_t *mt_group_new(void)
 {
@@ -71,8 +221,9 @@ void mt_group_clear_rules(mt_group_t *g)
 {
     mt_subscription_free(g->subscription);
     g->subscription = NULL;
-    for (size_t i = 0; i < g->n_rules; i++) { mt_rule_free(g->rules[i]); }
-    free(g->rules);
+    if (g->vector) { mt_group_release_vector(g->vector); }
+    else { free_rows(g->rules, g->n_rules); }
+    g->vector = NULL;
     g->rules = NULL;
     g->n_rules = 0;
 }
@@ -107,6 +258,11 @@ mt_err_t mt_config_grow_array(void ***arr, size_t n)
 mt_err_t mt_group_add_rule(mt_group_t *g, mt_rule_t *r)
 {
     if (g->subscription) { return MT_ERR_STATE; }
+    if (g->vector) {
+        if (g->vector->refs > 1) { return MT_ERR_STATE; }
+        free(g->vector);
+        g->vector = NULL;
+    }
     mt_err_t err = mt_config_grow_array((void ***)&g->rules, g->n_rules);
     if (err != MT_OK) {
         return err;
@@ -151,8 +307,57 @@ mt_err_t mt_group_collect_rule_ids(const mt_group_t *group, mt_id_set_t *ids, bo
     return err;
 }
 
+static uint16_t id_half(const uint8_t *p)
+{
+    uint16_t value;
+    memcpy(&value, p, sizeof(value));
+    return value;
+}
+
+/* Validation needs no persistent lookup table. Partition four-byte IDs
+ * by the first two bytes and store just their other halves. The per-bucket
+ * stamp handles zero like any other value and avoids clearing a 64K table
+ * between buckets. Equality of both halves is independent of byte order. */
+static mt_err_t check_large_group_ids(const mt_group_t *group)
+{
+    enum { BUCKETS = 65536 };
+    size_t n = group->n_rules;
+#if SIZE_MAX > UINT32_MAX
+    if (n > UINT32_MAX) { return MT_ERR_NOMEM; }
+#endif
+    if (n > SIZE_MAX / sizeof(uint16_t)) { return MT_ERR_NOMEM; }
+    uint32_t *offsets = calloc(BUCKETS, sizeof(*offsets));
+    uint32_t *seen = calloc(BUCKETS, sizeof(*seen));
+    uint16_t *halves = malloc(n * sizeof(*halves));
+    mt_err_t err = MT_ERR_NOMEM;
+    if (!offsets || !seen || !halves) { goto done; }
+    for (size_t i = 0; i < n; i++) {
+        offsets[id_half(group->rules[i]->id.b)]++;
+    }
+    for (size_t i = 1; i < BUCKETS; i++) { offsets[i] += offsets[i - 1]; }
+    for (size_t i = 0; i < n; i++) {
+        const uint8_t *p = group->rules[i]->id.b;
+        halves[--offsets[id_half(p)]] = id_half(p + 2);
+    }
+    err = MT_ERR_EXIST;
+    for (uint32_t i = 0; i < BUCKETS; i++) {
+        size_t end = i + 1 < BUCKETS ? offsets[i + 1] : n;
+        for (size_t j = offsets[i]; j < end; j++) {
+            if (seen[halves[j]] == i + 1) { goto done; }
+            seen[halves[j]] = i + 1;
+        }
+    }
+    err = MT_OK;
+done:
+    free(halves);
+    free(seen);
+    free(offsets);
+    return err;
+}
+
 mt_err_t mt_group_check_rule_ids(const mt_group_t *group)
 {
+    if (group->n_rules > 65536) { return check_large_group_ids(group); }
     mt_id_set_t ids = {0};
     mt_err_t err = mt_group_collect_rule_ids(group, &ids, true);
     mt_id_set_clear(&ids);
@@ -166,21 +371,33 @@ mt_sub_rule_t *mt_sub_rule_new(void)
     return calloc(1, sizeof(mt_sub_rule_t));
 }
 
+mt_sub_rule_t *mt_cached_rule_new(const char *type, const char *text)
+{
+    row_fields_t f;
+    mt_sub_rule_t *r = new_row(sizeof(*r), "", type, text, &f);
+    if (r) {
+        *r = (mt_sub_rule_t){.inline_fields = true, .type = f.type, .rule = f.text};
+    }
+    return r;
+}
+
 void mt_sub_rule_free(mt_sub_rule_t *r)
 {
     if (r == NULL) {
         return;
     }
     if (r->extra_refs) { r->extra_refs--; return; }
-    free(r->rule);
-    free(r->type);
+    if (!r->inline_fields) {
+        free(r->rule);
+        free(r->type);
+    }
     free(r);
 }
 
 mt_err_t mt_sub_rule_detach(mt_sub_rule_t **slot)
 {
     mt_sub_rule_t *old = *slot;
-    if (!old->extra_refs) { return MT_OK; }
+    if (!old->extra_refs && !old->inline_fields) { return MT_OK; }
     mt_sub_rule_t *copy = malloc(sizeof(*copy));
     if (!copy) { return MT_ERR_NOMEM; }
     *copy = (mt_sub_rule_t){.id = old->id, .enable = old->enable};
@@ -373,11 +590,14 @@ mt_err_t mt_subscription_overrides_copy(mt_subscription_t *dst, const mt_subscri
     return MT_OK;
 }
 
-mt_err_t mt_subscription_apply_overrides(const mt_subscription_t *sub,
-                                        mt_sub_rule_t **rules, size_t count)
+/* During cache restore, resolve defaults and overrides before writing anything
+ * to a row. Restoring and then overriding in separate passes would duplicate
+ * every shared row with a non-default setting, even on an unchanged reload. */
+static mt_err_t apply_overrides(const mt_subscription_t *sub, mt_sub_rule_t **rules,
+                                size_t count, bool restore)
 {
     if (!sub || (count && !rules)) { return MT_ERR_INVAL; }
-    if (!sub->n_overrides) { return MT_OK; }
+    if (!restore && !sub->n_overrides) { return MT_OK; }
     mt_lookup_t temporary = {0};
     const mt_lookup_t *index = &sub->override_index;
     mt_err_t err = MT_OK;
@@ -388,35 +608,52 @@ mt_err_t mt_subscription_apply_overrides(const mt_subscription_t *sub,
     for (size_t i = 0; err == MT_OK && i < count; i++) {
         mt_sub_rule_t *rule = rules[i];
         size_t j;
-        if (!rule || !rule->rule || !mt_lookup_get(index, rule->rule, strlen(rule->rule), &j)) { continue; }
-        const mt_sub_override_t *override = sub->overrides[j];
+        if (!rule || !rule->rule) { continue; }
+        const mt_sub_override_t *override = sub->n_overrides &&
+            mt_lookup_get(index, rule->rule, strlen(rule->rule), &j) ? sub->overrides[j] : NULL;
+        bool defaults = restore && *rule->rule;
+        if (!defaults && !override) { continue; }
+        const char *type = override ? override->type : NULL;
+        if (!type && defaults) { type = mt_sub_detect_type(rule->rule); }
+        bool enable = override && override->enable >= 0 ? override->enable != 0
+                                                       : defaults || rule->enable;
+        bool change_type = type && (!rule->type || strcmp(rule->type, type) != 0);
+        if (!change_type && enable == rule->enable) { continue; }
+        /* Keep fetched rows packed for comparison with the live cache.
+         * A replacement owns its strings before the old reference drops. */
+        if (!restore && rule->inline_fields) {
+            if (!rule->extra_refs && !change_type) {
+                rule->enable = enable;
+                continue;
+            }
+            mt_sub_rule_t *copy = mt_cached_rule_new(change_type ? type : rule->type, rule->rule);
+            if (!copy) { err = MT_ERR_NOMEM; break; }
+            copy->id = rule->id;
+            copy->enable = enable;
+            rules[i] = copy;
+            mt_sub_rule_free(rule);
+            continue;
+        }
         err = mt_sub_rule_detach(&rules[i]);
         if (err != MT_OK) { break; }
         rule = rules[i];
-        if (override->type) { err = mt_strset(&rule->type, override->type); }
-        if (err == MT_OK && override->enable >= 0) { rule->enable = override->enable != 0; }
+        if (change_type) { err = mt_strset(&rule->type, type); }
+        if (err == MT_OK) { rule->enable = enable; }
     }
     mt_lookup_clear(&temporary);
     return err;
 }
 
+mt_err_t mt_subscription_apply_overrides(const mt_subscription_t *sub,
+                                        mt_sub_rule_t **rules, size_t count)
+{
+    return apply_overrides(sub, rules, count, false);
+}
+
 mt_err_t mt_subscription_restore_cached_rules(mt_subscription_t *sub)
 {
     if (!sub) { return MT_ERR_INVAL; }
-    for (size_t i = 0; i < sub->n_rules; i++) {
-        mt_sub_rule_t *rule = sub->rules[i];
-        if (!rule || !rule->rule || !*rule->rule) { continue; }
-        mt_err_t detach = mt_sub_rule_detach(&sub->rules[i]);
-        if (detach != MT_OK) { return detach; }
-        rule = sub->rules[i];
-        const char *type = mt_sub_detect_type(rule->rule);
-        if (!rule->type || strcmp(rule->type, type) != 0) {
-            mt_err_t err = mt_strset(&rule->type, type);
-            if (err != MT_OK) { return err; }
-        }
-        rule->enable = true;
-    }
-    return mt_subscription_apply_overrides(sub, sub->rules, sub->n_rules);
+    return apply_overrides(sub, sub->rules, sub->n_rules, true);
 }
 
 /* ---- app config ---- */
@@ -716,6 +953,7 @@ mt_err_t mt_config_add_group(mt_config_t *c, mt_group_t *g)
     if (err != MT_OK) {
         return err;
     }
+    mt_group_publish_rules(g);
     c->groups[c->n_groups++] = g;
     return MT_OK;
 }

@@ -38,7 +38,7 @@ static bool stream_authorized(mt_http_stream_t *s, uint64_t now) {
     mt_http_res_t res = {0};
     bool allowed = !c->server->middleware ||
         c->server->middleware(&c->req, &res, c->server->middleware_ud);
-    free(res.body);
+    discard_response_body(&res);
     if (res.deferred) { mt_http_res_cancel_defer(&res); allowed = false; }
     if (!allowed) { conn_close(c); return false; }
     s->last_auth_ms = now;
@@ -61,18 +61,22 @@ void mt_http_stream_wake(mt_http_stream_t *s) {
         s->writable = true;
     } else { s->failed = true; }
 }
+static void on_stream_io(mt_loop_t *loop, int fd, uint32_t events, void *ud);
+
 static void stream_maintenance(mt_loop_t *loop, void *ud) {
-    (void)loop;
     mt_http_stream_t *s = ud;
     uint64_t now = stream_now_ms();
-    if (s->failed || now - s->last_progress_ms >= MT_HTTPD_IDLE_TIMEOUT_MS) {
-        conn_close(s->conn);
-        return;
-    }
+    if (s->failed) { conn_close(s->conn); return; }
     if (now - s->last_auth_ms >= MT_HTTP_STREAM_AUTH_CHECK_MS && !stream_authorized(s, now)) { return; }
     if (now - s->last_progress_ms >= MT_HTTP_STREAM_HEARTBEAT_MS) {
         s->heartbeat_due = true;
         mt_http_stream_wake(s);
+        /* After a long synchronous save the next maintenance tick can
+         * beat EPOLLOUT. Try a bounded nonblocking write before declaring
+         * a stall, including when a heartbeat was already queued. */
+        if (now - s->last_progress_ms >= MT_HTTPD_IDLE_TIMEOUT_MS) {
+            on_stream_io(loop, s->conn->fd, EPOLLOUT, s->conn); /* may close */
+        }
     }
 }
 
@@ -115,7 +119,10 @@ static void on_stream_io(mt_loop_t *loop, int fd, uint32_t events, void *ud) {
             size_t want = remaining < budget ? remaining : budget;
             ssize_t n = send(fd, c->wbuf + c->wbuf_sent, want, MSG_NOSIGNAL);
             if (n < 0 && errno == EINTR) { continue; }
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { return; }
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (now - stream->last_progress_ms >= MT_HTTPD_IDLE_TIMEOUT_MS) { conn_close(c); }
+                return;
+            }
             if (n <= 0) { conn_close(c); return; }
             c->wbuf_sent += (size_t)n;
             budget -= (size_t)n;

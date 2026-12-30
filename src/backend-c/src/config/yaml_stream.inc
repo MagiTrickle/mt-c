@@ -18,11 +18,14 @@ typedef struct {
     mt_id_pool_t group_ids, sub_ids;
 } rows_t;
 
+typedef enum { PARSE_RUNTIME, PARSE_OFFLINE, PARSE_STORE_HEADER } parse_mode_t;
+
 typedef struct {
     yaml_parser_t *parser;
     yaml_event_t event;
     rows_t *rows;
     int next_scalar;
+    parse_mode_t mode;
 } reader_t;
 
 static void clear_rows(rows_t *rows)
@@ -38,8 +41,11 @@ static mt_err_t next_event(reader_t *r)
     if (!yaml_parser_parse(r->parser, &r->event)) {
         return r->parser->error == YAML_MEMORY_ERROR ? MT_ERR_NOMEM : MT_ERR_PROTO;
     }
-    /* An anchor can be referenced beyond the lifetime of its row. */
     yaml_event_t *e = &r->event;
+    /* Keys and values become C strings in both parsing paths. */
+    if (e->type == YAML_SCALAR_EVENT &&
+        memchr(e->data.scalar.value, 0, e->data.scalar.length)) { return MT_ERR_INVAL; }
+    /* An anchor can be referenced beyond the lifetime of its row. */
     if (e->type == YAML_ALIAS_EVENT ||
         (e->type == YAML_SCALAR_EVENT && e->data.scalar.anchor) ||
         (e->type == YAML_MAPPING_START_EVENT && e->data.mapping_start.anchor) ||
@@ -149,6 +155,12 @@ static mt_err_t read_rows(reader_t *r, scope_t scope, bool overrides)
     yaml_document_t row = {0};
     mt_err_t err;
     while ((err = next_event(r)) == MT_OK && r->event.type != YAML_SEQUENCE_END_EVENT) {
+        /* A compact header contains only empty routing-rule sequences.
+         * Overrides and host records remain ordinary settings. */
+        if (r->mode == PARSE_STORE_HEADER && !overrides && (scope == SCOPE_GROUPS || scope == SCOPE_SUBS)) {
+            err = MT_ERR_PROTO;
+            break;
+        }
         bool mapping = r->event.type == YAML_MAPPING_START_EVENT;
         if (!r->next_scalar || !mapping) {
             yaml_document_delete(&row);
@@ -186,8 +198,10 @@ static mt_err_t read_mapping(reader_t *r, yaml_document_t *doc, int map, scope_t
         if (err != MT_OK) { break; }
         scope_t field = child_scope(scope, node_of(doc, key));
         if (field != SCOPE_OTHER) {
-            /* Duplicate collection keys have legacy first-key semantics. */
-            if (seen & (1u << field)) { return MT_ERR_AGAIN; }
+            /* Only a runtime overlay retains legacy first-key semantics. */
+            if (seen & (1u << field)) {
+                return r->mode == PARSE_RUNTIME ? MT_ERR_AGAIN : MT_ERR_PROTO;
+            }
             seen |= 1u << field;
         }
         err = next_event(r);
@@ -267,34 +281,87 @@ static mt_err_t read_document(reader_t *r, yaml_document_t *doc)
     err = read_node(r, doc, &root, r->event.type == YAML_MAPPING_START_EVENT ? SCOPE_ROOT : SCOPE_OTHER, 0);
     if (err == MT_OK) { err = next_event(r); }
     if (err == MT_OK && r->event.type != YAML_DOCUMENT_END_EVENT) { return MT_ERR_PROTO; }
+    if (err == MT_OK && r->mode != PARSE_RUNTIME) {
+        err = next_event(r);
+        if (err == MT_OK && r->event.type != YAML_STREAM_END_EVENT) { return MT_ERR_PROTO; }
+    }
     return err;
 }
 
-static mt_err_t parse_yaml(yaml_document_t *doc, rows_t *rows, FILE *file, const char *buf, size_t len)
+static int read_yaml_file(void *source, unsigned char *data, size_t len, size_t *got)
+{
+    return mt_file_input_read(source, data, len, got) == MT_OK;
+}
+
+static mt_err_t parse_yaml(yaml_document_t *doc, rows_t *rows, FILE *file,
+                           const char *buf, size_t len, parse_mode_t mode)
 {
     fpos_t start;
     bool stream = !file || fgetpos(file, &start) == 0;
     for (;;) {
         yaml_parser_t parser;
         if (!yaml_parser_initialize(&parser)) { return MT_ERR_NOMEM; }
-        if (file) { yaml_parser_set_input_file(&parser, file); }
-        else { yaml_parser_set_input_string(&parser, (const unsigned char *)buf, len); }
+        mt_file_input_t input;
+        if (file) {
+            mt_err_t opened = mt_file_input_begin(&input, file, MT_CONFIG_GZIP_LIMIT);
+            if (opened != MT_OK) { yaml_parser_delete(&parser); return opened; }
+            yaml_parser_set_input(&parser, read_yaml_file, &input);
+        } else {
+            yaml_parser_set_input_string(&parser, (const unsigned char *)buf, len);
+        }
         rows->hosts_budget = 2000000;
         mt_err_t err;
         if (stream) {
-            reader_t r = {.parser = &parser, .rows = rows};
+            reader_t r = {.parser = &parser, .rows = rows, .mode = mode};
             err = yaml_document_initialize(doc, NULL, NULL, NULL, 1, 1)
                 ? read_document(&r, doc) : MT_ERR_NOMEM;
             yaml_event_delete(&r.event);
             if (err != MT_OK) { yaml_document_delete(doc); }
         } else {
             err = yaml_parser_load(&parser, doc) ? MT_OK : MT_ERR_PROTO;
+            if (err == MT_OK) {
+                for (node_t *n = doc->nodes.start; n != doc->nodes.top; n++) {
+                    if (n->type == YAML_SCALAR_NODE &&
+                        memchr(n->data.scalar.value, 0, n->data.scalar.length)) {
+                        err = MT_ERR_INVAL;
+                        break;
+                    }
+                    /* Aliases bypass read_mapping. Check resolved collection
+                     * keys before map_get can discard a second sequence. */
+                    node_t *value;
+                    if (mode == PARSE_OFFLINE && n->type == YAML_MAPPING_NODE &&
+                        (!map_get_unique(doc, n, "rules", &value) ||
+                         !map_get_unique(doc, n, "overrides", &value))) {
+                        err = MT_ERR_PROTO;
+                        break;
+                    }
+                }
+                if (err == MT_OK && mode == PARSE_OFFLINE && doc_root(doc)) {
+                    /* libyaml forbids mixing load and parse on one parser.
+                     * A document without a root signals end of stream. */
+                    yaml_document_t tail;
+                    if (!yaml_parser_load(&parser, &tail)) { err = MT_ERR_PROTO; }
+                    else {
+                        if (doc_root(&tail)) { err = MT_ERR_PROTO; }
+                        yaml_document_delete(&tail);
+                    }
+                }
+                if (err != MT_OK) { yaml_document_delete(doc); }
+            }
         }
         yaml_parser_delete(&parser);
+        if (file) {
+            mt_err_t input_err = mt_file_input_finish(&input, err == MT_OK);
+            if (input_err != MT_OK) {
+                if (err == MT_OK) { yaml_document_delete(doc); }
+                err = input_err;
+            }
+        }
         if (err == MT_OK) { return MT_OK; }
         clear_rows(rows);
         if (file && ferror(file)) { return MT_ERR_IO; }
         if (err != MT_ERR_AGAIN) { return err; }
+        if (mode == PARSE_STORE_HEADER) { return MT_ERR_PROTO; }
         if (file && fsetpos(file, &start)) { return MT_ERR_IO; }
         memset(rows, 0, sizeof(*rows));
         stream = false;
