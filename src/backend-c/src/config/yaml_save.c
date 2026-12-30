@@ -10,6 +10,7 @@
 #include <inttypes.h>
 #include <libgen.h>
 #include <limits.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +23,7 @@
 #include "yaml_scalar.h"
 #include "rule_store.h"
 #include "magitrickle/bytebuf.h"
+#include "magitrickle/queue.h"
 
 typedef struct emit_buf {
     char *data;
@@ -821,6 +823,49 @@ static int write_metadata(void *output, unsigned char *data, size_t length)
     return meta->err == MT_OK;
 }
 
+static mt_err_t sync_data(int fd)
+{
+    int rc;
+    do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
+    return rc == 0 ? MT_OK : mt_err_from_errno(errno);
+}
+
+typedef struct {
+    int fd;
+    mt_queue_t *done;
+    mt_err_t err;
+} file_sync_t;
+
+static void *sync_worker(void *ud)
+{
+    file_sync_t *job = ud;
+    job->err = sync_data(job->fd);
+    mt_queue_close(job->done);
+    return NULL;
+}
+
+/* Flash writeback may take seconds. Only the caller can service DNS,
+ * access the model, or commit the file. Join before closing the fd.
+ * The empty queue provides a monotonic timed wait until close. */
+static mt_err_t sync_contents(int fd, mt_store_save_t *save)
+{
+    if (!save->progress) { return sync_data(fd); }
+    file_sync_t job = {.fd = fd, .done = mt_queue_create(1, MT_QUEUE_REJECT)};
+    if (!job.done) { return sync_data(fd); }
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, sync_worker, &job) != 0) {
+        mt_queue_destroy(job.done);
+        return sync_data(fd);
+    }
+    void *unused = NULL;
+    while (mt_queue_pop(job.done, &unused, 5) == MT_ERR_TIMEOUT) {
+        save->progress(save->ud);
+    }
+    pthread_join(worker, NULL);
+    mt_queue_destroy(job.done);
+    return job.err;
+}
+
 /* Replacing an existing file also restores private permissions and
  * breaks hard links. Only skip the replacement for a stable private file. */
 static bool unchanged_store(const char *path, int fd, const mt_config_t *cfg,
@@ -837,7 +882,8 @@ static bool unchanged_store(const char *path, int fd, const mt_config_t *cfg,
                 before.st_ctim.tv_sec == after.st_ctim.tv_sec &&
                 before.st_ctim.tv_nsec == after.st_ctim.tv_nsec &&
                 before.st_mtim.tv_sec == after.st_mtim.tv_sec &&
-                before.st_mtim.tv_nsec == after.st_mtim.tv_nsec && fsync(fd) == 0;
+                before.st_mtim.tv_nsec == after.st_mtim.tv_nsec &&
+                sync_contents(fd, save) == MT_OK;
     return fclose(stream) == 0 && same;
 }
 
@@ -877,7 +923,7 @@ static mt_err_t write_atomic(const mt_config_t *cfg, const char *version, const 
     }
     if (file.err != MT_OK) { err = file.err; }
     if (file.gzip && gzclose(file.gzip) != Z_OK && err == MT_OK) { err = MT_ERR_IO; }
-    if (err == MT_OK && fsync(fd) != 0) { err = mt_err_from_errno(errno); }
+    if (err == MT_OK) { err = sync_contents(fd, save); }
     if (close(fd) != 0 && err == MT_OK) { err = mt_err_from_errno(errno); }
     if (err != MT_OK) {
         unlink(tmp_path);

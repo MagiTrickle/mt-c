@@ -6347,8 +6347,16 @@ the only services registered on the child. Parent events, including HTTP
 edits, signal handling and worker completions, cannot enter the save.
 Do not poll while a proposed model is subject to rollback, including
 asynchronous subscription creation and configuration import. Keep the
-existing NFQUEUE path. This does not bound filesystem latency, time spent
-in an individual DNS callback, or the cost of building a new matcher.
+existing NFQUEUE path.
+
+On a slow flash device the final file fsync can outlast a DNS timeout.
+For saves with a progress callback, a temporary worker runs only that
+fsync. While waiting, the caller can service DNS at 5 ms intervals. Join
+before closing the file, replacing it or reporting success. If creating
+the worker or its completion queue fails, sync on the calling thread.
+The post-rename directory sync remains synchronous. This does not bound
+filesystem latency, time spent in an individual DNS callback, or the
+cost of building a new matcher.
 
 ### Keep large user data out of the opkg conffile backup
 
