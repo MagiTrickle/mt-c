@@ -38,6 +38,10 @@ class EntwareInitTest(unittest.TestCase):
             "iptables": tables,
             "ip6tables": tables,
             "insmod": '''#!/bin/sh
+if [ "${1##*/}" = xt_multiport.ko ]; then
+    echo multiport >> "$ENTWARE_INIT_TEST_ROOT/matches"
+    exit 0
+fi
 [ "${1##*/}" = ip6table_raw.ko ] && [ -f "$ENTWARE_INIT_TEST_ROOT/module" ] || exit 1
 touch "$ENTWARE_INIT_TEST_ROOT/ip6tables"
 ''',
@@ -55,6 +59,9 @@ rm -f "$ENTWARE_INIT_TEST_ROOT/running"
             "magitrickled": '''#!/bin/sh
 printf 'start\\n' >> "$ENTWARE_INIT_TEST_ROOT/actions"
 echo "$MT_KN_EGRESS_GUARD" > "$ENTWARE_INIT_TEST_ROOT/guard"
+if [ "$MT_KN_EGRESS_GUARD" = 1 ]; then
+    grep -qx multiport "$ENTWARE_INIT_TEST_ROOT/matches" || exit 1
+fi
 printf '%s\\n' "$@" > "$ENTWARE_INIT_TEST_ROOT/daemon-args"
 [ "${ENTWARE_INIT_DAEMON_FAIL:-0}" = 1 ] && exit 1
 touch "$ENTWARE_INIT_TEST_ROOT/running"
@@ -114,6 +121,9 @@ exec /bin/sleep 0.02
         script, count = re.subn(r"^PATH=.*$", path_assignment,
                                 INIT.read_text(), count=1, flags=re.MULTILINE)
         self.assertEqual(1, count, "test must isolate the init script's process commands")
+        self.matches = self.directory / "matches"
+        self.matches.write_text("multiport\n")
+        script = script.replace("/proc/net/ip_tables_matches", shlex.quote(str(self.matches)))
         self.script = self.directory / "S99magitrickle"
         self.script.write_text(script)
         (self.directory / "clock").write_text("301\n")
@@ -171,8 +181,16 @@ exec /bin/sleep 0.02
 
     def test_guard_enabled_by_default_with_both_hooks(self):
         result, _ = self.service_action("start", running=False)
+        self.assertEqual("multiport\n", self.matches.read_text())
         self.assertEqual(0, result.returncode, result.stdout)
         self.assertEqual("1", (self.directory / "guard").read_text().strip())
+
+    def test_guard_loads_multiport_before_start_with_raw_hooks_already_present(self):
+        self.matches.write_text("udp\ntcp\n")
+        result, _ = self.service_action("start", running=False)
+        self.assertEqual(0, result.returncode, result.stdout)
+        self.assertEqual("1", (self.directory / "guard").read_text().strip())
+        self.assertEqual(1, self.matches.read_text().splitlines().count("multiport"))
 
     def test_guard_loads_missing_module_on_restart(self):
         (self.directory / "ip6tables").unlink()
@@ -182,10 +200,12 @@ exec /bin/sleep 0.02
         self.assertEqual("1", (self.directory / "guard").read_text().strip())
 
     def test_missing_hook_disables_guard_for_both_families(self):
+        self.matches.write_text("")
         (self.directory / "iptables").unlink()
         result, _ = self.restart(running=True)
         self.assertEqual(0, result.returncode, result.stdout)
         self.assertEqual("0", (self.directory / "guard").read_text().strip())
+        self.assertEqual("", self.matches.read_text())
 
     def test_inherited_value_cannot_disable_supported_guard(self):
         self.env["MT_KN_EGRESS_GUARD"] = "0"

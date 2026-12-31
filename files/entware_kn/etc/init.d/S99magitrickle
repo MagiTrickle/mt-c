@@ -78,6 +78,12 @@ configure_egress_guard() {
       return
     fi
   done
+  # The DNS guard uses --ports in raw_out. Keenetic may expose both
+  # POSTROUTING hooks without autoloading the multiport match.
+  if ! grep -qx multiport /proc/net/ip_tables_matches 2>/dev/null; then
+    insmod "/lib/modules/$(uname -r)/xt_multiport.ko" 2>/dev/null ||
+      logger "$DESC could not load xt_multiport for the DNS egress guard"
+  fi
   export MT_KN_EGRESS_GUARD=1
 }
 
